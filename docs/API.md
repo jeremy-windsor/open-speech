@@ -127,7 +127,8 @@ The server refuses an oversized request body while it arrives. A declared `Conte
 limit gets `413` before anything is read, and a body that grows past it is cut off with
 `413 Request body too large. Max: NMB`. The limit is `READER_MAX_UPLOAD_MB` for
 `POST /v1/reader/documents`, the larger of `OS_MAX_UPLOAD_MB` and `OS_BATCH_MAX_TOTAL_MB` for
-`POST /v1/audio/transcriptions/batch`, and `OS_MAX_UPLOAD_MB` for every other route. Multipart and
+`POST /v1/audio/transcriptions/batch`, 1 MB for `PUT /api/server/certificate`, and `OS_MAX_UPLOAD_MB` for every
+other route. Multipart and
 other bodies get 1 MB on top for form fields. A JSON body may be the larger of 4/3 of the limit plus
 64 KB (room for base64) and the limit plus 1 MB, so with the default 100 MB any JSON request is capped
 at about 133 MB. Routes then apply their exact limits, such as `413 Upload too large. Max: 100MB` for
@@ -191,7 +192,8 @@ self-signed certificates. Pick one:
 - On a trusted home network, turn HTTPS off with `OS_SSL_ENABLED=false` and use `http://HOST:8100/v1`.
 - Put Open Speech behind a reverse proxy (Caddy, nginx, Traefik) that has a real certificate; see
   [Reverse proxies](SECURITY.md#reverse-proxies) for the settings it needs.
-- Give Open Speech a trusted certificate with `OS_SSL_CERTFILE` and `OS_SSL_KEYFILE` (set both).
+- Give Open Speech a trusted certificate: upload it in **Settings › Server › HTTPS certificate**
+  ([TLS certificates](SECURITY.md#tls-certificates)), or set `OS_SSL_CERTFILE` and `OS_SSL_KEYFILE` (both).
 
 ## Speech-to-text
 
@@ -911,6 +913,9 @@ Any other synthesis error fails the part.
 | `GET` | `/openapi.json` | OpenAPI schema |
 | `GET` | `/docs` | Swagger UI (only with `OS_API_DOCS=true`) |
 | `GET` | `/redoc` | ReDoc (only with `OS_API_DOCS=true`) |
+| `GET` | `/api/server/certificate` | Admin: the HTTPS certificate in use. `source` is `generated` (self-signed), `uploaded`, `env` (`OS_SSL_CERTFILE`) or `off` (plain HTTP); `https`; `can_change`, with `reason` when not; `problem` when an uploaded certificate couldn't be loaded at the start and the self-signed one is served; `certificate`: `subject`, `issuer`, `names`, `not_before`, `not_after`, `days_left`, `expired`, `self_signed`, `chain_length`, `fingerprint_sha256` and `covers_this_address` (whether it is for the host the request named) |
+| `PUT` | `/api/server/certificate` | Admin: multipart `certificate` (PEM, with its chain) and `private_key` (PEM, RSA or ECDSA P-256/P-384/P-521, no passphrase), each a file or a text field of at most 256 KB. Answers as `GET`, with `applied`: `true` when new connections already get it. `422 certificate_invalid` names the field in `param` (missing ones too); `409 certificate_locked` when the certificate is `.env`'s or HTTPS is off; `500 certificate_not_saved` |
+| `DELETE` | `/api/server/certificate` | Admin: forget the uploaded certificate and serve the self-signed one again; answers as `PUT` |
 
 ## Wyoming
 

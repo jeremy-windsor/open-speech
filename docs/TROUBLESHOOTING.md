@@ -61,7 +61,8 @@ Open Speech answers requests addressed to an IP address, `localhost`, or a LAN n
 
 Open Speech serves HTTPS with a self-signed certificate by default, which browsers ask you to accept once and most
 other apps refuse. Turn HTTPS off on a trusted network, put a reverse proxy with a real certificate in front, or
-give Open Speech a trusted certificate ([HTTPS](API.md#https), [TLS certificates](SECURITY.md#tls-certificates)).
+give Open Speech a trusted certificate in **Settings › Server › HTTPS certificate** ([HTTPS](API.md#https),
+[TLS certificates](SECURITY.md#tls-certificates)).
 The microphone in the web app needs HTTPS, or `localhost`.
 
 ## Nothing transcribed?

@@ -2,14 +2,14 @@
 
 **Self-hosted speech-to-text and text-to-speech with OpenAI-compatible APIs and a web app.**
 
-[![Version](https://img.shields.io/badge/version-0.19.1-blue?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.20.0-blue?style=flat-square)](CHANGELOG.md)
 [![Docker Hub](https://img.shields.io/docker/pulls/jwindsor1/open-speech?style=flat-square&logo=docker)](https://hub.docker.com/r/jwindsor1/open-speech)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue?style=flat-square&logo=python)](https://python.org)
 
 Open Speech runs speech models on your own machine, CPU or NVIDIA GPU, and serves them through OpenAI-style
 endpoints, a WebSocket streaming API, Wyoming for Home Assistant, and a web app for reading, speaking,
-transcribing and making voices. Current release: **v0.19.1** ([changelog](CHANGELOG.md)).
+transcribing and making voices. Current release: **v0.20.0** ([changelog](CHANGELOG.md)).
 
 <p align="center">
   <img src="docs/images/home.png" alt="The web app's Home screen: Reader, Speak, Transcribe and Talk" width="860">
@@ -171,8 +171,8 @@ with client.audio.speech.with_streaming_response.create(
   ([Wyoming](docs/API.md#wyoming)). Wyoming has no authentication, so Compose publishes it on `127.0.0.1` only: for
   Home Assistant on another machine, set `OS_WYOMING_HOST=0.0.0.0` in `.env`.
 - **Self-signed certificate.** Most apps other than browsers refuse it: turn HTTPS off on a trusted network
-  (`OS_SSL_ENABLED=false`, then `http://HOST:8100/v1`), or give Open Speech a trusted certificate
-  ([HTTPS](docs/API.md#https)).
+  (`OS_SSL_ENABLED=false`, then `http://HOST:8100/v1`), or give Open Speech a trusted certificate in
+  **Settings › Server › HTTPS certificate** ([HTTPS](docs/API.md#https)).
 
 The whole API, streaming and realtime included, is in [docs/API.md](docs/API.md).
 

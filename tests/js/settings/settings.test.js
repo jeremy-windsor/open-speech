@@ -1,8 +1,8 @@
 // Settings: the Reader appearance hand-off (REV-36), Appearance, Playback, Server, History,
-// Shortcuts, Developer, About, and the in-page table of contents.
+// Shortcuts, Developer, About, and the tabs.
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mountSettings, settle, load, json, textOf, announced } from './helpers.js';
+import { mountSettings, bootShell, settle, load, json, delay, textOf, announced } from './helpers.js';
 import { installBrowserEnv, importFresh } from '../harness/env.js';
 import { assertAccessibleNames } from '../harness/a11y.js';
 
@@ -11,48 +11,10 @@ afterEach(() => t?.env?.restore());
 
 const checked = (root, name) => (root.querySelectorAll(`input[name="${name}"]`).find((i) => i.checked) || {}).value;
 
-/** A desktop window (the contents show from 960 px). */
-const DESKTOP = Object.freeze({
-  url: 'http://127.0.0.1:8100/web#settings',
-  viewport: { width: 1440, height: 900 },
-  media: { 'prefers-color-scheme: dark': false, 'prefers-reduced-motion: reduce': false, 'min-width: 960px': true },
-});
-
 /** Signed in as an admin: Account and Users show. */
 async function asAdmin(t) {
   t.app.set({ account: { checked: true, user: { id: 1, username: 'boss', role: 'admin' }, mustChange: false } });
   await settle(t.env);
-}
-
-/** The marked contents link's text. */
-const current = (links) => (links.find((l) => l.getAttribute('aria-current') === 'location') || { textContent: '' }).textContent.trim();
-
-/**
- * Lay the nine section cards out down a 3700 px page in a 900 px window (tops 100, 450, 800, 1250, 1600 for
- * the tall AI assistant card, 2650, 2950, 3250 for the short Developer card, 3450;
- * About ends at 3650), and scroll it: the cards' rects follow window.scrollY and each scroll fires the window's
- * scroll event and its frame. `offset` moves every card that much further down (a taller page head).
- */
-function layoutPage(t, { offset = 0 } = {}) {
-  const sections = t.root.querySelectorAll('.se-section').filter((el) => !el.hidden);
-  // Signed in as an admin: Account, then a short Users card, where Connection used to be.
-  const tops = [100, 450, 800, 1210, 1250, 1600, 2650, 2950, 3250, 3450].map((top) => top + offset);
-  const heights = [300, 300, 400, 30, 300, 1000, 250, 250, 150, 200];
-  assert.equal(sections.length, tops.length, 'one place per section card');
-  const height = 900;
-  const scrollHeight = 3700 + offset;
-  t.doc.documentElement.__rect = { width: 1440, height, scrollHeight };
-  const place = () => sections.forEach((el, i) => { el.__rect = { x: 300, y: tops[i] - t.env.window.scrollY, width: 720, height: heights[i] }; });
-  place();
-  return {
-    max: scrollHeight - height,
-    scrollTo(y) {
-      t.env.window.scrollY = y;
-      place();
-      t.env.window.dispatchEvent(new Event('scroll'));
-      t.env.raf.flush();
-    },
-  };
 }
 
 describe('settings: pure parts', () => {
@@ -342,144 +304,123 @@ describe('settings: on screen', () => {
     assert.equal(textOf(link), 'Manage history');
   });
 
-  it('The table of contents scrolls to a section and focuses its heading without changing the hash; scrolling marks the current one', async () => {
-    t = await mountSettings({ env: DESKTOP });
+  it('Settings is tabs: General first with Appearance, Playback, History and Shortcuts; each tab shows only its own panel', async () => {
+    t = await mountSettings();
+    const { TABS, TAB_OF, SECTIONS, tabPath } = await load('views/settings/logic.js');
     await asAdmin(t);
-    const page = layoutPage(t);
-    const links = t.$('se-toc').querySelectorAll('.se-toc__link').filter((l) => !l.closest('li').hidden);
-    assert.deepEqual(links.map(textOf), ['Appearance', 'Playback', 'Account', 'Users', 'Server', 'AI assistant', 'History', 'Shortcuts', 'Developer', 'About']);
-    assert.equal(t.$('se-toc').getAttribute('aria-label'), 'Settings sections');
-    assert.equal(current(links), 'Appearance');
-    const connection = links[2];   // Account
-    const click = new MouseEvent('click', { bubbles: true, cancelable: true });
-    connection.dispatchEvent(click);
-    assert.equal(click.defaultPrevented, true, 'the link never changes the route');
-    assert.equal(location.hash, '#settings');
-    const heading = t.$('se-account-title');
-    assert.equal(t.doc.activeElement, heading);
-    assert.equal(heading.getAttribute('tabindex'), '-1');
-    assert.equal(heading.closest('section').__scrolledIntoView.length, 1, 'the whole section card scrolls into view');
-    assert.equal(connection.getAttribute('aria-current'), 'location');
-    assert.equal(links.filter((l) => l.hasAttribute('aria-current')).length, 1);
-    // The jump's own scrolling (frames passing other sections) never re-marks.
-    page.scrollTo(400);
-    page.scrollTo(900);
-    assert.equal(current(links), 'Account');
-    await settle(t.env, 200);
-    // The listener scrolls: the first section crossing the band 15–45 % down the viewport is the current one.
-    page.scrollTo(1200);
-    assert.equal(current(links), 'Server');
-    page.scrollTo(0);
-    assert.equal(current(links), 'Appearance');
+    const options = t.$('se-sub').querySelectorAll('.seg__opt').filter((o) => !o.hidden);
+    assert.equal(t.$('se-sub').getAttribute('role'), 'radiogroup');
+    assert.equal(t.$('se-sub').getAttribute('aria-labelledby'), 'se-title');
+    assert.deepEqual(options.map((o) => o.textContent.trim()), ['General', 'Account', 'AI assistant', 'Users', 'Server']);
+    assert.equal(checked(t.root, 'se-sub'), 'general');
+    assert.deepEqual(TABS.map((tab) => t.$(`se-panel-${tab}`).hidden), [false, true, true, true, true]);
+    const titles = (tab) => t.$(`se-panel-${tab}`).querySelectorAll('.se-section__title').map((h) => h.textContent.trim());
+    assert.deepEqual(titles('general'), ['Appearance', 'Playback', 'History', 'Shortcuts']);
+    assert.deepEqual(titles('account'), ['Account']);
+    assert.deepEqual(titles('assistant'), ['AI assistant']);
+    assert.deepEqual(titles('users'), ['Users']);
+    assert.deepEqual(titles('server'), ['Server', 'HTTPS certificate', 'Developer', 'About']);
+    assert.deepEqual(SECTIONS.map((name) => TAB_OF[name]).filter((tab, i, all) => all.indexOf(tab) === i), [...TABS], 'the sections are grouped in tab order');
+    for (const tab of TABS) {
+      t.ctl.show({ ...t.route, sub: tab === 'general' ? '' : tab }, { focus: 'keep' });
+      assert.equal(checked(t.root, 'se-sub'), tab);
+      assert.deepEqual(TABS.filter((name) => !t.$(`se-panel-${name}`).hidden), [tab], `${tab}: one panel shows`);
+      assert.equal(t.ctl.state.tab, tab);
+    }
+    assert.equal(tabPath('general'), 'settings');
+    assert.equal(tabPath('server'), 'settings/server');
+    assert.equal(tabPath('nope'), 'settings');
   });
 
-  it('The table of contents at the end of the page: a jump to a late section keeps it marked; scrolling to the end marks the last section', async () => {
-    t = await mountSettings({ env: DESKTOP });
-    await asAdmin(t);
-    const page = layoutPage(t);
-    const links = t.$('se-toc').querySelectorAll('.se-toc__link').filter((l) => !l.closest('li').hidden);
-    // About is at the very end: the page can't scroll its card to the top, so it never reaches the band.
-    assert.equal(textOf(links[9]), 'About');
-    t.env.click(links[9]);
-    page.scrollTo(page.max);
+  for (const tab of ['account', 'users']) {
+    it(`Opening #settings/${tab} before the account is known opens that tab once it is`, async () => {
+      const me = { user: { id: 1, username: 'boss', role: 'admin' }, via: 'session', must_change_password: false };
+      t = await bootShell({ env: { url: `http://127.0.0.1:8100/web#settings/${tab}` }, routes: { 'GET /api/auth/me': () => delay(50, () => json(200, me)) } });
+      await settle(t.env, 200);
+      await settle(t.env, 200);
+      assert.equal(t.env.location.hash, `#settings/${tab}`);
+      assert.equal(t.$(`se-panel-${tab}`).hidden, false);
+      assert.equal(t.$('se-panel-general').hidden, true);
+    });
+  }
+
+  it("A member's #settings/users opens General at #settings once the account is known", async () => {
+    const me = { user: { id: 2, username: 'kim', role: 'member' }, via: 'session', must_change_password: false };
+    t = await bootShell({ env: { url: 'http://127.0.0.1:8100/web#settings/users' }, routes: { 'GET /api/auth/me': () => delay(50, () => json(200, me)) } });
     await settle(t.env, 200);
-    page.scrollTo(page.max);   // a late scroll event at the end (layout settling) after the jump
-    assert.equal(current(links), 'About', 'the section the listener chose stays marked');
-    assert.equal(t.doc.activeElement, t.$('se-about-title'));
-    // History is on screen at the end too.
-    page.scrollTo(1000);
     await settle(t.env, 200);
-    assert.equal(textOf(links[6]), 'History');
-    t.env.click(links[6]);
-    page.scrollTo(page.max);
-    await settle(t.env, 200);
-    page.scrollTo(page.max);
-    assert.equal(current(links), 'History');
-    // Scrolling away and back to the end by hand marks the last section.
-    page.scrollTo(1200);
-    page.scrollTo(page.max);
-    assert.equal(current(links), 'About');
-    // Below 960 px the contents are hidden: nothing is tracked.
-    t.env.setMedia('(min-width: 960px)', false);
-    page.scrollTo(0);
-    assert.equal(current(links), 'About');
+    assert.equal(t.env.location.hash, '#settings');
+    assert.equal(t.$('se-panel-general').hidden, false);
+    assert.equal(t.$('se-panel-users').hidden, true);
   });
 
-  // Leaving Settings from a lower section (AI assistant) and coming back showed the top of Settings with that
-  // section still highlighted. The shell
-  // scrolls a view to the top when it shows it, but a window that is already at the top doesn't scroll, so no
-  // scroll event comes. So when Settings is shown, the highlight follows where the page is (the
-  // first section at the top, else the section in view), a remembered jump is forgotten, and a ?shot= jump still
-  // marks its section.
-  it('Coming back to Settings marks where the page is: the first section at the top, else the one in view; a remembered jump is forgotten', async () => {
-    t = await mountSettings({ env: DESKTOP });
-    await asAdmin(t);
-    const page = layoutPage(t);
-    const links = t.$('se-toc').querySelectorAll('.se-toc__link').filter((l) => !l.closest('li').hidden);
-    const shown = { focus: 'heading', scrolled: false, reason: 'route' };
-    /** Another view on the left, then Settings again, the way the view host does it (shell/view-host.js). */
-    const leaveAndComeBack = async (y, route = t.route) => {
-      t.ctl.hide();
-      page.scrollTo(y);                  // the other view's scrolling: Settings no longer listens
-      t.ctl.show(route, shown);
-      window.scrollTo(0, y);             // the host's scroll to the top: from the top it moves nothing, no event
-      await settle(t.env);
+  it('Choosing a tab loads nothing again: the open view has its panels', async () => {
+    t = await bootShell({ routes: { 'GET /api/auth/me': () => json(200, { user: { id: 1, username: 'boss', role: 'admin' }, via: 'session', must_change_password: false }) } });
+    await settle(t.env, 5);
+    await settle(t.env, 5);
+    const before = t.env.fetch.calls.length;
+    const input = t.$('se-sub').querySelectorAll('input[name="se-sub"]').find((i) => i.value === 'server');
+    input.checked = true;
+    input.dispatchEvent(new t.env.window.Event('change', { bubbles: true }));
+    await settle(t.env, 5);
+    assert.equal(t.env.location.hash, '#settings/server');
+    assert.equal(t.env.fetch.calls.length, before);
+  });
+
+  it('Choosing a tab goes to its address (#settings/account) and back to #settings for General, and focus stays on the tab', async () => {
+    t = await bootShell({ routes: { 'GET /api/auth/me': () => json(200, { user: { id: 1, username: 'boss', role: 'admin' }, via: 'session', must_change_password: false }) } });
+    await settle(t.env, 5);
+    const pick = async (value) => {
+      const input = t.$('se-sub').querySelectorAll('input[name="se-sub"]').find((i) => i.value === value);
+      input.focus();
+      input.checked = true;
+      input.dispatchEvent(new t.env.window.Event('change', { bubbles: true }));
+      await settle(t.env, 5);
+      return input;
     };
-    // AI assistant, jumped to from the contents and read: Talk, then Settings, at the top.
-    t.env.click(links[5]);
-    page.scrollTo(1500);
-    await settle(t.env, 200);
-    assert.equal(current(links), 'AI assistant');
-    await leaveAndComeBack(0);
-    assert.equal(current(links), 'Appearance', 'at the top, the first section is marked');
-    assert.equal(links.filter((l) => l.hasAttribute('aria-current')).length, 1);
-    // Scrolled there by hand: the same.
-    page.scrollTo(1500);
-    assert.equal(current(links), 'AI assistant');
-    await leaveAndComeBack(0);
-    assert.equal(current(links), 'Appearance');
-    // Shown where the page isn't at the top (the first load keeps the browser's position): the section in view.
-    await leaveAndComeBack(1200);
-    assert.equal(current(links), 'Server');
-    // A jump remembered at the end of the page is forgotten: back at the end, the last section is marked.
-    page.scrollTo(1000);
-    await settle(t.env, 200);
-    t.env.click(links[6]);
-    page.scrollTo(page.max);
-    await settle(t.env, 200);
-    assert.equal(current(links), 'History');
-    await leaveAndComeBack(page.max);
-    assert.equal(current(links), 'About', 'the jump to History is not kept');
-    // A ?shot= jump still marks its section, through the frames after it.
-    await leaveAndComeBack(0, { ...t.route, shot: 'assistant' });
-    assert.equal(current(links), 'AI assistant');
-    assert.equal(t.doc.activeElement, t.$('se-assistant-title'));
-    await settle(t.env, 200);
-    assert.equal(current(links), 'AI assistant');
+    assert.equal(t.$('se-panel-general').hidden, false);
+    const server = await pick('server');
+    assert.equal(t.env.location.hash, '#settings/server');
+    assert.equal(t.$('se-panel-server').hidden, false);
+    assert.equal(t.$('se-panel-general').hidden, true);
+    assert.equal(t.doc.activeElement, server, 'focus stays on the tab');
+    await pick('general');
+    assert.equal(t.env.location.hash, '#settings');
+    assert.equal(t.$('se-panel-general').hidden, false);
   });
 
-  it('At the top of the page the first section is marked, even before any card reaches the band', async () => {
-    t = await mountSettings({ env: DESKTOP });
-    await asAdmin(t);
-    const page = layoutPage(t, { offset: 400 });   // the first card starts below the band 15–45 % down
-    const links = t.$('se-toc').querySelectorAll('.se-toc__link').filter((l) => !l.closest('li').hidden);
-    page.scrollTo(1200);
-    assert.equal(current(links), 'Account');
-    page.scrollTo(0);
-    assert.equal(current(links), 'Appearance');
+  it('A tab the account does not have opens General: a member has no AI assistant and no Users, signed out no Account', async () => {
+    t = await mountSettings({ tab: 'users' });
+    assert.equal(t.ctl.state.tab, 'general', 'signed out: Users is not theirs');
+    assert.equal(t.$('se-panel-general').hidden, false);
+    assert.equal(t.$('se-tab-account').hidden, true);
+    t.app.set({ account: { checked: true, user: { id: 2, username: 'mia', role: 'member' }, mustChange: false } });
+    await settle(t.env);
+    assert.deepEqual(t.$('se-sub').querySelectorAll('.seg__opt').filter((o) => !o.hidden).map((o) => o.textContent.trim()), ['General', 'Account', 'Server']);
+    t.ctl.show({ ...t.route, sub: 'assistant' }, { focus: 'keep' });
+    assert.equal(t.ctl.state.tab, 'general');
+    t.ctl.show({ ...t.route, sub: 'account' }, { focus: 'keep' });
+    assert.equal(t.ctl.state.tab, 'account');
+    // Signing out while on Account: the tab goes, and General shows.
+    t.app.set({ account: { checked: true, user: null, mustChange: false } });
+    await settle(t.env);
+    assert.equal(t.$('se-panel-account').hidden, true);
+    assert.equal(t.$('se-panel-general').hidden, false);
   });
 
-  it('The screenshot hook ?shot=server jumps to the Server section', async () => {
+  it('The screenshot hook ?shot=server opens the Server tab at the Server section', async () => {
     t = await mountSettings({ shot: 'server' });
     assert.equal(t.doc.activeElement, t.$('se-server-title'));
+    assert.equal(t.$('se-panel-server').hidden, false);
+    assert.equal(checked(t.root, 'se-sub'), 'server');
   });
 
-  it('every control has a name and a type; the live regions are the Account and Users lines and the AI assistant\'s four status lines', async () => {
+  it('every control has a name and a type; the live regions are the Account, Users and certificate lines and the AI assistant\'s four status lines', async () => {
     t = await mountSettings();
     assertAccessibleNames(t.root);
     const regions = t.root.querySelectorAll('[role="status"], [role="alert"], [aria-live]').map((el) => el.id);
     // The AI assistant's are its Assistants, Connection, Test and Save lines.
     // This server has no /api/assistant, which the section says in a plain note, not a live region.
-    assert.deepEqual(regions, ['se-account-status', 'se-users-status', 'se-ai-assts-status', 'se-ai-conn-status', 'se-ai-test-status', 'se-ai-status']);
+    assert.deepEqual(regions, ['se-account-status', 'se-ai-assts-status', 'se-ai-conn-status', 'se-ai-test-status', 'se-ai-status', 'se-users-status', 'se-cert-status']);
   });
 });

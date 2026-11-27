@@ -514,6 +514,9 @@ def _body_limit(path: str, content_type: str) -> tuple[int, int]:
     elif path == "/v1/audio/transcriptions/batch":
         # Several files, each up to OS_MAX_UPLOAD_MB, up to OS_BATCH_MAX_TOTAL_MB together.
         limit_mb = max(settings.os_max_upload_mb, settings.os_batch_max_total_mb)
+    elif path == "/api/server/certificate":
+        # Two PEM files of at most 256 KB each (src/tls.py).
+        limit_mb = 1
     else:
         limit_mb = settings.os_max_upload_mb
     form_limit = limit_mb * MB + _FORM_OVERHEAD_BYTES

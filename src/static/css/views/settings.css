@@ -1,12 +1,15 @@
 /*
  * Settings. Every selector sits inside @layer views and starts with [data-view="settings"];
  * the sections compose the shared components of components.css (card, seg, switch, chip, slider, field, buttons, status text)
- * and use the tokens only. One column (max 720px), with a sticky table of contents beside it from 960px.
+ * and use the tokens only. One column (max 720px) under a bar of tabs; each tab is a panel of sections.
  */
 @layer views {
-  [data-view="settings"] .se-layout { display: grid; gap: var(--sp-5); }
-  [data-view="settings"] .se-toc { display: none; }
-  [data-view="settings"] .se-sections { display: grid; gap: var(--sp-5); min-width: 0; max-width: 720px; }
+  /* The tabs scroll sideways when they don't fit (a narrow phone with every tab). */
+  [data-view="settings"] .se-bar { max-width: 720px; margin-bottom: var(--sp-5); overflow-x: auto; scrollbar-width: none; }
+  [data-view="settings"] .se-sub { display: flex; width: max-content; min-width: 100%; }
+  [data-view="settings"] .se-sub .seg__opt { flex: 1 0 auto; white-space: nowrap; }
+  [data-view="settings"] .se-sections { min-width: 0; max-width: 720px; }
+  [data-view="settings"] .se-panel { display: grid; gap: var(--sp-5); min-width: 0; }
 
   /* ───────────── Sections and rows ───────────── */
   [data-view="settings"] .se-section { display: grid; gap: var(--sp-4); }
@@ -239,30 +242,7 @@
     [data-view="settings"] .se-ai__picker-hint { grid-column: 1 / -1; margin-top: 0; }
   }
 
-  /* ───────────── Table of contents (desktop) ───────────── */
-  @media (min-width: 960px) {
-    [data-view="settings"] .se-layout { grid-template-columns: 11rem minmax(0, 720px); align-items: start; gap: var(--sp-6); }
-    [data-view="settings"] .se-toc {
-      position: sticky;
-      top: var(--sp-6);
-      display: block;
-    }
-    [data-view="settings"] .se-toc__list { display: grid; gap: 2px; }
-    [data-view="settings"] .se-toc__link {
-      display: flex;
-      align-items: center;
-      min-height: 36px;
-      padding: 0 var(--sp-3);
-      border-radius: var(--r-sm);
-      color: var(--text-2);
-      font-size: var(--fs-sm);
-      font-weight: var(--fw-label);
-      text-decoration: none;
-    }
-    [data-view="settings"] .se-toc__link:hover { background: var(--hover); color: var(--text); }
-    [data-view="settings"] .se-toc__link[aria-current="location"] { background: var(--accent-soft); color: var(--accent); }
-  }
-  @media (min-width: 960px) and (pointer: coarse) {
-    [data-view="settings"] .se-toc__link { min-height: 44px; }
-  }
+  /* ───────────── HTTPS certificate ───────────── */
+  [data-view="settings"] .se-cert__pem { min-height: 6.5rem; font-family: var(--font-mono); font-size: var(--fs-sm); resize: vertical; }
+  [data-view="settings"] .se-cert__print { font-size: var(--fs-sm); }
 }

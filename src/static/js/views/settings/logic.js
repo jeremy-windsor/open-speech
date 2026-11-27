@@ -53,5 +53,50 @@ export const STATE_WORDS = Object.freeze({
   connecting: 'Connecting…', online: 'Connected', offline: "Can't reach the server", unauthorized: 'Signed out', locked: 'Locked out',
 });
 
-/** The in-page sections, in order (their h2 ids are se-<name>-title). */
-export const SECTIONS = Object.freeze(['appearance', 'playback', 'account', 'users', 'server', 'assistant', 'history', 'shortcuts', 'developer', 'about']);
+/** The tabs, in order: '#settings' is General, the others '#settings/<tab>'. */
+export const TABS = Object.freeze(['general', 'account', 'assistant', 'users', 'server']);
+
+/** Each section's tab, in page order (the sections' h2 ids are se-<name>-title). */
+export const TAB_OF = Object.freeze({
+  appearance: 'general', playback: 'general', history: 'general', shortcuts: 'general',
+  account: 'account', assistant: 'assistant', users: 'users',
+  server: 'server', certificate: 'server', developer: 'server', about: 'server',
+});
+export const SECTIONS = Object.freeze(Object.keys(TAB_OF));
+
+/** PURE: the route path of a tab ('settings' for General). */
+export function tabPath(tab) {
+  return tab && tab !== 'general' && TABS.includes(tab) ? `settings/${tab}` : 'settings';
+}
+
+/**
+ * PURE: the certificate's lines for Settings › Server, from GET /api/server/certificate.
+ * @param {object|null} view
+ * @returns {{source: string, names: string, issuer: string, expires: string, print: string, warning: string}}
+ */
+export function certificateLines(view) {
+  const cert = view && view.certificate;
+  const sources = { generated: 'Self-signed, made by this server', uploaded: 'Uploaded here', env: "Set in the server's .env" };
+  const problem = String((view && view.problem) || '');
+  if (!cert) return { source: (view && sources[view.source]) || '', names: '', issuer: '', expires: '', print: '', warning: problem };
+  const day = (iso) => {
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+  };
+  const left = Number(cert.days_left);
+  const expires = cert.expired
+    ? `Expired on ${day(cert.not_after)}`
+    : `${day(cert.not_after)} (${left <= 0 ? 'today' : left === 1 ? 'in 1 day' : `in ${left} days`})`;
+  const warnings = problem ? [problem] : [];
+  if (cert.expired) warnings.push('This certificate has expired: browsers and apps refuse it.');
+  else if (left <= 14) warnings.push('This certificate expires soon.');
+  if (cert.covers_this_address === false) warnings.push("It isn't for the address you opened this page with, so your browser shows a warning for it.");
+  return {
+    source: sources[view.source] || '',
+    names: (cert.names || []).join(', '),
+    issuer: cert.self_signed ? 'Itself (self-signed)' : String(cert.issuer || ''),
+    expires,
+    print: String(cert.fingerprint_sha256 || ''),
+    warning: warnings.join(' '),
+  };
+}

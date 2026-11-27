@@ -6,6 +6,7 @@ import asyncio
 import logging
 import reprlib
 import shutil
+import sys
 import time
 from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError
@@ -51,6 +52,7 @@ from src.routes import health as health_routes
 from src.routes import models as model_routes
 from src.routes import reader as reader_routes
 from src.routes import realtime as realtime_routes
+from src.routes import server as server_routes
 from src.routes import streaming as streaming_routes
 from src.routes import stt as stt_routes
 from src.routes import studio as studio_routes
@@ -97,7 +99,7 @@ def uvicorn_log_level(level: str) -> str:
 configure_logging(settings.os_log_level)
 logger = logging.getLogger("open-speech")
 
-__version__ = "0.19.1"
+__version__ = "0.20.0"
 STATIC_DIR = Path(__file__).parent / "static"
 
 
@@ -705,6 +707,7 @@ def create_app() -> FastAPI:
         )
     )
 
+    app.include_router(server_routes.create_router(get_settings=lambda: settings))
     app.include_router(web_routes.create_router(static_dir=STATIC_DIR))
     app.mount("/static", web_routes.RevalidatingStaticFiles(directory=str(STATIC_DIR)), name="static")
     return app
@@ -717,22 +720,31 @@ def main() -> None:
     """Serve the app with uvicorn: `python -m src.main`, as the image's entrypoint runs it."""
     import uvicorn
 
-    from src.ssl_utils import DEFAULT_CERT_FILE, DEFAULT_KEY_FILE, ensure_ssl_certs
+    from src import tls
 
     kwargs: dict = dict(host=settings.os_host, port=settings.os_port,
                         log_level=uvicorn_log_level(settings.os_log_level))
 
-    if settings.os_ssl_enabled:
-        cert = settings.os_ssl_certfile or DEFAULT_CERT_FILE
-        key = settings.os_ssl_keyfile or DEFAULT_KEY_FILE
-        ensure_ssl_certs(cert, key, settings.os_tls_extra_sans)
-        kwargs["ssl_certfile"] = cert
-        kwargs["ssl_keyfile"] = key
-        logger.info("Listening on https://%s:%d", settings.os_host, settings.os_port)
-    else:
+    if not settings.os_ssl_enabled:
         logger.info("Listening on http://%s:%d", settings.os_host, settings.os_port)
+        uvicorn.run(app, **kwargs)
+        return
 
-    uvicorn.run(app, **kwargs)
+    kwargs["ssl_certfile"], kwargs["ssl_keyfile"] = tls.prepare(settings)
+    logger.info("Listening on https://%s:%d", settings.os_host, settings.os_port)
+    # As uvicorn.run, keeping the TLS context: a certificate uploaded in Settings is served while it runs.
+    config = uvicorn.Config(app, **kwargs)
+    config.load()
+    tls.serving(config.ssl, lambda cert, key: uvicorn.config.create_ssl_context(
+        certfile=cert, keyfile=key, password=None, ssl_version=config.ssl_version, cert_reqs=config.ssl_cert_reqs,
+        ca_certs=config.ssl_ca_certs, ciphers=config.ssl_ciphers))
+    server = uvicorn.Server(config)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    if not server.started:
+        sys.exit(3)
 
 
 if __name__ == "__main__":

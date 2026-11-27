@@ -17,7 +17,15 @@ from tests.ui_coverage import missing
 PARTIAL = ui.PARTIALS_DIR / "settings.html"
 CSS = ui.CSS_ROOT / "views" / "settings.css"
 JS_DIR = ui.JS_ROOT / "views" / "settings"
-SECTIONS = ("appearance", "playback", "account", "users", "server", "assistant", "history", "shortcuts", "developer", "about")
+# The sections of each tab, in page order.
+TABS = {
+    "general": ("appearance", "playback", "history", "shortcuts"),
+    "account": ("account",),
+    "assistant": ("assistant",),
+    "users": ("users",),
+    "server": ("server", "certificate", "developer", "about"),
+}
+SECTIONS = tuple(name for names in TABS.values() for name in names)
 LOGIC = JS_DIR / "assistant-logic.js"
 
 
@@ -66,9 +74,8 @@ def test_every_v7_inventory_id_and_defect_has_a_test():
 
 
 def test_sections_in_order_with_their_heading_ids():
-    """Nine sections (the seven settings sections, the AI assistant after Server, and
-    Developer before About), each a card labelled by its h2 se-<name>-title (the
-    shell's Connection settings hand-off focuses #se-connection-title); one focusable h1; no placeholder marker."""
+    """Eleven sections in five tab panels, each a card labelled by its h2 se-<name>-title (the shell's hand-offs
+    focus se-account-title and se-assistant-title); one focusable h1; no placeholder marker."""
     t = tree()
     h1s = ui.select(t, "h1")
     assert len(h1s) == 1 and h1s[0].id == "se-title" and h1s[0].get("tabindex") == "-1" and h1s[0].has("data-view-heading")
@@ -79,13 +86,46 @@ def test_sections_in_order_with_their_heading_ids():
     assert not ui.select(t, "[data-stub-body], [data-stub]")
 
 
-def test_the_table_of_contents_lists_every_section_and_never_routes_away():
-    """The in-page links point at the section headings and keep the route (#settings)."""
-    toc = node("se-toc")
-    assert toc.tag == "nav" and toc.get("aria-label") == "Settings sections"
-    links = ui.select(toc, "a.se-toc__link")
-    assert [link.get("data-target") for link in links] == [f"se-{name}-title" for name in SECTIONS]
-    assert {link.get("href") for link in links} == {"#settings"}
+def test_the_tabs_are_a_radio_group_and_every_section_sits_in_its_tabs_panel():
+    """The tab bar is a radiogroup labelled by the page heading, General checked; each tab has one panel holding its
+    sections, and every panel but General starts hidden. Account and Users show once the account has them. The
+    logic module and the router name the same tabs."""
+    t = tree()
+    bar = node("se-sub")
+    assert bar.get("role") == "radiogroup" and bar.get("aria-labelledby") == "se-title"
+    options = ui.select(bar, 'input[name="se-sub"]')
+    assert [o.get("value") for o in options] == list(TABS)
+    assert [o.get("value") for o in options if o.has("checked")] == ["general"]
+    assert [ui.visible_text(node(f"se-tab-{tab}")) for tab in TABS] == ["General", "Account", "AI assistant", "Users", "Server"]
+    assert [tab for tab in TABS if node(f"se-tab-{tab}").has("hidden")] == ["account", "users"]
+    panels = ui.select(t, ".se-panel")
+    assert [p.get("id") for p in panels] == [f"se-panel-{tab}" for tab in TABS]
+    assert [p.get("data-panel") for p in panels if not p.has("hidden")] == ["general"]
+    for tab, names in TABS.items():
+        held = [h.id for h in ui.select(node(f"se-panel-{tab}"), "h2")]
+        assert held == [f"se-{name}-title" for name in names], tab
+    logic = (JS_DIR / "logic.js").read_text(encoding="utf-8")
+    assert "export const TABS = Object.freeze(['general', 'account', 'assistant', 'users', 'server']);" in logic
+    router = (JS_DIR.parent.parent / "core" / "router.js").read_text(encoding="utf-8")
+    assert "settings: Object.freeze(['', 'account', 'assistant', 'users', 'server'])," in router
+    assert ui.by_id(t, "se-toc") is None
+
+
+def test_the_certificate_section_is_an_admins_form_with_labelled_fields_and_file_inputs_behind_labels():
+    """HTTPS certificate starts hidden (certificate.js shows it to admins); its two PEM fields are labelled text
+    areas, each with a file input behind a label; nothing in it holds a key."""
+    host = section("certificate")
+    assert host.has("hidden") and host.get("id") == "se-certificate"
+    assert ui.accessible_name(node("se-cert-pem"), tree()) == "Certificate (PEM, with its chain)"
+    assert ui.accessible_name(node("se-cert-key"), tree()) == "Private key (PEM, without a passphrase)"
+    for field in ("pem", "key"):
+        area = node(f"se-cert-{field}")
+        assert area.tag == "textarea" and area.get("autocomplete") == "off" and area.get("spellcheck") == "false"
+        picker = node(f"se-cert-{field}-file")
+        assert picker.get("type") == "file" and "visually-hidden" in picker.classes
+        assert node(f"se-cert-{field}-choose").tag == "label" and node(f"se-cert-{field}-choose").get("for") == picker.id
+    assert node("se-cert-form").has("hidden") and node("se-cert-remove").has("hidden")
+    assert node("se-cert-status").get("role") == "status"
 
 
 def test_no_api_key_field_anywhere_and_the_account_section_holds_api_tokens():
@@ -126,12 +166,12 @@ def test_appearance_and_playback_controls_are_labelled_groups():
     role=radio chips; the slider has the 0.5–3.5× range in 0.05 steps; the switches are role=switch."""
     t = tree()
     groups = {g.get("id") or ui.by_id(t, g.get("aria-labelledby")).text_content(): g for g in ui.select(t, '[role="radiogroup"]')}
-    assert len(groups) == 8   # theme, motion, open on, speed presets, skip back, skip forward, step, track
+    assert len(groups) == 9   # the tabs, theme, motion, open on, speed presets, skip back, skip forward, step, track
     for group in groups.values():
         label = ui.by_id(t, group.get("aria-labelledby") or "")
         assert label is not None and ui.visible_text(label)
     names = {i.get("name") for i in ui.select(t, 'input[type="radio"]')}
-    assert names == {"se-theme", "se-motion", "se-start", "se-skip-back", "se-skip-forward", "se-step", "se-track"}
+    assert names == {"se-sub", "se-theme", "se-motion", "se-start", "se-skip-back", "se-skip-forward", "se-step", "se-track"}
     values = lambda name: [i.get("value") for i in ui.select(t, f'input[name="{name}"]')]  # noqa: E731
     assert values("se-theme") == ["system", "light", "dark"]
     assert values("se-motion") == ["system", "reduce", "full"]
@@ -146,9 +186,9 @@ def test_appearance_and_playback_controls_are_labelled_groups():
     assert (speed.get("min"), speed.get("max"), speed.get("step")) == ("0.5", "3.5", "0.05")
     switches = [i.id for i in ui.select(t, 'input[role="switch"]')]
     assert switches == [
-        "se-snap", "se-fade", "se-wake", "se-ai-conn-tls", "se-ai-conn-template",
+        "se-snap", "se-fade", "se-wake", "se-shortcuts", "se-ai-conn-tls", "se-ai-conn-template",
         "se-ai-conn-stream",
-        "se-ai-show-thinking", "se-ai-speak-errors", "se-shortcuts", "se-show-live",
+        "se-ai-show-thinking", "se-ai-speak-errors", "se-show-live",
     ]
     assert "Not available on iPhone" in ui.visible_text(node("se-fade-hint"))
 
@@ -677,15 +717,15 @@ def test_the_ai_connection_css_wraps_every_row_at_narrow_widths():
 # ───────────────────────────── the view CSS ─────────────────────────────
 
 
-def test_one_column_with_a_sticky_table_of_contents_on_desktop():
-    """The sections are one column of at most 720px; the table of contents is hidden below 960px and
-    sticky beside the column from 960px."""
+def test_one_column_under_a_bar_of_tabs_that_scrolls_sideways_when_narrow():
+    """The sections are one column of at most 720px; the tab bar is as wide, scrolls sideways when its tabs don't
+    fit, and its tabs never wrap or shrink."""
     assert decls('[data-view="settings"] .se-sections')["max-width"] == "720px"
-    assert decls('[data-view="settings"] .se-toc')["display"] == "none"
-    desk = decls('[data-view="settings"] .se-toc', "min-width: 960px")
-    assert desk["position"] == "sticky" and desk["display"] == "block"
-    layout = decls('[data-view="settings"] .se-layout', "min-width: 960px")
-    assert "720px" in layout["grid-template-columns"]
+    bar = decls('[data-view="settings"] .se-bar')
+    assert bar["max-width"] == "720px" and bar["overflow-x"] == "auto"
+    assert decls('[data-view="settings"] .se-sub .seg__opt')["white-space"] == "nowrap"
+    assert decls('[data-view="settings"] .se-panel')["display"] == "grid"
+    assert not [sel for sel, _body, _chain in ui.css_rules(CSS) if "se-toc" in sel or "se-layout" in sel]
 
 
 def test_rows_reflow_by_the_card_width_and_the_status_line_stays_in_the_tree():

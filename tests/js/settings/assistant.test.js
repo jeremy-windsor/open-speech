@@ -400,7 +400,7 @@ const SPEAK_VOICE = Object.freeze({ model: 'kokoro', voice: 'af_heart', label: '
 /** Settings with the fake AI server, Speak's voice set, and the section loaded. */
 async function mountAssistant({ server = {}, routes = {}, seed = {}, speakVoice = SPEAK_VOICE, env } = {}) {
   const fake = fakeAssistant(server);
-  t = await mountSettings({ routes: { ...fake.routes, ...routes }, seed, env });
+  t = await mountSettings({ tab: 'assistant', routes: { ...fake.routes, ...routes }, seed, env });
   t.server = fake.state;
   t.app.set({ speakVoice });
   await settle(t.env);
@@ -440,21 +440,21 @@ async function answerPrompt(value) {
 }
 
 describe('settings/assistant: the section', () => {
-  it('is listed in the contents after Server, with its heading; the screenshot hook ?shot=assistant jumps to it', async () => {
+  it('has a tab of its own after Account, with its heading; the screenshot hook ?shot=assistant opens it', async () => {
     await mountAssistant();
-    const links = $('se-toc').querySelectorAll('.se-toc__link');
-    const link = links.find((l) => l.getAttribute('data-target') === 'se-assistant-title');
-    assert.ok(link, 'a contents link');
-    assert.equal(textOf(link), 'AI assistant');
-    assert.equal(links.indexOf(link), links.findIndex((l) => l.getAttribute('data-target') === 'se-server-title') + 1);
+    const options = $('se-sub').querySelectorAll('.seg__opt');
+    const option = options.find((o) => textOf(o) === 'AI assistant');
+    assert.ok(option, 'a tab');
+    assert.equal(options.indexOf(option), options.findIndex((o) => textOf(o) === 'Account') + 1);
     const heading = $('se-assistant-title');
     assert.equal(heading.localName, 'h2');
     assert.equal(textOf(heading), 'AI assistant');
-    t.env.click(link);
-    assert.equal(t.doc.activeElement, heading);
+    assert.equal(heading.closest('.se-panel').id, 'se-panel-assistant');
+    assert.equal($('se-panel-assistant').hidden, false);
     t.env.restore();
     t = await mountSettings({ routes: fakeAssistant().routes, shot: 'assistant' });
     assert.equal(t.doc.activeElement, t.$('se-assistant-title'));
+    assert.equal(t.$('se-panel-assistant').hidden, false);
   });
 
   it('off: the status says so and how to turn it on, which is the Connection form now (no restart); the presets are hidden and none is asked for', async () => {
@@ -1050,7 +1050,7 @@ function actionRoutes(fake, kept) {
 
 async function mountWithActions({ stored = {}, kept = {} } = {}) {
   const fake = fakeAssistant({ stored });
-  t = await mountSettings({ routes: actionRoutes(fake, kept) });
+  t = await mountSettings({ tab: 'assistant', routes: actionRoutes(fake, kept) });
   t.server = fake.state;
   t.kept = kept;
   t.app.set({ speakVoice: SPEAK_VOICE });
@@ -1116,7 +1116,7 @@ describe('settings/assistant: the Ask AI fields', () => {
     const fake = fakeAssistant();
     const routes = actionRoutes(fake, {});
     routes['PUT /api/assistant/presets/:id'] = () => json(422, { error: { message: 'inputs must be a list of text, transcript or document', code: 'validation_error', param: 'inputs' } });
-    t = await mountSettings({ routes });
+    t = await mountSettings({ tab: 'assistant', routes });
     t.server = fake.state;
     await settle(t.env);
     await settle(t.env);

@@ -298,6 +298,16 @@ limited separately; see [Upload and body limits](API.md#upload-and-body-limits).
 
 ## TLS certificates
 
+An admin can give the server a certificate of its own in **Settings › Server › HTTPS certificate**, or with
+`PUT /api/server/certificate` (the certificate with its chain and the private key, both PEM): the server checks that the
+key is the certificate's, is RSA or ECDSA (P-256, P-384, P-521) and has no passphrase, and that the certificate is
+in its validity period, keeps both beside the self-signed pair (the key with mode `600`, never returned) and serves
+the new certificate to new connections at once, with no restart. `DELETE /api/server/certificate` goes back to the
+self-signed one. A renewal job can send the new pair with an admin's API token. If the stored pair can no longer be
+loaded at a start, the server logs an error, serves the self-signed one and says so in Settings. The server issues
+no TLS session tickets, so a returning client gets the certificate in use too. With `OS_SSL_CERTFILE` and
+`OS_SSL_KEYFILE` set, the certificate is `.env`'s: Settings shows it and changes nothing.
+
 ```bash
 # Your own certificate: set both, to files that exist
 OS_SSL_CERTFILE=/certs/cert.pem

@@ -58,7 +58,7 @@ describe('Talk view: off and loading', () => {
     assert.equal(t.env.fetch.callsTo('GET /api/assistant/presets').length, 0);
     t.env.click(t.$('tk-open-settings'));
     await settle(t.env);
-    assert.equal(t.env.location.hash, '#settings');
+    assert.equal(t.env.location.hash, '#settings/assistant');
   });
 
   it('a load that fails shows why with Retry; a refused key says "Signed out"', async () => {

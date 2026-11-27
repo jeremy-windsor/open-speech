@@ -164,7 +164,7 @@ const TWO = Object.freeze([
 
 async function mountList(options = {}) {
   const fake = fakeServer(options);
-  t = await mountSettings({ routes: fake.routes });
+  t = await mountSettings({ tab: 'assistant', routes: fake.routes });
   t.server = fake.state;
   await settle(t.env);
   await settle(t.env);
@@ -531,7 +531,7 @@ describe('settings/assistant-list: the list', () => {
   it('a server without saved assistants keeps the single connection: no list, no Name', async () => {
     const fake = fakeServer({ env: { url: LAPTOP } });
     delete fake.routes['GET /api/assistant/assistants'];
-    t = await mountSettings({ routes: fake.routes });
+    t = await mountSettings({ tab: 'assistant', routes: fake.routes });
     await settle(t.env);
     await settle(t.env);
     assert.equal(shown('se-ai-assts'), false);

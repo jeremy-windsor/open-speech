@@ -271,7 +271,7 @@ The server's own settings, with their source defaults.
 | `OS_RATE_LIMIT` | `0` | Requests per minute per client address, WebSocket handshakes included; `0` disables |
 | `OS_RATE_LIMIT_BURST` | `0` | Burst bucket size; `0` = `OS_RATE_LIMIT` |
 | `OS_SSL_ENABLED` | `true` | Enable HTTPS |
-| `OS_SSL_CERTFILE` | `""` | TLS cert path; empty uses a generated cert in `/var/lib/open-speech/certs`. Set together with `OS_SSL_KEYFILE` |
+| `OS_SSL_CERTFILE` | `""` | TLS cert path; empty uses the certificate uploaded in Settings › Server, or a generated one in `/var/lib/open-speech/certs`. Set together with `OS_SSL_KEYFILE`; with either set, Settings shows the certificate and can't change it |
 | `OS_SSL_KEYFILE` | `""` | TLS key path; empty uses the generated key. Set together with `OS_SSL_CERTFILE` |
 | `OS_TLS_EXTRA_SANS` | `""` | Extra comma-separated DNS/IP names for generated self-signed certs |
 | `OS_VOICE_LIBRARY_PATH` | `/home/openspeech/data/voices` | Stored voice reference directory, a folder per account in `users/`, and `shared/` for recordings from before accounts that shared presets name |

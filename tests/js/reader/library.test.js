@@ -89,7 +89,7 @@ describe('views/reader/library', () => {
     assert.equal($('rd-add').hidden, true);
     ctx.env.click(empty.querySelector('[data-action="open-settings"]'));
     await settle(ctx.env, 50);
-    assert.equal(location.hash, '#settings');
+    assert.equal(location.hash, '#settings/account', 'the Account tab, which opens once signed in');
   });
 
   it('[RL-03] an empty library says so and "Add your first document" opens the Add sheet', async () => {

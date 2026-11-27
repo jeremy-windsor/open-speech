@@ -1,25 +1,20 @@
-<!-- Settings: one column of sections with an in-page table of contents on desktop. Every
+<!-- Settings: tabs (General, Account, AI assistant, Users, Server), each a panel of sections. Every
      control works; there are no placeholders. Section headings are se-<name>-title. -->
 <header class="view-head">
   <h1 id="se-title" class="view-head__title" data-view-heading tabindex="-1">Settings</h1>
 </header>
-<div class="se-layout">
-  <nav class="se-toc" id="se-toc" aria-label="Settings sections">
-    <ul class="se-toc__list">
-      <li><a class="se-toc__link" href="#settings" data-target="se-appearance-title">Appearance</a></li>
-      <li><a class="se-toc__link" href="#settings" data-target="se-playback-title">Playback</a></li>
-      <li id="se-toc-account" hidden><a class="se-toc__link" href="#settings" data-target="se-account-title">Account</a></li>
-      <li id="se-toc-users" hidden><a class="se-toc__link" href="#settings" data-target="se-users-title">Users</a></li>
-      <li><a class="se-toc__link" href="#settings" data-target="se-server-title">Server</a></li>
-      <li><a class="se-toc__link" href="#settings" data-target="se-assistant-title">AI assistant</a></li>
-      <li><a class="se-toc__link" href="#settings" data-target="se-history-title">History</a></li>
-      <li><a class="se-toc__link" href="#settings" data-target="se-shortcuts-title">Shortcuts</a></li>
-      <li><a class="se-toc__link" href="#settings" data-target="se-developer-title">Developer</a></li>
-      <li><a class="se-toc__link" href="#settings" data-target="se-about-title">About</a></li>
-    </ul>
-  </nav>
+<div class="se-bar" id="se-bar">
+  <div class="seg se-seg se-sub" id="se-sub" role="radiogroup" aria-labelledby="se-title">
+    <label class="seg__opt" id="se-tab-general"><input class="seg__input" type="radio" name="se-sub" value="general" checked><span>General</span></label>
+    <label class="seg__opt" id="se-tab-account" hidden><input class="seg__input" type="radio" name="se-sub" value="account"><span>Account</span></label>
+    <label class="seg__opt" id="se-tab-assistant"><input class="seg__input" type="radio" name="se-sub" value="assistant"><span>AI assistant</span></label>
+    <label class="seg__opt" id="se-tab-users" hidden><input class="seg__input" type="radio" name="se-sub" value="users"><span>Users</span></label>
+    <label class="seg__opt" id="se-tab-server"><input class="seg__input" type="radio" name="se-sub" value="server"><span>Server</span></label>
+  </div>
+</div>
 
-  <div class="se-sections">
+<div class="se-sections">
+  <div class="se-panel" id="se-panel-general" data-panel="general">
     <section class="card se-section" aria-labelledby="se-appearance-title">
       <h2 class="se-section__title" id="se-appearance-title">Appearance</h2>
       <div class="se-row">
@@ -153,6 +148,27 @@
       </div>
     </section>
 
+    <section class="card se-section" aria-labelledby="se-history-title">
+      <h2 class="se-section__title" id="se-history-title">History</h2>
+      <p class="se-text">History is kept on the server. Turn it off or limit it with <code>OS_HISTORY_ENABLED</code> and <code>OS_HISTORY_MAX_ENTRIES</code> (restart required).</p>
+      <div class="se-actions">
+        <a class="btn btn--secondary" id="se-history-link" href="#history"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-history"></use></svg><span class="btn__label">Manage history</span></a>
+      </div>
+    </section>
+
+    <section class="card se-section" aria-labelledby="se-shortcuts-title">
+      <h2 class="se-section__title" id="se-shortcuts-title">Shortcuts</h2>
+      <div class="se-row se-row--switch">
+        <label class="switch"><input type="checkbox" role="switch" class="switch__input" id="se-shortcuts" aria-describedby="se-shortcuts-hint" checked><span class="switch__track" aria-hidden="true"></span><span>Single-key shortcuts</span></label>
+        <p class="se-row__hint" id="se-shortcuts-hint">Keys such as ? and g then s work while focus isn't in a text field. Turn them off if they get in the way of a screen reader or speech input.</p>
+      </div>
+      <div class="se-actions">
+        <button type="button" class="btn btn--secondary" id="se-shortcuts-show"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-keyboard"></use></svg><span class="btn__label">Show all shortcuts</span></button>
+      </div>
+    </section>
+  </div>
+
+  <div class="se-panel" id="se-panel-account" data-panel="account" hidden>
     <!-- Account (js/views/settings/account.js): who is signed in, the password, two-step sign-in
          (js/views/settings/twostep.js), the API tokens, the signed-in devices and Sign out. -->
     <section class="card se-section" id="se-account" aria-labelledby="se-account-title" hidden>
@@ -269,56 +285,9 @@
       </div>
       <p class="status-text se-acct__status" id="se-account-status" role="status"></p>
     </section>
+  </div>
 
-    <!-- Users (admins, js/views/settings/users.js): every account with its role and state, and
-         Add a user. Changes ask for the password again when it was entered over 15 minutes ago. -->
-    <section class="card se-section" id="se-users" aria-labelledby="se-users-title" hidden>
-      <h2 class="se-section__title" id="se-users-title">Users</h2>
-      <ul class="se-acct__list" id="se-users-list" aria-labelledby="se-users-title"></ul>
-      <form class="se-acct__group" id="se-user-form" novalidate aria-labelledby="se-user-add-title">
-        <h3 class="se-acct__title" id="se-user-add-title">Add a user</h3>
-        <div class="field">
-          <label class="field__label" for="se-user-name">User name</label>
-          <input class="input" id="se-user-name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64">
-        </div>
-        <div class="field">
-          <label class="field__label" for="se-user-password">First password</label>
-          <input class="input" id="se-user-password" type="password" autocomplete="new-password" maxlength="128" aria-describedby="se-user-password-hint">
-          <p class="field__hint" id="se-user-password-hint">12 to 128 characters. They choose their own when they first sign in.</p>
-        </div>
-        <div class="field">
-          <label class="field__label" for="se-user-role">Role</label>
-          <select class="select" id="se-user-role">
-            <option value="member" selected>Member: speak, transcribe, read and talk</option>
-            <option value="admin">Admin: also models, the AI connection and users</option>
-          </select>
-        </div>
-        <p class="field__error" id="se-user-error" hidden></p>
-        <div class="se-actions">
-          <button type="submit" class="btn btn--primary" id="se-user-add"><span class="btn__label">Add user</span></button>
-        </div>
-      </form>
-      <p class="status-text se-acct__status" id="se-users-status" role="status"></p>
-    </section>
-
-    <section class="card se-section" aria-labelledby="se-server-title">
-      <h2 class="se-section__title" id="se-server-title">Server</h2>
-      <dl class="kv se-kv">
-        <dt>Status</dt><dd id="se-server-state">Connecting…</dd>
-        <dt>Version</dt><dd class="tabular" id="se-server-version">Unknown</dd>
-        <dt>Revision</dt><dd id="se-server-revision">Unknown</dd>
-        <dt>Loaded models</dt><dd id="se-server-models">None</dd>
-        <dt>Address</dt><dd class="mono" id="se-server-origin"></dd>
-        <dt>Secure connection</dt><dd id="se-server-secure"></dd>
-      </dl>
-      <div class="se-actions">
-        <button type="button" class="btn btn--secondary" id="se-server-check"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-refresh"></use></svg><span class="btn__label">Check again</span></button>
-        <!-- Not /docs or /redoc: those pages load an unpinned script from a CDN on this origin, where you are signed
-             in, and stay blank offline. /openapi.json is the same API description with no script. -->
-        <a class="btn btn--ghost" id="se-server-docs" href="/openapi.json" target="_blank" rel="noopener"><span class="btn__label">API schema (JSON)</span><span class="visually-hidden"> (opens in a new tab)</span><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-external"></use></svg></a>
-      </div>
-    </section>
-
+  <div class="se-panel" id="se-panel-assistant" data-panel="assistant" hidden>
     <!-- AI assistant: the status from GET /api/assistant, the saved assistants (js/views/settings/assistant-list.js),
          the Connection (js/views/settings/assistant-connection.js), then the AI preset
          picker and editor, Preview and Test (js/views/settings/assistant.js). Off, the status, how to turn it on
@@ -721,24 +690,102 @@
         </form>
       </div>
     </section>
+  </div>
 
-    <section class="card se-section" aria-labelledby="se-history-title">
-      <h2 class="se-section__title" id="se-history-title">History</h2>
-      <p class="se-text">History is kept on the server. Turn it off or limit it with <code>OS_HISTORY_ENABLED</code> and <code>OS_HISTORY_MAX_ENTRIES</code> (restart required).</p>
+  <div class="se-panel" id="se-panel-users" data-panel="users" hidden>
+    <!-- Users (admins, js/views/settings/users.js): every account with its role and state, and
+         Add a user. Changes ask for the password again when it was entered over 15 minutes ago. -->
+    <section class="card se-section" id="se-users" aria-labelledby="se-users-title" hidden>
+      <h2 class="se-section__title" id="se-users-title">Users</h2>
+      <ul class="se-acct__list" id="se-users-list" aria-labelledby="se-users-title"></ul>
+      <form class="se-acct__group" id="se-user-form" novalidate aria-labelledby="se-user-add-title">
+        <h3 class="se-acct__title" id="se-user-add-title">Add a user</h3>
+        <div class="field">
+          <label class="field__label" for="se-user-name">User name</label>
+          <input class="input" id="se-user-name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64">
+        </div>
+        <div class="field">
+          <label class="field__label" for="se-user-password">First password</label>
+          <input class="input" id="se-user-password" type="password" autocomplete="new-password" maxlength="128" aria-describedby="se-user-password-hint">
+          <p class="field__hint" id="se-user-password-hint">12 to 128 characters. They choose their own when they first sign in.</p>
+        </div>
+        <div class="field">
+          <label class="field__label" for="se-user-role">Role</label>
+          <select class="select" id="se-user-role">
+            <option value="member" selected>Member: speak, transcribe, read and talk</option>
+            <option value="admin">Admin: also models, the AI connection and users</option>
+          </select>
+        </div>
+        <p class="field__error" id="se-user-error" hidden></p>
+        <div class="se-actions">
+          <button type="submit" class="btn btn--primary" id="se-user-add"><span class="btn__label">Add user</span></button>
+        </div>
+      </form>
+      <p class="status-text se-acct__status" id="se-users-status" role="status"></p>
+    </section>
+  </div>
+
+  <div class="se-panel" id="se-panel-server" data-panel="server" hidden>
+    <section class="card se-section" aria-labelledby="se-server-title">
+      <h2 class="se-section__title" id="se-server-title">Server</h2>
+      <dl class="kv se-kv">
+        <dt>Status</dt><dd id="se-server-state">Connecting…</dd>
+        <dt>Version</dt><dd class="tabular" id="se-server-version">Unknown</dd>
+        <dt>Revision</dt><dd id="se-server-revision">Unknown</dd>
+        <dt>Loaded models</dt><dd id="se-server-models">None</dd>
+        <dt>Address</dt><dd class="mono" id="se-server-origin"></dd>
+        <dt>Secure connection</dt><dd id="se-server-secure"></dd>
+      </dl>
       <div class="se-actions">
-        <a class="btn btn--secondary" id="se-history-link" href="#history"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-history"></use></svg><span class="btn__label">Manage history</span></a>
+        <button type="button" class="btn btn--secondary" id="se-server-check"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-refresh"></use></svg><span class="btn__label">Check again</span></button>
+        <!-- Not /docs or /redoc: those pages load an unpinned script from a CDN on this origin, where you are signed
+             in, and stay blank offline. /openapi.json is the same API description with no script. -->
+        <a class="btn btn--ghost" id="se-server-docs" href="/openapi.json" target="_blank" rel="noopener"><span class="btn__label">API schema (JSON)</span><span class="visually-hidden"> (opens in a new tab)</span><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-external"></use></svg></a>
       </div>
     </section>
 
-    <section class="card se-section" aria-labelledby="se-shortcuts-title">
-      <h2 class="se-section__title" id="se-shortcuts-title">Shortcuts</h2>
-      <div class="se-row se-row--switch">
-        <label class="switch"><input type="checkbox" role="switch" class="switch__input" id="se-shortcuts" aria-describedby="se-shortcuts-hint" checked><span class="switch__track" aria-hidden="true"></span><span>Single-key shortcuts</span></label>
-        <p class="se-row__hint" id="se-shortcuts-hint">Keys such as ? and g then s work while focus isn't in a text field. Turn them off if they get in the way of a screen reader or speech input.</p>
-      </div>
-      <div class="se-actions">
-        <button type="button" class="btn btn--secondary" id="se-shortcuts-show"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-keyboard"></use></svg><span class="btn__label">Show all shortcuts</span></button>
-      </div>
+    <!-- HTTPS certificate (admins): GET, PUT and DELETE /api/server/certificate (js/views/settings/certificate.js).
+         The key is sent once and never read back. -->
+    <section class="card se-section" id="se-certificate" aria-labelledby="se-certificate-title" hidden>
+      <h2 class="se-section__title" id="se-certificate-title">HTTPS certificate</h2>
+      <p class="se-text">The certificate browsers and apps see when they open this server. The self-signed one works, with a warning to accept; passkeys and most apps other than browsers need one they trust.</p>
+      <dl class="kv se-kv" id="se-cert-info" hidden>
+        <dt>In use</dt><dd id="se-cert-source"></dd>
+        <dt>Issued to</dt><dd id="se-cert-names"></dd>
+        <dt>Issued by</dt><dd id="se-cert-issuer"></dd>
+        <dt>Expires</dt><dd id="se-cert-expires"></dd>
+        <dt>Fingerprint (SHA-256)</dt><dd class="mono se-cert__print" id="se-cert-print"></dd>
+      </dl>
+      <p class="se-note" id="se-cert-warning" hidden></p>
+      <p class="se-note" id="se-cert-locked" hidden></p>
+      <form class="se-acct__group" id="se-cert-form" novalidate aria-labelledby="se-cert-form-title" hidden>
+        <h3 class="se-acct__title" id="se-cert-form-title">Use your own certificate</h3>
+        <div class="field">
+          <label class="field__label" for="se-cert-pem">Certificate (PEM, with its chain)</label>
+          <textarea class="textarea se-cert__pem" id="se-cert-pem" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="-----BEGIN CERTIFICATE-----" aria-describedby="se-cert-pem-error"></textarea>
+          <div class="se-actions">
+            <input type="file" class="visually-hidden" id="se-cert-pem-file" accept=".pem,.crt,.cer,.cert,.txt">
+            <label class="btn btn--secondary btn--sm" id="se-cert-pem-choose" for="se-cert-pem-file"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-upload"></use></svg><span class="btn__label">Choose the certificate file…</span></label>
+          </div>
+          <p class="field__error" id="se-cert-pem-error" hidden></p>
+        </div>
+        <div class="field">
+          <label class="field__label" for="se-cert-key">Private key (PEM, without a passphrase)</label>
+          <textarea class="textarea se-cert__pem" id="se-cert-key" rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="-----BEGIN PRIVATE KEY-----" aria-describedby="se-cert-key-hint se-cert-key-error"></textarea>
+          <div class="se-actions">
+            <input type="file" class="visually-hidden" id="se-cert-key-file" accept=".pem,.key,.txt">
+            <label class="btn btn--secondary btn--sm" id="se-cert-key-choose" for="se-cert-key-file"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-upload"></use></svg><span class="btn__label">Choose the key file…</span></label>
+          </div>
+          <p class="field__hint" id="se-cert-key-hint">The server keeps it for itself and never shows it again.</p>
+          <p class="field__error" id="se-cert-key-error" hidden></p>
+        </div>
+        <p class="field__error" id="se-cert-error" hidden></p>
+        <div class="se-actions">
+          <button type="submit" class="btn btn--primary" id="se-cert-save"><span class="btn__label">Use this certificate</span></button>
+          <button type="button" class="btn btn--danger-ghost" id="se-cert-remove" hidden><span class="btn__label">Use the self-signed certificate again…</span></button>
+        </div>
+      </form>
+      <p class="status-text se-acct__status" id="se-cert-status" role="status"></p>
     </section>
 
     <!-- Developer tools, off by default: Speak › Live, a streaming test of /v1/audio/speech/stream. -->

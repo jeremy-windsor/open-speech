@@ -733,7 +733,7 @@ export function createTalkView(root, deps = {}) {
   }
 
   async function openAiSettings() {
-    await navigate('settings', { focus: 'heading' });
+    await navigate('settings/assistant', { focus: 'heading' });
     const target = document.getElementById('se-assistant-title');
     if (target) {
       if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');

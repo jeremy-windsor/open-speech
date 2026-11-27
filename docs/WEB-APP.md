@@ -103,11 +103,19 @@ internet access.
   isolated worker that doesn't answer reads "Worker offline", not "Not installed". One that answers but
   can't run, such as a worker whose torch build has no code for the GPU, reads "Worker can't run" with the
   worker's reason.
-- **Settings**: theme (System, Light or Dark) and Reduce motion; playback defaults (reading speed, skip
-  intervals, what the previous and next buttons and the lock-screen track buttons move by, the sleep-timer
-  fade, keeping the screen on); your account and API tokens, and for admins the users; server status; the **AI assistant** (the saved assistants, its
-  connection, AI presets with their Ask AI fields, Preview and Test; see [Settings › AI assistant](AI-ASSISTANT.md#settings--ai-assistant));
-  history; shortcuts; Developer (Show Speak › Live).
+- **Settings**, in five tabs, each with its own address. **General**: theme (System, Light or Dark) and Reduce
+  motion; playback defaults (reading speed, skip intervals, what the previous and next buttons and the lock-screen
+  track buttons move by, the sleep-timer fade, keeping the screen on); history; shortcuts. **Account**: your
+  password, two-step sign-in, API tokens and signed-in devices. **AI assistant** (admins): the saved assistants,
+  its connection, AI presets with their Ask AI fields, Preview and Test; see
+  [Settings › AI assistant](AI-ASSISTANT.md#settings--ai-assistant). **Users** (admins). **Server**: server status,
+  the **HTTPS certificate** (admins), Developer (Show Speak › Live) and About.
+- **Settings › Server › HTTPS certificate** (admins) shows the certificate in use: who it is for, who issued it,
+  when it expires and its fingerprint. **Use your own certificate** takes a certificate with its chain and its
+  private key, pasted as PEM text or chosen as files; the server checks them and serves the new certificate to new
+  connections at once, with no restart, so reload the page to see it. **Use the self-signed certificate again**
+  removes it. A certificate set in `.env` is shown but not changed here
+  ([TLS certificates](SECURITY.md#tls-certificates)).
 - **Settings › AI assistant › Assistants**: each saved assistant is a named AI server connection, with its host,
   its model and **In use** on the one that answers. **Use** puts it in use, **Edit** opens it in the Connection
   form (with its **Name**), **Check** checks it as saved, **Delete** asks first. **Add assistant** opens the same

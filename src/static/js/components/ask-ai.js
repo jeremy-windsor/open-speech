@@ -962,8 +962,8 @@ function createSheet(dialog, options) {
 
   async function openSettings(where) {
     closeSheet(dialog, 'settings');
-    await navigate('settings', { focus: 'heading' });
-    const target = document.getElementById(where === 'ai' ? 'se-assistant-title' : 'se-key-title') || null;
+    await navigate(where === 'ai' ? 'settings/assistant' : 'settings/account', { focus: 'heading' });
+    const target = document.getElementById(where === 'ai' ? 'se-assistant-title' : 'se-account-title') || null;
     if (target) {
       if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
       target.focus();

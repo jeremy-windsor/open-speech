@@ -169,7 +169,7 @@ function focusAfterRoute(id) {
 
 /** Open Settings and focus its Account section (the banner and the status sheet use it). */
 export async function openConnectionSettings() {
-  await navigate('settings', { focus: 'heading' });
+  await navigate('settings/account', { focus: 'heading' });
   focusAfterRoute('se-account-title');
 }
 

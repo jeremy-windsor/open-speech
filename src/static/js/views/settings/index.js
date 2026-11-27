@@ -1,31 +1,27 @@
 /**
- * Settings: one column of sections (Appearance, Playback, Account, Users, Server, AI assistant, History, Shortcuts,
- * Developer, About) with an in-page table of contents on desktop. Every control works; all
- * but the AI preset editor apply at once.
+ * Settings: five tabs, each a panel of sections. General ('#settings'): Appearance, Playback, History, Shortcuts.
+ * Account ('#settings/account'), AI assistant ('#settings/assistant'), Users ('#settings/users', admins) and
+ * Server ('#settings/server': Server, HTTPS certificate for admins, Developer, About). Every control works; all
+ * but the AI preset editor and the certificate form apply at once.
  *
  * - Appearance: the theme (System / Light / Dark), reduce motion (System / On / Off), and the reading
  *   appearance summary with "Change in the Reader", which hands off through the frozen `open-appearance`
  *   intent (REV-36): the Reader opens its appearance sheet over the last document.
  * - Playback: playback.js. Account (the password, two-step sign-in, API tokens, signed-in devices) and Users
- *   (admins): account.js, twostep.js and users.js. A member has no AI assistant section: only an admin may change the AI connection and the
- *   presets. AI assistant: assistant.js (the status and the AI preset
- *   editor, with Save, Preview and Test).
+ *   (admins): account.js, twostep.js and users.js. A member has no AI assistant tab: only an admin may change the
+ *   AI connection and the presets. AI assistant: assistant.js (the status and the AI preset editor, with Save,
+ *   Preview and Test). HTTPS certificate: certificate.js.
  * - Server and About: read-only, from /health (app.connection) and the model inventory; Check again asks
  *   /health now. History: only working controls (SE-06, BUG-04): the server's two settings by name and a
  *   link to History, where the one Clear all lives.
  * - Shortcuts: the single-key switch (WCAG 2.1.4) and the "?" sheet.
  * - Developer: "Show Speak › Live (a streaming test for developers)" (prefs.showLive, off by default; bound with
  *   the other preference switches in playback.js). Speak follows it at once.
- * - The table of contents scrolls to a section and focuses its heading without changing the hash.
- *   While the page scrolls it marks the current section (aria-current="location"): the first section at the
- *   top of the page, else the first one crossing the band 15–45 % down the viewport. At the bottom of the
- *   page, where the last sections can never reach that band, it keeps the section the listener jumped to
- *   while that is on screen, else the last one. A jump's own scrolling never re-marks. When Settings is shown
- *   it forgets that jump and marks where the page is once the shell has scrolled it (the next frame): a window
- *   already at the top doesn't scroll, so no scroll event says so.
+ * - The tab bar is a radio group; choosing one navigates (focus stays on it). A tab the account can't have
+ *   (signed out, or a member's AI assistant and Users) opens General instead.
  * - The reading summary follows the reading appearance, and the 960 px breakpoint (the Reader's default size
  *   differs on either side). The default speed follows the Reader's speed shortcuts while Settings shows.
- * - Screenshot hook: `#settings?shot=<section>` (account, playback, …) jumps to that section.
+ * - Screenshot hook: `#settings?shot=<section>` (account, playback, …) opens that section's tab at the section.
  * @module views/settings/index
  */
 import { setBusy } from '../../core/dom.js';
@@ -38,12 +34,13 @@ import { announce } from '../../core/a11y.js';
 import { classifyKind, deviceLabel } from '../../core/models.js';
 import { openShortcuts } from '../../shell/shortcuts-sheet.js';
 import { loadedName } from '../models/cards.js';
-import { readingSummary, STATE_WORDS, SECTIONS } from './logic.js';
+import { readingSummary, STATE_WORDS, SECTIONS, TABS, TAB_OF, tabPath } from './logic.js';
 import { bindPlayback } from './playback.js';
 import { bindAssistant } from './assistant.js';
 import { bindAccount } from './account.js';
 import { bindUsers } from './users.js';
 import { bindTwoStep } from './twostep.js';
+import { bindCertificate } from './certificate.js';
 
 /** The loaded models in words: "Kokoro on GPU, whisper base on CPU", or "None". */
 export function loadedModelsText(list) {
@@ -56,11 +53,8 @@ export function loadedModelsText(list) {
   }).join(', ');
 }
 
-/** The desktop breakpoint: the table of contents shows from here, and the Reader's default size grows. */
+/** The desktop breakpoint: the Reader's default size grows from here. */
 const DESKTOP_QUERY = '(min-width: 960px)';
-/** A jump to a section has ended once the page has not scrolled for this long. */
-const SCROLL_QUIET_MS = 150;
-
 function desktopQuery() {
   try {
     return typeof matchMedia === 'function' ? matchMedia(DESKTOP_QUERY) : null;
@@ -108,23 +102,18 @@ function createView(root) {
     aboutVersion: $('se-about-version'),
     aboutRevision: $('se-about-revision'),
     shortcutsShow: $('se-shortcuts-show'),
-    toc: $('se-toc'),
+    sub: $('se-sub'),
   };
-  const st = {
-    visible: false, offs: [], current: '',
-    picked: '',          // the section the listener jumped to (kept while it is on screen at the page's end)
-    jumping: false,      // a jump's own scrolling is running
-    jumpTimer: null,
-    frame: 0,
-    tracking: null,      // the scroll/resize listeners' remover while Settings shows
-  };
+  // wanted: the tab an address asked for before the account was known (its tabs show once it is).
+  const st = { visible: false, offs: [], tab: 'general', wanted: '' };
   const playback = bindPlayback(root);
   const assistant = bindAssistant(root);
   const account = bindAccount(root);
   const users = bindUsers(root);
   const twoStep = bindTwoStep(root);
+  const certificate = bindCertificate(root);
   st.offs.push(() => playback.destroy(), () => assistant.destroy(), () => account.destroy(), () => users.destroy(),
-    () => twoStep.destroy());
+    () => twoStep.destroy(), () => certificate.destroy());
 
   const listen = (el, type, fn) => {
     if (!el) return;
@@ -133,9 +122,9 @@ function createView(root) {
   };
   const setText = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
   const assistantTitle = $('se-assistant-title');
-  const assistantLink = root.querySelector('.se-toc__link[data-target="se-assistant-title"]');
+  const assistantTab = $('se-tab-assistant');
 
-  /** A member: the AI assistant section goes (admins define the AI assistants; a member picks one in Talk). */
+  /** A member: the AI assistant tab goes (admins define the AI assistants; a member picks one in Talk). */
   function isMember() {
     const { account } = app.get();
     return !!account.user && account.user.role !== 'admin';
@@ -145,8 +134,7 @@ function createView(root) {
     const member = isMember();
     const section = assistantTitle ? assistantTitle.closest('section') : null;
     if (section) section.hidden = member;
-    const item = assistantLink ? assistantLink.closest('li') : null;
-    if (item) item.hidden = member;
+    if (assistantTab) assistantTab.hidden = member;
     return member;
   }
 
@@ -207,123 +195,70 @@ function createView(root) {
 
   listen(els.shortcutsShow, 'click', () => openShortcuts(els.shortcutsShow));
 
-  /* ── table of contents ── */
+  /* ── tabs ── */
 
-  function markCurrent(target) {
-    if (st.current === target) return;
-    st.current = target;
-    for (const link of root.querySelectorAll('.se-toc__link')) {
-      if (link.getAttribute('data-target') === target) link.setAttribute('aria-current', 'location');
-      else link.removeAttribute('aria-current');
+  /** Whether the account has the tab: its entry in the bar shows (account.js, users.js and syncRole() set that). */
+  function hasTab(tab) {
+    const option = $(`se-tab-${tab}`);
+    return TABS.includes(tab) && !!option && !option.hidden;
+  }
+
+  /** Show one panel and check its entry in the bar. */
+  function setTab(tab) {
+    st.tab = hasTab(tab) ? tab : 'general';
+    for (const name of TABS) {
+      const panel = $(`se-panel-${name}`);
+      if (panel) panel.hidden = name !== st.tab;
     }
+    if (els.sub) {
+      for (const input of els.sub.querySelectorAll('input[name="se-sub"]')) input.checked = input.value === st.tab;
+    }
+    // A bar that scrolls sideways (a narrow phone with every tab) keeps the open tab's entry in sight.
+    const bar = els.sub ? els.sub.parentElement : null;
+    const option = $(`se-tab-${st.tab}`);
+    if (bar && option && bar.scrollWidth > bar.clientWidth) {
+      const left = option.offsetLeft - bar.offsetLeft;
+      if (left < bar.scrollLeft) bar.scrollLeft = left;
+      else if (left + option.offsetWidth > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = left + option.offsetWidth - bar.clientWidth;
+    }
+    return st.tab;
   }
 
-  /** A jump's scrolling ends once the page has been still for SCROLL_QUIET_MS (smooth or instant). */
-  function armJumpEnd() {
-    clearTimeout(st.jumpTimer);
-    st.jumpTimer = setTimeout(() => {
-      st.jumpTimer = null;
-      st.jumping = false;
-    }, SCROLL_QUIET_MS);
-  }
-
-  /** Scroll to a section and focus its heading; the hash (the route) stays #settings. */
+  /** Open a section's tab, scroll to the section and focus its heading. */
   function goTo(headingId) {
     const heading = $(headingId);
     if (!heading) return;
+    setTab(TAB_OF[headingId.replace(/^se-|-title$/g, '')] || 'general');
     if (!heading.hasAttribute('tabindex')) heading.setAttribute('tabindex', '-1');
     heading.focus({ preventScroll: true });
-    markCurrent(headingId);
-    st.picked = headingId;
-    st.jumping = true;
-    armJumpEnd();
     // The whole section card comes into view (scroll-padding keeps it clear of the top bar), its heading focused.
     const target = heading.closest('section') || heading;
     if (typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'start', behavior: reducedMotion() ? 'auto' : 'smooth' });
   }
 
-  listen(els.toc, 'click', (event) => {
-    const start = event.target && event.target.nodeType === 3 ? event.target.parentElement : event.target;
-    const link = start && start.closest ? start.closest('.se-toc__link') : null;
-    if (!link) return;
-    event.preventDefault();
-    goTo(link.getAttribute('data-target'));
+  listen(els.sub, 'change', (event) => {
+    const input = event.target && event.target.closest ? event.target.closest('input[name="se-sub"]') : null;
+    if (!input || !input.checked) return;
+    navigate(tabPath(input.value), { focus: 'keep' });
   });
-
-  const sectionList = () => SECTIONS.map((name) => $(`se-${name}-title`)).filter(Boolean)
-    .map((heading) => ({ id: heading.id, el: heading.closest('section') || heading }))
-    .filter((s) => !s.el.hidden);   // Account and Users show once signed in
-
-  /** Mark the section the page shows now (see the module header). */
-  function locateCurrent() {
-    if (!st.visible || st.jumping || !isDesktop()) return;   // the contents show from 960 px only
-    const list = sectionList();
-    if (!list.length) return;
-    const view = typeof window !== 'undefined' ? window : globalThis;
-    const height = view.innerHeight || 0;
-    const scroller = document.scrollingElement || document.documentElement;
-    const y = view.scrollY || 0;
-    if (y > 0 && y + height >= scroller.scrollHeight - 2) {
-      const picked = st.picked ? list.find((s) => s.id === st.picked) : null;
-      const rect = picked ? picked.el.getBoundingClientRect() : null;
-      markCurrent(rect && rect.bottom > 0 && rect.top < height ? picked.id : list[list.length - 1].id);
-      return;
-    }
-    st.picked = '';
-    if (y <= 0) {
-      markCurrent(list[0].id);
-      return;
-    }
-    const hit = list.find((s) => {
-      const rect = s.el.getBoundingClientRect();
-      return rect.bottom > height * 0.15 && rect.top < height * 0.45;
-    });
-    if (hit) markCurrent(hit.id);
-  }
-
-  /** Mark the current section on the next frame (one at a time). */
-  function locateSoon() {
-    if (st.frame) return;
-    st.frame = requestAnimationFrame(() => {
-      st.frame = 0;
-      locateCurrent();
-    });
-  }
-
-  function onScroll() {
-    if (st.jumping) {
-      armJumpEnd();
-      return;
-    }
-    locateSoon();
-  }
-
-  function startTracking() {
-    if (st.tracking || typeof window === 'undefined') return;
-    const options = { passive: true };
-    window.addEventListener('scroll', onScroll, options);
-    window.addEventListener('resize', onScroll, options);
-    st.tracking = () => {
-      window.removeEventListener('scroll', onScroll, options);
-      window.removeEventListener('resize', onScroll, options);
-      if (st.frame) cancelAnimationFrame(st.frame);
-      st.frame = 0;
-      clearTimeout(st.jumpTimer);
-      st.jumpTimer = null;
-      st.jumping = false;
-    };
-  }
-
-  function stopTracking() {
-    if (st.tracking) st.tracking();
-    st.tracking = null;
-  }
 
   /* ── sync from the store ── */
 
   st.offs.push(app.select((s) => s.account, () => {
     const wasHidden = assistantTitle && assistantTitle.closest('section').hidden;
     if (!syncRole() && wasHidden && st.visible) assistant.show({ reason: 'route' });
+    // account.js and users.js show and hide their own entries on the same change: a tab that went leaves for General.
+    account.sync();
+    users.sync();
+    const { account: now } = app.get();
+    if (st.wanted && hasTab(st.wanted)) {
+      setTab(st.wanted);
+      st.wanted = '';
+    } else if (!hasTab(st.tab) || (st.wanted && now.checked && now.user)) {
+      st.wanted = '';
+      setTab('general');
+      if (st.visible) navigate('settings', { focus: 'keep', replace: true });
+    }
   }));
   syncRole();
   st.offs.push(app.select((s) => s.prefs, () => { playback.sync(); syncAppearance(); }));
@@ -337,47 +272,56 @@ function createView(root) {
   st.offs.push(app.select((s) => [s.player ? s.player.rate : null, s.resumable ? s.resumable.rate : null], () => {
     if (st.visible) playback.syncSpeed();
   }, { equals: (a, b) => a[0] === b[0] && a[1] === b[1] }));
-  markCurrent(`se-${SECTIONS[0]}-title`);
+  setTab('general');
 
   return {
     show(route, nav) {
+      // Another tab of the open view: its panels are loaded already.
+      const tabOnly = st.visible && !!nav && nav.focus === 'keep' && nav.reason === 'route';
       st.visible = true;
-      playback.sync();
-      syncAppearance();
-      syncServer();
-      if (!syncRole()) assistant.show(nav);
-      account.show();
-      twoStep.show();
-      users.show();
-      startTracking();
+      if (!tabOnly) {
+        playback.sync();
+        syncAppearance();
+        syncServer();
+        if (!syncRole()) assistant.show(nav);
+        account.show();
+        twoStep.show();
+        users.show();
+        certificate.show();
+      }
+      st.wanted = '';
       const shot = route && route.shot;
       if (shot && SECTIONS.includes(shot)) {
         goTo(`se-${shot}-title`);
-      } else {
-        // The section marked before Settings was left is stale: mark where the page is after the shell's
-        // scroll to the top.
-        st.picked = '';
-        locateSoon();
+        return;
       }
+      const asked = (route && route.sub) || 'general';
+      if (setTab(asked) === asked) return;
+      const { account: now } = app.get();
+      // Before the account is known its tabs aren't shown yet: the asked one opens when it is.
+      if (TABS.includes(asked) && !(now.checked && now.user)) st.wanted = asked;
+      // A tab this account doesn't have: General, at its own address.
+      else navigate('settings', { focus: 'keep', replace: true });
     },
     hide() {
       st.visible = false;
-      stopTracking();
+      st.wanted = '';
       assistant.hide();
       account.hide();
       twoStep.hide();
       users.hide();
+      certificate.hide();
     },
     /** For tests. */
     get state() {
-      return { visible: st.visible, current: st.current };
+      return { visible: st.visible, tab: st.tab };
     },
     goTo,
     assistant,
     account,
     users,
+    certificate,
     destroy() {
-      stopTracking();
       for (const off of st.offs.splice(0)) off();
     },
   };

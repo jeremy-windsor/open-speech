@@ -222,7 +222,7 @@ describe('models/view: on screen', () => {
     assert.deepEqual(icons(), ['lock']);
     t.env.click(t.$('mo-error-settings'));
     await settle(t.env);
-    assert.equal(location.hash, '#settings', 'Open Settings goes to Settings › Connection');
+    assert.equal(location.hash, '#settings/account', 'Open Settings goes to Settings › Account');
   });
 
   it('[MD-13] an explicit Refresh that fails while the sub shows its empty state says so in the banner', async () => {
@@ -351,7 +351,7 @@ describe('models/view: on screen', () => {
     await settle(t.env);
     t.env.click(state.querySelector('button'));
     await settle(t.env);
-    assert.equal(location.hash, '#settings');
+    assert.equal(location.hash, '#settings/account');
   });
 
   it('[MD-02] the STT sub with no models says so', async () => {

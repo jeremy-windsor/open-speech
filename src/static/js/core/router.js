@@ -17,6 +17,8 @@ export const SUBS = Object.freeze({
   voices: Object.freeze(['', 'recordings', 'clone', 'design']),
   studio: Object.freeze(['conversations', 'composer']),
   models: Object.freeze(['tts', 'stt']),
+  // '#settings' is General.
+  settings: Object.freeze(['', 'account', 'assistant', 'users', 'server']),
 });
 const ALIASES = { voicelab: 'voices/recordings', tts: 'speak', stt: 'transcribe' };
 const DEFAULT_PATH = 'home';

@@ -128,6 +128,9 @@ member  POST    /v1/audio/translations
 member  POST    /api/voices/library
 member  GET     /api/voices/library
 member  GET     /api/voices/library-config
+admin   GET     /api/server/certificate
+admin   PUT     /api/server/certificate
+admin   DELETE  /api/server/certificate
 admin   GET     /api/voices/library-shared
 admin   DELETE  /api/voices/library-shared/{name}
 member  GET     /api/voices/library/{name}

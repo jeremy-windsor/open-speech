@@ -202,7 +202,7 @@ function fakeServer({ env = {}, saved = {}, locked = false } = {}) {
 /** Settings with the fake connection API, the AI assistant section loaded. */
 async function mountConnection({ env, saved, locked, routes = {} } = {}) {
   const fake = fakeServer({ env, saved, locked });
-  t = await mountSettings({ routes: { ...fake.routes, ...routes } });
+  t = await mountSettings({ tab: 'assistant', routes: { ...fake.routes, ...routes } });
   t.server = fake.state;
   await settle(t.env);
   await settle(t.env);

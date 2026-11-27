@@ -59,8 +59,9 @@ export function keyedModels(key) {
  * @param {object} [options.env] more installBrowserEnv options
  * @param {boolean} [options.show]
  * @param {string} [options.shot]
+ * @param {string} [options.tab] the tab to open ('account', 'assistant', 'users', 'server'); General without
  */
-export async function mountSettings({ routes = {}, seed = {}, env: envOptions = {}, show = true, shot = '' } = {}) {
+export async function mountSettings({ routes = {}, seed = {}, env: envOptions = {}, show = true, shot = '', tab = '' } = {}) {
   const allRoutes = {
     'GET /api/models': keyedModels(null),
     'GET /health': () => json(200, { status: 'ok', version: '0.8.0', models_loaded: 1, revision: 'abc1234' }),
@@ -76,7 +77,7 @@ export async function mountSettings({ routes = {}, seed = {}, env: envOptions = 
   prefs.load();
   theme.init();
   auth.init();
-  const route = { ...ROUTE, shot };
+  const route = tab ? { ...ROUTE, sub: tab, path: `settings/${tab}`, shot } : { ...ROUTE, shot };
   app.set({
     connection: { ...app.get().connection, state: 'online', version: '0.8.0', revision: 'abc1234', checkedAt: Date.now() },
     models: { list: INVENTORY.models, defaults: { tts: 'kokoro', stt: 'Systran/faster-whisper-base' }, fetchedAt: Date.now(), error: '' },

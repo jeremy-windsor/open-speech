@@ -3,6 +3,16 @@
 All notable changes to Open Speech are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.20.0] - 2026-11-27
+
+### Added
+- Settings › Server › HTTPS certificate for admins: see the certificate in use and upload your own (certificate and
+  key, PEM); new connections get it at once, with no restart (`/api/server/certificate`).
+
+### Changed
+- Settings is five tabs with addresses of their own: General, Account, AI assistant, Users and Server
+  (`#settings/account` and so on).
+
 ## [0.19.1] - 2026-11-26
 
 ### Fixed

@@ -48,7 +48,7 @@ describe('settings: account', () => {
     t = await mountSettings();
     assert.equal(t.$('se-account').hidden, true);
     assert.equal(t.$('se-users').hidden, true);
-    assert.equal(t.$('se-toc-account').hidden, true);
+    assert.equal(t.$('se-tab-account').hidden, true);
     assert.equal(t.$('se-api-key'), null);
     assert.equal(t.$('se-connection'), null);
   });
@@ -212,7 +212,7 @@ describe('settings: users (admins)', () => {
   it('an admin sees every account with its actions; their own row has no Delete or Disable', async () => {
     await signedIn(BOSS);
     assert.equal(t.$('se-users').hidden, false);
-    assert.equal(t.$('se-toc-users').hidden, false);
+    assert.equal(t.$('se-tab-users').hidden, false);
     const rows = t.$('se-users-list').querySelectorAll('.se-acct__row');
     assert.deepEqual(rows.map((r) => textOf(r.querySelector('.se-acct__name'))), ['boss (you)', 'mia']);
     assert.equal(textOf(rows[1].querySelector('.se-acct__meta')), 'Member · must choose a new password');

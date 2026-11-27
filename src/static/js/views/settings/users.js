@@ -40,7 +40,7 @@ export function bindUsers(root) {
   const $ = (id) => root.querySelector(`#${id}`);
   const section = $('se-users');
   const els = {
-    toc: $('se-toc-users'), list: $('se-users-list'), form: $('se-user-form'), name: $('se-user-name'),
+    toc: $('se-tab-users'), list: $('se-users-list'), form: $('se-user-form'), name: $('se-user-name'),
     password: $('se-user-password'), role: $('se-user-role'), error: $('se-user-error'), add: $('se-user-add'),
     status: $('se-users-status'),
   };

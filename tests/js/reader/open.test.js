@@ -122,7 +122,7 @@ describe('views/reader/open', () => {
     assert.equal($('rd-layout').hidden, true);
     ctx.env.click(banner.querySelector('[data-action="open-settings"]'));
     await settle(ctx.env, 50);
-    assert.equal(location.hash, '#settings');
+    assert.equal(location.hash, '#settings/account', 'the Account tab, which opens once signed in');
     // Signed in again, the document opens on the way back.
     refuse = false;
     await settle(ctx.env, 50);

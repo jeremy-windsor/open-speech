@@ -105,7 +105,7 @@ export function bindAccount(root) {
   const $ = (id) => root.querySelector(`#${id}`);
   const section = $('se-account');
   const els = {
-    tocAccount: $('se-toc-account'),
+    tocAccount: $('se-tab-account'),
     name: $('se-account-name'), role: $('se-account-role'), form: $('se-password-form'),
     current: $('se-password-current'), next: $('se-password-new'), repeat: $('se-password-repeat'),
     error: $('se-password-error'), save: $('se-password-save'), list: $('se-sessions-list'),

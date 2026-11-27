@@ -112,13 +112,13 @@ describe('shell boot', () => {
   });
 
   it('a new release on the server: "A new version of Open Speech is available." with Reload', async () => {
-    let version = '0.19.1';
+    let version = '0.20.0';
     const { shell } = await setup({ routes: { 'GET /health': () => json(200, { status: 'ok', version, models_loaded: 1, revision: 'abc1234' }) } });
     await shell.boot();
     await settle(env);
     const banner = document.getElementById('app-conn-banner');
     assert.equal(banner.getAttribute('data-state'), '', 'nothing while the release is the page\u2019s');
-    version = '0.20.0';
+    version = '0.20.1';
     await env.clock.tickAsync(30000);
     await settle(env);
     assert.equal(banner.getAttribute('data-state'), 'updated');
