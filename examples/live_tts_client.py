@@ -11,12 +11,17 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import ssl
 import sys
 import wave
 from pathlib import Path
 
 from websockets.asyncio.client import connect
+
+# One append at most (and at most the server's buffer): a long line is sent in pieces, each once the buffer has
+# room for it.
+MAX_APPEND_CHARS = 2000
 
 
 def websocket_url(url: str) -> str:
@@ -38,12 +43,15 @@ def tls_context(url: str, insecure: bool) -> ssl.SSLContext | None:
 
 
 async def run(args: argparse.Namespace) -> None:
-    headers = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else None
+    headers = {"Authorization": f"Bearer {args.token}"} if args.token else None
     ready = asyncio.Event()
     input_complete = asyncio.Event()
     output_complete = asyncio.Event()
     sample_rate = 24000
     pcm_chunks: list[bytes] = []
+    buffer = {"limit": 8192, "used": 0}
+    room = asyncio.Event()
+    replies: asyncio.Queue[bool] = asyncio.Queue()  # per append: accepted, or refused as the buffer is full
 
     async with connect(
         websocket_url(args.url),
@@ -51,10 +59,21 @@ async def run(args: argparse.Namespace) -> None:
         ssl=tls_context(args.url, args.insecure),
     ) as websocket:
 
+        async def send_piece(piece: str) -> None:
+            while True:
+                while buffer["used"] + len(piece) > buffer["limit"]:
+                    room.clear()
+                    await room.wait()  # session.status reports the buffer emptying as it is read
+                await websocket.send(json.dumps({"type": "input_text.append", "text": piece}))
+                if await replies.get():
+                    return
+
         async def send_input() -> None:
             await ready.wait()
             while line := await asyncio.to_thread(sys.stdin.readline):
-                await websocket.send(json.dumps({"type": "input_text.append", "text": line}))
+                size = min(MAX_APPEND_CHARS, buffer["limit"])
+                for start in range(0, len(line), size):
+                    await send_piece(line[start:start + size])
             await websocket.send(json.dumps({"type": "input_text.commit"}))
             input_complete.set()
 
@@ -65,6 +84,7 @@ async def run(args: argparse.Namespace) -> None:
                 event_type = event.get("type")
                 if event_type == "session.created":
                     sample_rate = event["session"]["audio"]["sample_rate"]
+                    buffer["limit"] = event["session"].get("limits", {}).get("max_buffer_chars", buffer["limit"])
                     await websocket.send(
                         json.dumps(
                             {
@@ -104,6 +124,15 @@ async def run(args: argparse.Namespace) -> None:
                 elif event_type == "input_text.done" and input_complete.is_set():
                     output_complete.set()
                     break
+                elif event_type == "input_text.accepted":
+                    buffer["used"] = event["buffered_chars"]
+                    replies.put_nowait(True)
+                elif event_type == "session.status":
+                    buffer["used"] = event["buffered_chars"]
+                    room.set()
+                elif event_type == "error" and event.get("error", {}).get("code") == "buffer_overflow":
+                    buffer["used"] = buffer["limit"]  # full until a session.status after this says otherwise
+                    replies.put_nowait(False)
                 elif event_type == "error":
                     raise RuntimeError(event.get("error", {}).get("message", "Live TTS failed"))
         finally:
@@ -124,7 +153,8 @@ async def run(args: argparse.Namespace) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="https://localhost:8100")
-    parser.add_argument("--api-key", default="")
+    parser.add_argument("--token", default=os.environ.get("OPEN_SPEECH_TOKEN", ""),
+                        help="An API token from Settings › Account")
     parser.add_argument("--model", default="kokoro")
     parser.add_argument("--voice", default="af_heart")
     parser.add_argument("--speed", type=float, default=1.0)

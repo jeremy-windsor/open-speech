@@ -598,22 +598,22 @@ describe('views/speak inspector (view)', () => {
   it('a refused key or a failed model list reads so in the phone summary, never "Loading…"', async () => {
     t = await mountSpeak({ loaded: false });
     assert.equal(t.$('sp-summary-text').textContent, 'Loading…');
-    t.app.set({ connection: { ...t.app.get().connection, state: 'unauthorized' }, models: { ...t.app.get().models, error: 'This server needs an API key. Enter it in Settings › Connection.' } });
+    t.app.set({ connection: { ...t.app.get().connection, state: 'unauthorized' }, models: { ...t.app.get().models, error: 'Sign in to continue.' } });
     await settle(t.env);
-    assert.equal(t.$('sp-summary-text').textContent, 'API key needed');
+    assert.equal(t.$('sp-summary-text').textContent, 'Signed out');
     const banner = t.$('sp-inspector-error');
-    assert.equal(banner.querySelector('.banner__title').textContent, 'API key needed');
+    assert.equal(banner.querySelector('.banner__title').textContent, 'Signed out');
     assert.equal(banner.querySelector('.banner__msg'), null, 'the shell banner already says it');
     assert.ok([...banner.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Open Settings'));
     assert.equal(t.$('sp-generate').getAttribute('aria-disabled'), 'true');
-    assert.equal(t.$('sp-gen-hint').textContent, 'API key needed.', 'Generate names the cause, not just "didn\'t load"');
-    // Too many wrong keys: the lockout is named as such, never "API key needed".
+    assert.equal(t.$('sp-gen-hint').textContent, 'Signed out.', 'Generate names the cause, not just "didn\'t load"');
+    // Too many wrong keys: the lockout is named as such, never "Signed out".
     t.app.set({ connection: { ...t.app.get().connection, state: 'locked' }, models: { ...t.app.get().models, error: 'Too many failed API key attempts' } });
     await settle(t.env);
-    assert.equal(t.$('sp-summary-text').textContent, 'Too many wrong keys');
-    assert.equal(banner.querySelector('.banner__title').textContent, 'Too many wrong keys');
+    assert.equal(t.$('sp-summary-text').textContent, 'Too many failed sign-ins');
+    assert.equal(banner.querySelector('.banner__title').textContent, 'Too many failed sign-ins');
     assert.equal(banner.querySelector('.banner__msg'), null);
-    assert.equal(t.$('sp-gen-hint').textContent, 'Too many wrong API keys.');
+    assert.equal(t.$('sp-gen-hint').textContent, 'Too many failed sign-ins.');
     t.app.set({ connection: { ...t.app.get().connection, state: 'online' }, models: { ...t.app.get().models, error: 'Something went wrong on the server' } });
     await settle(t.env);
     assert.equal(t.$('sp-summary-text').textContent, "Couldn't load the models");

@@ -12,6 +12,7 @@ from typing import Any
 from src.assistant import connection as assistant_connection
 from src.assistant import presets as assistant_presets
 from src.assistant.presets import EffectiveSettings
+from src.utils.text import has_lone_surrogate
 
 VALID_AUDIO_FORMATS = {"pcm16", "g711_ulaw", "g711_alaw"}
 
@@ -37,17 +38,6 @@ def audio_format_object(fmt: str) -> dict[str, Any]:
     if fmt == "pcm16":
         return {"type": "audio/pcm", "rate": 24000}
     return {"type": "audio/pcmu" if fmt == "g711_ulaw" else "audio/pcma"}
-
-
-def has_lone_surrogate(text: str) -> bool:
-    """Whether ``text`` holds a UTF-16 surrogate code point: half of a pair, such as half an emoji (the JSON escape
-    ``"\\ud83d"``), which JavaScript's ``slice`` can leave. UTF-8 can't encode one (RFC 3629, section 3), so such
-    text can be neither sent to the AI server nor sent back to the client."""
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return True
-    return False
 
 
 def _lone_surrogate_message(what: str) -> str:

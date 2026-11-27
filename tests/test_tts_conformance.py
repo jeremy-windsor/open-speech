@@ -20,6 +20,11 @@ def _json_bytes(value):
     return json.dumps(value).encode("utf-8")
 
 
+def _error(error):
+    """An error body as Open Speech answers it."""
+    return _json_bytes({"error": error})
+
+
 class FakeClient:
     def __init__(self, *, clone=False, audio_status=200, capabilities_status=200, input_limit=None):
         self.clone = clone
@@ -32,7 +37,7 @@ class FakeClient:
         self.calls.append((path, payload))
         if path.startswith("/api/tts/capabilities"):
             if self.capabilities_status != 200:
-                return self.capabilities_status, _json_bytes({"detail": "unavailable"})
+                return self.capabilities_status, _error({"message": "unavailable", "code": "http_error"})
             return 200, _json_bytes({
                 "backend": "example", "model": "example/model", "sample_rate": 24000,
                 "capabilities": {"speed_control": False, "instructions": False, "voice_clone": self.clone},
@@ -41,11 +46,11 @@ class FakeClient:
             voices = [] if self.clone else [{"id": "speaker", "name": "Speaker"}]
             return 200, _json_bytes({"voices": voices})
         if self.input_limit is not None and len(payload["input"]) > self.input_limit:
-            return 400, _json_bytes({"detail": "Input too long"})
+            return 400, _error({"message": "Input too long", "code": "http_error"})
         if payload.get("speed", 1) != 1 or payload.get("instructions") or payload["voice"] == "__invalid_voice__":
-            return 400, _json_bytes({"detail": "Unsupported control"})
+            return 400, _error({"message": "Unsupported control", "code": "invalid_request"})
         if self.audio_status != 200:
-            return self.audio_status, _json_bytes({"detail": {"code": "generation_limit_reached"}})
+            return self.audio_status, _error({"message": "Stopped at the limit", "code": "generation_limit_reached"})
         return 200, _wav()
 
 
@@ -166,7 +171,7 @@ def test_run_metadata_summary_is_machine_readable_and_get_only(monkeypatch):
     client = FakeClient()
     monkeypatch.setattr(tts_conformance, "Client", lambda *_args, **_kwargs: client)
     args = SimpleNamespace(
-        url="http://core", api_key_env="OS_API_KEY", insecure=False, timeout=5,
+        url="http://core", api_key_env="OPEN_SPEECH_TOKEN", insecure=False, timeout=5,
         worker_url=None, provider=None, models=["example/model"],
         synthesize=False, voice_library_ref="", probe_rejections=False,
     )

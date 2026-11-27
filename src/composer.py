@@ -1,4 +1,10 @@
-"""Multi-track audio composer for Studio."""
+"""Multi-track audio composer for Studio.
+
+A track names its audio by what it is: ``{"kind": "conversation" | "composition" | "recording", "id": ...}``, a
+conversation's last render, an earlier mix or a voice-library recording. Each is looked up among the current owner's
+own (src/auth/ownership.py), so another account's reads as missing; the Composer reads WAV only. Each mix is its
+owner's too.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +22,7 @@ import numpy as np
 from scipy.io import wavfile
 from scipy.signal import resample_poly
 
+from src.auth.ownership import owner_id
 from src.config import settings
 from src.effects.chain import apply_chain, effect_parameter_error
 from src.storage import get_db, snapshot, transaction
@@ -24,6 +31,11 @@ logger = logging.getLogger(__name__)
 
 # The mix buffer spans up to the latest track end, so offsets alone can size it.
 MAX_RENDER_SECONDS = 2 * 60 * 60
+SOURCE_KINDS = ("conversation", "composition", "recording")
+
+
+class SourceNotFoundError(LookupError):
+    """A track names a conversation, mix or recording the owner doesn't have (404)."""
 
 
 def _now_iso() -> str:
@@ -31,7 +43,10 @@ def _now_iso() -> str:
 
 
 class MultiTrackComposer:
-    def __init__(self) -> None:
+    def __init__(self, *, voice_library=None, conversation_manager=None) -> None:
+        # Where a track's recording and conversation come from (src/main.py gives them).
+        self.voice_library = voice_library
+        self.conversation_manager = conversation_manager
         self.output_dir = Path(settings.os_composer_dir)
         try:
             self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -60,8 +75,8 @@ class MultiTrackComposer:
     def _render_active(self, active: list[dict], format: str, sample_rate: int, name: str | None) -> dict:
         # Size the mix from each source's header, so nothing is decoded for a composition that is too long.
         planned = []
-        for track in active:
-            source_path = self._validate_source_path(track.get("source_path", ""))
+        for n, track in enumerate(active, start=1):
+            source_path = self._source_path(n, track.get("source") or {})
             src_rate, frames = self._read_wav_header(source_path)
             start = self._track_start(track, sample_rate)
             end = start + self._resampled_length(frames, src_rate, sample_rate)
@@ -77,7 +92,7 @@ class MultiTrackComposer:
             persisted_tracks.append(
                 {
                     "offset_s": float(track.get("offset_s", 0.0)),
-                    "source_path": str(source_path),
+                    "source": {"kind": track["source"]["kind"], "id": track["source"]["id"]},
                     "volume": volume,
                     "muted": bool(track.get("muted", False)),
                     "solo": bool(track.get("solo", False)),
@@ -113,18 +128,20 @@ class MultiTrackComposer:
         }
 
     def list_renders(self, limit: int = 100, offset: int = 0) -> dict:
+        owner = owner_id()
         with snapshot() as db:
-            total = db.execute("SELECT COUNT(*) FROM compositions").fetchone()[0]
+            total = db.execute("SELECT COUNT(*) FROM compositions WHERE owner_id = ?", (owner,)).fetchone()[0]
             rows = db.execute(
-                "SELECT * FROM compositions ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?",
-                (int(limit), int(offset)),
+                "SELECT * FROM compositions WHERE owner_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                (owner, int(limit), int(offset)),
             ).fetchall()
         items = [self._row_to_render(r) for r in rows]
         return {"items": items, "total": total, "limit": int(limit), "offset": int(offset)}
 
     def get_render(self, composition_id: str) -> dict | None:
         db = get_db()
-        row = db.execute("SELECT * FROM compositions WHERE id = ?", (composition_id,)).fetchone()
+        row = db.execute("SELECT * FROM compositions WHERE id = ? AND owner_id = ?",
+                         (composition_id, owner_id())).fetchone()
         if not row:
             return None
         return self._row_to_render(row)
@@ -132,10 +149,12 @@ class MultiTrackComposer:
     def delete_render(self, composition_id: str) -> bool:
         with transaction() as db:
             # Read and delete together: of two deletes at once, only one finds the row.
-            row = db.execute("SELECT render_output_path FROM compositions WHERE id = ?", (composition_id,)).fetchone()
+            owner = owner_id()
+            row = db.execute("SELECT render_output_path FROM compositions WHERE id = ? AND owner_id = ?",
+                             (composition_id, owner)).fetchone()
             if not row:
                 return False
-            db.execute("DELETE FROM compositions WHERE id = ?", (composition_id,))
+            db.execute("DELETE FROM compositions WHERE id = ? AND owner_id = ?", (composition_id, owner))
         output_path = self._resolve_repo_path(row["render_output_path"])
         try:
             output_path.unlink(missing_ok=True)
@@ -144,37 +163,53 @@ class MultiTrackComposer:
             logger.exception("Composition %s was deleted but its render could not be removed", composition_id)
         return True
 
+    def remove_owner(self, owner: int) -> int:
+        """Delete every mix of ``owner`` (its account was deleted), with its file."""
+        with transaction() as db:
+            rows = db.execute("SELECT render_output_path FROM compositions WHERE owner_id = ?", (owner,)).fetchall()
+            db.execute("DELETE FROM compositions WHERE owner_id = ?", (owner,))
+        for row in rows:
+            if row["render_output_path"]:
+                try:
+                    self._resolve_repo_path(row["render_output_path"]).unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove a deleted account's mix %s", row["render_output_path"])
+        return len(rows)
+
     def _active_tracks(self, tracks: list[dict]) -> list[dict]:
         non_muted = [t for t in tracks if not bool(t.get("muted", False))]
         if any(bool(t.get("solo", False)) for t in non_muted):
             return [t for t in non_muted if bool(t.get("solo", False))]
         return non_muted
 
-    def _validate_source_path(self, source_path: str) -> Path:
-        if not source_path:
-            raise ValueError("Track source_path is required")
-        candidate = Path(source_path)
-        resolved = self._resolve_repo_path(candidate)
-
-        repo_data = self._resolve_repo_path(Path("data"))
-        allowed_roots = {
-            repo_data,
-            repo_data / "conversations",
-            repo_data / "voices",
-            Path("/home/openspeech/data"),
-            Path("/home/openspeech/data/conversations"),
-            Path("/home/openspeech/data/voices"),
-            Path(settings.os_voice_library_path),
-            Path(settings.os_conversations_dir),
-            self.output_dir,
-        }
-        # Check containment before existence so a rejection cannot reveal whether
-        # an arbitrary server path exists.
-        if not any(self._is_relative_to(resolved, root) for root in allowed_roots):
-            raise PermissionError("Track source path is outside allowed roots")
-        if not resolved.exists():
-            raise ValueError(f"Track source not found: {source_path}")
-        return resolved
+    def _source_path(self, n: int, source: dict) -> Path:
+        """The WAV file a track's source names, among the owner's own; SourceNotFoundError for one it doesn't
+        have, ValueError for one that isn't WAV."""
+        kind, item_id = source.get("kind"), source.get("id")
+        if kind not in SOURCE_KINDS or not isinstance(item_id, str) or not item_id:
+            raise ValueError(f"Track {n}: source needs a kind ({', '.join(SOURCE_KINDS)}) and an id")
+        path: Path | None = None
+        if kind == "recording":
+            if self.voice_library is not None:
+                try:
+                    path = self.voice_library.audio_path(item_id)
+                except KeyError:
+                    path = None
+        elif kind == "conversation":
+            conversation = self.conversation_manager.get(item_id) if self.conversation_manager is not None else None
+            if conversation is not None:
+                if not conversation.get("render_output_path"):
+                    raise ValueError(f"Track {n}: the conversation has no render yet; render it as WAV first")
+                path = Path(conversation["render_output_path"])
+        else:
+            mix = self.get_render(item_id)
+            if mix is not None and mix.get("render_output_path"):
+                path = self._resolve_repo_path(mix["render_output_path"])
+        if path is None or not path.is_file():
+            raise SourceNotFoundError(f"Track {n}: no {kind} {item_id!r}")
+        if path.suffix.lower() != ".wav":
+            raise ValueError(f"Track {n}: the {kind} is {path.suffix.lstrip('.').upper()}; the Composer mixes WAV only")
+        return path
 
     def _read_wav_header(self, source_path: Path) -> tuple[int, int]:
         """Return a WAV source's sample rate and frame count without decoding its samples."""
@@ -266,11 +301,12 @@ class MultiTrackComposer:
         with transaction() as db:
             db.execute(
                 """
-                INSERT INTO compositions (id, name, sample_rate, created_at, updated_at, render_output_path, tracks_json, meta_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO compositions (id, owner_id, name, sample_rate, created_at, updated_at, render_output_path, tracks_json, meta_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     composition_id,
+                    owner_id(),
                     name,
                     sample_rate,
                     now,
@@ -283,6 +319,7 @@ class MultiTrackComposer:
 
     def _row_to_render(self, row) -> dict:
         data = dict(row)
+        data.pop("owner_id", None)
         data["tracks"] = json.loads(data.pop("tracks_json") or "[]")
         data["meta"] = json.loads(data.pop("meta_json") or "{}")
         return data
@@ -299,14 +336,6 @@ class MultiTrackComposer:
         if p.is_absolute():
             return p.resolve()
         return (Path.cwd() / p).resolve()
-
-    @staticmethod
-    def _is_relative_to(path: Path, root: Path) -> bool:
-        try:
-            path.relative_to(root.resolve())
-            return True
-        except ValueError:
-            return False
 
     @staticmethod
     def _float_to_int16(samples: np.ndarray) -> np.ndarray:

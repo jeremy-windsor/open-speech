@@ -189,7 +189,7 @@ describe('core/voices: favourites and previews', () => {
   });
 });
 
-describe('core/voices: shared previews and strict lists (foundation repair)', () => {
+describe('core/voices: shared previews and strict lists', () => {
   const turn = async (n = 6) => { for (let i = 0; i < n; i += 1) await new Promise((r) => setImmediate(r)); };
 
   it('two callers share one preview request; one aborting does not cancel it for the other; all aborting cancels it', async () => {

@@ -14,9 +14,10 @@ import { html } from '../../core/dom.js';
 import { icon } from '../../core/icons.js';
 import { applyTile } from '../../core/tiles.js';
 import { toast } from '../../core/toast.js';
+import { app } from '../../core/store.js';
 import {
   matches, loadingMarkup, loadErrorMarkup, staleErrorMarkup, fillDetails, loadErrorDetail, renderKeepingFocus, bindMenus,
-  openMenuFocus, restoreMenuFocus, actionError, createSlots, idPart, focusElement,
+  openMenuFocus, restoreMenuFocus, actionError, createSlots, idPart, focusElement, isAdminAccount,
 } from './shared.js';
 import { createNamed, namedCardMarkup, namedMatches } from './named.js';
 import { createPresets, presetItemMarkup, presetSummary } from './presets.js';
@@ -81,9 +82,10 @@ export function arrange(namedList, presetsList, query = '') {
  * The markup of the one list for a state (exported for tests).
  * @param {{status: string, items: object[], error: *, at: number}} namedList
  * @param {{status: string, items: object[], defaultId: string|null, error: *, at: number}} presetsList
- * @param {{query?: string, models?: object}} [options]
+ * @param {{query?: string, models?: object, admin?: boolean}} [options] admin: the account is an admin, who may
+ *   delete a shared named voice or preset
  */
-export function voicesListMarkup(namedList, presetsList, { query = '', models } = {}) {
+export function voicesListMarkup(namedList, presetsList, { query = '', models, admin = false } = {}) {
   if (firstLoad(namedList) || firstLoad(presetsList)) return loadingMarkup('named voices and presets', { kind: 'card', rows: 2 });
   if (failed(namedList) && failed(presetsList)) return loadErrorMarkup(namedList.error, { what: 'voices and presets', list: 'voices' });
   const top = [];
@@ -100,12 +102,12 @@ export function voicesListMarkup(namedList, presetsList, { query = '', models } 
     return html`${top}<div class="empty vo-nomatch">${icon('search', { className: 'ico empty__icon' })}<h2 class="empty__title">No named voices or presets match “${query.trim()}”</h2><button type="button" class="btn btn--secondary" data-action="clear-search"><span class="btn__label">Clear search</span></button></div>`;
   }
   const grid = cards.length
-    ? html`<ul class="vo-grid" aria-label="Named voices">${cards.map((c) => namedCardMarkup(c.identity, { models, presets: c.presets, defaultId, named: identities }))}</ul>`
+    ? html`<ul class="vo-grid" aria-label="Named voices">${cards.map((c) => namedCardMarkup(c.identity, { models, presets: c.presets, defaultId, named: identities, admin }))}</ul>`
     : '';
   // Without the named voices, which voice a preset uses is unknown: the group is just "Presets".
   const title = namedList.at ? PLAIN_TITLE : 'Presets';
   const group = plain.length
-    ? html`<section class="vo-group" aria-labelledby="vo-plain-title"><h2 class="vo-group__title" id="vo-plain-title">${title}</h2><ul class="vo-grid" aria-labelledby="vo-plain-title">${plain.map((p) => presetItemMarkup(p, { isDefault: p.id === defaultId, named: identities, card: true }))}</ul></section>`
+    ? html`<section class="vo-group" aria-labelledby="vo-plain-title"><h2 class="vo-group__title" id="vo-plain-title">${title}</h2><ul class="vo-grid" aria-labelledby="vo-plain-title">${plain.map((p) => presetItemMarkup(p, { isDefault: p.id === defaultId, named: identities, card: true, admin }))}</ul></section>`
     : '';
   return html`${top}${grid}${group}`;
 }
@@ -131,7 +133,7 @@ export function createVoiceList(panel, ctx) {
     unbind();
     const { named, presets } = ctx.lists;
     listEl.setAttribute('aria-busy', named.status === 'loading' || presets.status === 'loading' ? 'true' : 'false');
-    renderKeepingFocus(listEl, voicesListMarkup(named, presets, { query: ctx.query(), models: ctx.models() }), { fallback, wasFocused: restore });
+    renderKeepingFocus(listEl, voicesListMarkup(named, presets, { query: ctx.query(), models: ctx.models(), admin: isAdminAccount(app.get().account) }), { fallback, wasFocused: restore });
     if (failed(named) && failed(presets)) fillDetails(listEl, loadErrorDetail(named.error, 'voices and presets'));
     else if (failed(named)) fillDetails(listEl, loadErrorDetail(named.error, 'named voices'));
     else if (failed(presets)) fillDetails(listEl, loadErrorDetail(presets.error, 'presets'));
@@ -165,6 +167,9 @@ export function createVoiceList(panel, ctx) {
     else if (/^vo-preset-/.test(button.id)) presets.onMenu(action, item, button);
   }
 
+  // An admin's shared items have a menu.
+  const offAccount = app.select((s) => isAdminAccount(s.account), () => render());
+
   return {
     render,
     actions: { ...cards.actions, ...presets.actions },
@@ -187,6 +192,7 @@ export function createVoiceList(panel, ctx) {
       return !!button;
     },
     destroy() {
+      offAccount();
       unbind();
       cards.destroy();
       slots.destroy();

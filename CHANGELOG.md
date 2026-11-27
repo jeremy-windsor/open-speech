@@ -3,6 +3,134 @@
 All notable changes to Open Speech are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.19.0] - 2026-11-26
+
+### Upgrade notes
+- **Signing in is always required.** Everything on port `8100` but `/health`, `/openapi.json` and the web app's
+  files needs a signed-in account or an API token. The first start creates `admin` with the password `admin`, which
+  works from this machine or the local network within 24 hours of that start and must be changed at the first
+  sign-in; after that, `python -m src.auth reset-password admin` sets one ([Accounts](docs/SECURITY.md#accounts)).
+- **`OS_API_KEY` and `OS_AUTH_MODE` are gone**, with `OS_AUTH_REQUIRED` and `STT_API_KEY`: a server that still has
+  one set logs a warning and accepts the key nowhere. Make an API token in **Settings › Account › API tokens** and
+  send it as `Authorization: Bearer TOKEN` ([API tokens](docs/SECURITY.md#api-tokens)). The examples and
+  `scripts/benchmark_tts.py` take `--token` (default `OPEN_SPEECH_TOKEN`) in place of `--api-key`, and the
+  TypeScript SDK's `secure` option is gone.
+- **Each account's data is private.** What was saved before accounts (recordings, named voices, presets, History,
+  conversations, mixes, Reader documents and jobs) becomes the first admin's at the first start. Unchanged imported
+  presets become shared, read-only presets that an admin can delete, and a recording one of them names is shared
+  with every account.
+- **AI connections are admin-defined.** Admins add and change the AI assistants; every account picks the one it
+  uses, and a member sees only their names, hosts and models.
+- **Wyoming** (port `10400`) is published on `127.0.0.1` by the base Compose file unless `OS_WYOMING_HOST` in `.env`
+  names another address (such as `0.0.0.0` for Home Assistant on another machine). It still has no authentication,
+  and it keeps no record: no History entry and no speech cache.
+- **New files to back up with care:** `auth.db` (accounts, password hashes, sessions and tokens) and, once an
+  authenticator app is set up, `auth.key`, both in the data folder by default (`OS_AUTH_DB_PATH`,
+  `OS_AUTH_KEY_PATH`). A backup holding both can reveal the authenticator secrets: keep it private, or keep
+  `auth.key` elsewhere.
+- Composer tracks name their audio by `source` `{kind, id}`; `source_path` is refused with `422`. Audio cached
+  before this release is made again.
+
+### Added
+- Accounts: a sign-in screen, admin and member roles, Settings › Account (password, signed-in devices, API tokens,
+  sign out) and Settings › Users for admins, the `/api/auth` API, and `python -m src.auth` (`create-admin`,
+  `reset-password`). Signing out clears the person's data in the browser.
+- API tokens per account for scripts and integrations (`/api/auth/tokens`); admins can revoke anyone's.
+- Optional two-step sign-in per account, off by default: an authenticator app, recovery codes, and passkeys on a host
+  name with a trusted HTTPS certificate (Settings › Account › Two-step sign-in). Admins can reset another account's
+  in Settings › Users. After 10 wrong authenticator codes in an hour, the account's next sign-in says so.
+- Known browsers: a browser that signed in to an account before skips the wait that failed sign-ins from many
+  addresses cause; Settings › Account › Signed-in devices lists them with Forget.
+- Voices › Recordings › Shared recordings for admins, with each one's size, length and the presets and named voices
+  that use it (`/api/voices/library-shared`).
+- `POST /api/conversations/{id}/turns/{turn_id}/move`: Studio's Move up and Move down are one request.
+- `TTS_MAX_QUEUED` (16) caps the speech requests waiting for one provider (`429 tts_queue_full`), and
+  `OS_STREAM_IDLE_TIMEOUT_S` (120 s) closes a `/v1/audio/stream` socket that sends nothing (`4008`).
+- TypeScript SDK: `npm test` and `npm run typecheck`.
+
+### Changed
+- Names, `OS_VOICE_LIBRARY_MAX_COUNT`, `OS_HISTORY_MAX_ENTRIES` and `OS_BATCH_MAX_PENDING` count per account;
+  clearing History clears only your own; the same book imported by two accounts is two documents.
+- The Reader, book jobs and WebSocket tickets take each account in turn, so one account can't push out another's.
+- Deleting an account deletes everything it saved; disabling one keeps it. A deleted account's id is never reused.
+- `/v1/audio/stream` makes interim results from one decode at a time of the newest audio, stops decoding when its
+  client has gone, and closes with `1009` on a frame of more than 10 s; the Python and JS clients raise `4008` as a
+  refusal instead of reconnecting.
+- `/health` reports `assets`, the web app's release, and `/static/v/<version>/` serves only the running release's
+  files, so a restart keeps open pages working.
+- Docker: `STT_MODEL_DIR` from the environment is used. `pyproject.toml` holds cbor2 at 6.1.5, the version webauthn
+  is used with.
+
+### Fixed
+- Uploads: a file ffmpeg can't convert gets `400` instead of reaching the model, and only common audio formats are
+  read. Every STT entry point (HTTP, batch, streaming, realtime, Wyoming) takes only registry, configured or loaded
+  models (`404 unknown_model`).
+- Models: a download that stopped half-way no longer shows as downloaded; deleting a model folder that links
+  elsewhere removes only the link; `STT_TRANSLATE_MODEL`'s files can be deleted; a delete during a download answers
+  `409 model_fetching` for every model, and a download during a delete `409 model_deleting`;
+  `POST /v1/audio/models/load` keeps the pinned `TTS_MODEL` loaded.
+- GPU memory guard: models still loading count toward `OS_GPU_MAX_BIG_MODELS`, and a load that can't fit unloads
+  nothing.
+- Text and JSON: JSON Python can't read (a huge number, deep nesting) gets an error instead of ending a realtime or
+  Live Reader session or a `500`; half an emoji in an AI reply or an error message is repaired; TTS and Reader
+  errors no longer name server paths.
+- Speech: speech that produced no audio is not cached; loudness normalization raises quiet audio at most 10×;
+  Supertonic refuses text whose spelled-out numbers pass twice `TTS_MAX_INPUT_LENGTH`; Piper names the cause when a
+  multi-speaker voice's speakers can't be fetched; English text reads `1,000th`, ISO dates and codes such as
+  `BA 3000` as people say them; pronunciation entries match whole words, longest first, and an unreadable file is
+  skipped with a warning; unknown `effects` types get `400`.
+- Reader: control characters are removed at import, a UTF-16 file without a byte-order mark is read as UTF-16, and an
+  undecodable text file gets a plain message; titles are cut to 200 characters; an EPUB stops at
+  `READER_MAX_DOCUMENT_CHARS` and chapters that unpack past 100:1 are refused; an unclosed `<sup>` no longer drops the
+  rest of a page.
+- Reader playback: Back 15 s and Forward 30 s move by seconds across audio parts; Previous sentence from a part's
+  first sentence goes to the paragraph before; a tab resumes from a newer position saved elsewhere and never saves
+  an older one over it.
+- Talk: Play on an answer keeps the conversation going; Pause also stops sending the microphone's audio, and the
+  status chip says "Mic paused" while none is sent.
+- Live Reader: a sentence that fails gets `tts_error` and the next one is spoken; a session whose synthesis fails
+  closes with `1011`; its place is always freed, at shutdown too; an isolated worker's model stays loaded while a
+  session is open; an `input_text.append` longer than `TTS_LIVE_MAX_BUFFER_CHARS` is refused as too large;
+  out-of-range `TTS_LIVE_*` settings stop startup with a message.
+- Realtime: a `response.cancel` right after its `response.create` still answers `response.created` and a
+  `response.done` with status `cancelled`; a push-to-talk commit wait starts at its first audio; a malformed
+  `response.create` is `invalid_request`; a failed turn releases a reply held for barge-in.
+- Wyoming: `audio-start` begins a new stream, and chunks of one stream in different formats are refused.
+- The voice-detection download is retried at most every 5 minutes everywhere; diarization reads pyannote.audio 4's
+  result.
+- Isolated workers: `worker_busy` is retried for up to 30 s, and an oversized body or field gets `413` or `422`
+  without being quoted back.
+- Saved data: reads of presets, History and conversations no longer wait behind a save; Studio and History list
+  `limit` is 1–5000; a voice with damaged metadata reads as missing (`404`), and two names stored under one file
+  name get `409`; `GET /api/conversations/{id}/audio?format=` answers `409` for another format than the last render.
+- Web app: two tabs (or a tab and the installed app) no longer undo each other's settings; a page left open across
+  an upgrade offers Reload; "Locked out" clears when the lockout ends; `?shot=` screenshot states apply only in an
+  automated browser.
+- Voices: deleting a recording names the named voices made from it; the clone wizard refuses a file that isn't
+  audio, is over 512 MB, or is a WAV that is too long, before reading it. Studio lists load up to 1,000
+  conversations and mixes and say when there are more.
+- AI assistant: a saved connection with a malformed key origin is skipped instead of stopping startup; an assistant
+  can't be named like an assistant id; `extra_body` is measured as compact JSON.
+- Python SDK: a realtime session the server refuses raises `StreamRefusedError` with its close code. Running from
+  source with the image's data paths says how to set local ones. `scripts/tts_conformance.py` reports each
+  failure's reason.
+
+### Security
+- Every account's data is separate, an admin's too: another account's id answers `404`, in a path or in a body.
+- An open WebSocket closes with `4001` within about 10 seconds once its session or API token ends, or its account
+  is disabled, deleted or given another role.
+- The authenticator key: on POSIX a key file others can read or write, or another user owns, is refused
+  (`503 key_unavailable`, and no code counts as wrong); the Docker entrypoint gives it to `openspeech` with mode
+  `600`, only for a regular file with one link and never through a link.
+- The web UI's Content-Security-Policy allows WebSockets to its own host only.
+- Reader audio links are signed with a random key in `READER_CACHE_DIR`.
+- The AI client ignores proxies from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`).
+- `.dockerignore` excludes bytecode, keys and recordings at any depth.
+
+### Removed
+- `OS_API_KEY`, `STT_API_KEY`, `OS_AUTH_MODE` and `OS_AUTH_REQUIRED`: use an API token.
+- `source_path` in Composer tracks, and the TypeScript SDK's `secure` option.
+
 ## [0.18.1] - 2026-11-17
 
 ### Changed

@@ -6,8 +6,8 @@ import { json, text, bytes, networkError, delay } from '../harness/fakes.js';
 let env;
 afterEach(() => env?.restore());
 
-async function setup({ key = '', ...options } = {}) {
-  env = installBrowserEnv({ ...options, seed: { ...(key ? { 'open-speech-api-key': key } : {}), ...(options.seed || {}) } });
+async function setup(options = {}) {
+  env = installBrowserEnv(options);
   const api = await importFresh('core/api.js');
   const auth = await import('../../../src/static/js/core/auth.js');
   const { app } = await import('../../../src/static/js/core/store.js');
@@ -15,31 +15,21 @@ async function setup({ key = '', ...options } = {}) {
   return { api, auth, app };
 }
 
-describe('core/api: the API key', () => {
-  it('[AU-02] every same-origin request carries Authorization: Bearer <key>, explicitly (no window.fetch patch)', async () => {
-    const fakeFetch = () => globalThis.fetch;
-    const { api } = await setup({ key: 'k1', routes: { 'GET /api/models': () => json(200, { models: [] }), 'GET /health': () => json(200, { status: 'ok' }) } });
-    const before = fakeFetch();
-    await api.get('/api/models');
-    await api.get('/health');
-    assert.equal(globalThis.fetch, before, 'fetch is not replaced');
-    assert.deepEqual(env.fetch.calls.map((c) => c.headers.authorization), ['Bearer k1', 'Bearer k1']);
-  });
-
+describe('core/api: signing in', () => {
   it("[AU-02] a caller's own Authorization header is kept as is", async () => {
     const { api } = await setup({ key: 'k1', routes: { 'GET /x': () => json(200, {}) } });
     await api.get('/x', { headers: { Authorization: 'Bearer other' } });
     assert.equal(env.fetch.calls[0].headers.authorization, 'Bearer other');
   });
 
-  it('without a key nothing is added', async () => {
+  it('no Authorization header is added: the session cookie signs requests in', async () => {
     const { api } = await setup({ routes: { 'GET /x': () => json(200, {}) } });
     await api.get('/x');
     assert.equal(env.fetch.calls[0].headers.authorization, undefined);
   });
 
-  it('[AU-03][GS-26] a URL on another origin throws before any request, so the key never leaves this origin', async () => {
-    const { api } = await setup({ key: 'k1' });
+  it('[GS-26] a URL on another origin throws before any request', async () => {
+    const { api } = await setup();
     await assert.rejects(api.get('https://evil.example/api'), (e) => e instanceof TypeError && /cross-origin/.test(e.message));
     await assert.rejects(api.get('//evil.example/x'), TypeError);
     await assert.rejects(api.openSocket('https://evil.example/v1/audio/stream'), TypeError);
@@ -54,77 +44,40 @@ describe('core/api: the API key', () => {
     assert.equal(env.fetch.calls[0].url, 'http://127.0.0.1:8100/api/models?x=1');
   });
 
-  it('[AU-04] a 401 without a key says the server needs one, with kind auth and the connection state unauthorized', async () => {
-    const { api, app } = await setup({ routes: { 'GET /api/models': () => json(401, { error: { message: 'Invalid or missing API key. Set Authorization: Bearer <key> header.', code: 'unauthorized' } }) } });
+  it('a 401 asks to sign in, with kind auth, the connection unauthorized and the sign-in screen due', async () => {
+    const { api, app } = await setup({ routes: { 'GET /api/models': () => json(401, { error: { message: 'Sign in to continue.', code: 'login_required' } }) } });
     const error = await api.get('/api/models').catch((e) => e);
     assert.ok(error instanceof api.ApiError);
     assert.equal(error.status, 401);
     assert.equal(error.kind, 'auth');
-    assert.equal(error.code, 'unauthorized');
-    assert.equal(error.message, 'This server needs an API key. Enter it in Settings › Connection.');
+    assert.equal(error.code, 'login_required');
+    assert.equal(error.message, 'Sign in to continue.');
     assert.equal(app.get().connection.state, 'unauthorized');
-    assert.match(error.detail, /Invalid or missing API key/, 'the server text is kept for Details only');
+    assert.deepEqual(app.get().account, { checked: true, user: null, mustChange: false });
   });
 
-  it('[AU-04] a 401 for a wrong key says the server did not accept it', async () => {
-    const { api } = await setup({ key: 'wrong', routes: { 'GET /api/models': () => json(401, { error: { message: 'Invalid API key' } }) } });
-    const error = await api.get('/api/models').catch((e) => e);
-    assert.equal(error.message, "The server didn't accept the API key. Check it in Settings › Connection.");
+  it("a 401 for a caller's own Authorization header leaves the sign-in and the connection alone", async () => {
+    const { api, app } = await setup({ routes: { 'GET /x': () => json(401, { error: { message: 'Sign in to continue.', code: 'login_required' } }) } });
+    const before = app.get().connection;
+    const error = await api.get('/x', { headers: { Authorization: 'Bearer os_mine' } }).catch((e) => e);
+    assert.equal(error.kind, 'auth');
+    assert.equal(app.get().connection, before);
   });
 
-  it('[AU-05] a refused key is sent once: later requests fail locally until a key is entered', async () => {
-    const { api, auth, app } = await setup({ key: 'wrong', routes: {
-      'GET /api/models': (req) => (req.headers.authorization === 'Bearer right' ? json(200, { models: [] }) : json(401, { error: { message: 'Invalid API key' } })),
-    } });
-    await assert.rejects(api.get('/api/models'), { status: 401 });
-    await assert.rejects(api.get('/api/models'), { status: 401, kind: 'auth' });
-    await assert.rejects(api.get('/v1/reader/documents'), { status: 401 });
-    assert.equal(env.fetch.calls.length, 1, 'the wrong key reached the server once');
-    auth.setKey('right');
-    assert.deepEqual(await api.get('/api/models'), { models: [] });
-    assert.equal(env.fetch.calls.length, 2);
-    assert.equal(app.get().connection.state, 'online');
-  });
-
-  it('[AU-05] a refused key never blocks the auth-exempt /health: it goes out without the key', async () => {
-    const { api, app } = await setup({ key: 'wrong', routes: {
-      'GET /api/models': () => json(401, { error: { message: 'Invalid API key' } }),
-      'GET /health': () => json(200, { status: 'ok' }),
-    } });
-    await api.get('/api/models').catch(() => {});
-    assert.deepEqual(await api.get('/health'), { status: 'ok' });
-    const health = env.fetch.callsTo('GET /health');
-    assert.equal(health.length, 1);
-    assert.equal(health[0].headers.authorization, undefined);
-    assert.equal(app.get().connection.state, 'unauthorized', 'the banner keeps saying the key is needed');
-  });
-
-  it('[AU-07] an unsendable key fails locally with its message and is never sent', async () => {
-    const { api, auth } = await setup({ routes: { 'GET /api/models': () => json(200, {}) } });
-    auth.setKey('curly“key');
-    const error = await api.get('/api/models').catch((e) => e);
-    assert.equal(error.status, 401);
-    assert.match(error.message, /can't be sent, such as a curly quote/);
-    assert.equal(env.fetch.calls.length, 0);
-  });
-
-  it('[AU-06] a 429 about the API key becomes the lockout message with Retry-After; a plain 429 passes through', async () => {
-    const { api, app } = await setup({ key: 'k', routes: {
-      'GET /locked': () => json(429, { error: { message: 'Too many failed API key attempts' } }, { 'Retry-After': '30' }),
-      'GET /busy': () => json(429, { error: { message: 'Rate limit exceeded' } }, { 'Retry-After': '2' }),
-    } });
-    const locked = await api.get('/locked').catch((e) => e);
+  it('a 429 after failed sign-ins becomes the lockout message with Retry-After; a plain 429 passes through', async () => {
+    let answer = json(429, { error: { message: 'Too many failed sign-ins or tokens from this address. Try again later.', code: 'auth_locked' } }, { 'Retry-After': '42' });
+    const { api, app } = await setup({ routes: { 'GET /x': () => answer } });
+    const locked = await api.get('/x').catch((e) => e);
     assert.equal(locked.kind, 'locked');
-    assert.equal(locked.code, 'auth_locked');
-    assert.equal(locked.retryAfter, 30);
-    assert.equal(locked.message, 'After too many wrong API keys from this address, the server refuses it for 30 s, even with the right key. Check the key in Settings › Connection, then try again.');
+    assert.equal(locked.retryAfter, 42);
+    assert.equal(locked.message, 'After too many failed sign-ins from this address, the server refuses it for 42 s. Try again then.');
     assert.equal(app.get().connection.state, 'locked');
-    assert.equal(app.get().connection.retryInMs, 30000);
-    const busy = await api.get('/busy').catch((e) => e);
-    assert.equal(busy.kind, 'http');
-    assert.equal(busy.status, 429);
-    assert.equal(busy.message, 'Rate limit exceeded');
+    answer = json(429, { error: { message: 'Rate limit exceeded. Try again later.' } });
+    const plain = await api.get('/x').catch((e) => e);
+    assert.equal(plain.kind, 'http');
+    assert.equal(plain.message, 'Rate limit exceeded. Try again later.');
   });
+
 });
 
 describe('core/api: responses and errors', () => {
@@ -235,8 +188,8 @@ describe('core/api: responses and errors', () => {
     assert.equal(api.explain(new api.ApiError('x', { status: 409 })).cause, 'Conflict');
     assert.equal(api.explain(new api.ApiError('x', { status: 503 })).cause, 'Not available right now');
     assert.equal(api.explain(new api.ApiError('', { kind: 'aborted', code: 'aborted' })).message, '');
-    const auth = api.explain(new api.ApiError('This server needs an API key. Enter it in Settings › Connection.', { status: 401, kind: 'auth' }));
-    assert.equal(auth.cause, 'API key needed');
+    const auth = api.explain(new api.ApiError('Sign in to continue.', { status: 401, kind: 'auth' }));
+    assert.equal(auth.cause, 'Signed out');
     assert.equal(auth.action, 'open-settings');
   });
 
@@ -293,41 +246,12 @@ describe('core/api: responses and errors', () => {
 });
 
 describe('core/api: sockets and media', () => {
-  it('[AU-13] with a key, each WebSocket gets its own one-time ticket; wss on https; the key never goes in the URL', async () => {
-    let n = 0;
-    const { api } = await setup({ key: 'secret-key', url: 'https://speech.lan:8100/web', routes: { 'POST /api/auth/ws-ticket': () => json(200, { ticket: `tk${(n += 1)}`, expires_in: 60 }) } });
-    const q = new URLSearchParams({ sample_rate: '48000', interim_results: 'true', api_key: 'never' });
-    const a = await api.openSocket('/v1/audio/stream', q);
-    const b = await api.openSocket('/v1/audio/speech/stream');
-    assert.equal(a.url, 'wss://speech.lan:8100/v1/audio/stream?sample_rate=48000&interim_results=true&ticket=tk1');
-    assert.equal(b.url, 'wss://speech.lan:8100/v1/audio/speech/stream?ticket=tk2');
-    assert.equal(env.fetch.callsTo('POST /api/auth/ws-ticket').length, 2);
-    for (const s of env.sockets) assert.ok(!s.url.includes('secret-key') && !s.url.includes('api_key'));
-    assert.equal(q.get('api_key'), 'never', "the caller's params are copied, not modified");
-  });
 
   it('[AU-13] without a key no ticket is requested and ws: is used on http', async () => {
     const { api } = await setup();
     const ws = await api.openSocket('/v1/audio/stream', new URLSearchParams({ model: 'm' }));
     assert.equal(ws.url, 'ws://127.0.0.1:8100/v1/audio/stream?model=m');
     assert.equal(env.fetch.calls.length, 0);
-  });
-
-  it('[AU-14] with a key, media an element cannot authenticate is fetched with the key into an object URL; revoke releases it', async () => {
-    const { api } = await setup({ key: 'k1', routes: { 'GET /api/voices/library/:name/audio': () => bytes(200, [1, 2, 3], 'audio/wav') } });
-    const media = await api.mediaUrl('/api/voices/library/demo/audio');
-    assert.match(media.url, /^blob:/);
-    assert.equal(env.fetch.calls[0].headers.authorization, 'Bearer k1');
-    media.revoke();
-    media.revoke();
-    assert.deepEqual(env.revokedUrls, [media.url]);
-    const second = await api.mediaUrl('/api/voices/library/demo/audio');
-    const kept = new Event('pagehide');
-    kept.persisted = true;   // into the back/forward cache: the views still hold the URL
-    env.window.dispatchEvent(kept);
-    assert.equal(env.revokedUrls.includes(second.url), false, 'a page kept for Back keeps its media playable');
-    env.window.dispatchEvent(new Event('pagehide'));
-    assert.ok(env.revokedUrls.includes(second.url), 'object URLs are revoked on a pagehide that unloads the page');
   });
 
   it('[AU-14] without a key the plain URL is used and nothing is fetched', async () => {
@@ -347,24 +271,26 @@ describe('core/api: sockets and media', () => {
   });
 
   it('[REV-38] WebSocket close codes have copy: 4004, 4001, 1008 origin and 1013 for Live; the Transcribe codes; others', async () => {
-    const { api } = await setup({ key: 'k1' });
+    const { api } = await setup();
     assert.equal(api.explainClose(4004, '', 'live').message, 'Live speech is turned off on this server (TTS_ENABLED or TTS_LIVE_ENABLED).');
-    assert.equal(api.explainClose(4001, 'bad ticket', 'live').message, 'The server refused the API key or ticket. Check Settings › Connection.');
-    assert.equal(api.explainClose(4001, '', 'transcribe').message, 'The server refused the API key or ticket. Check Settings › Connection.');
+    assert.equal(api.explainClose(4001, 'Sign in to continue', 'live').message, 'Sign in to continue.');
+    assert.equal(api.explainClose(4001, '', 'transcribe').message, 'Sign in to continue.');
+    assert.equal(api.explainClose(4003, 'Only an admin can do this', 'live').message, 'Only an admin can do this.');
     assert.equal(api.explainClose(1008, 'Origin not allowed', 'live').message, "This page's address isn't allowed to connect. Open Open Speech from its own address, or set OS_WS_ALLOWED_ORIGINS.");
     assert.equal(api.explainClose(1013, '', 'live').message, 'Another Live session is running. Stop it first or try again shortly.');
     assert.equal(api.explainClose(1006, '', 'live').message, 'The connection to the server dropped.');
     assert.equal(api.explainClose(1008, 'bad rate', 'transcribe').message, "The microphone's sample rate wasn't accepted.");
     assert.equal(api.explainClose(1003, '', 'transcribe').message, 'Unsupported audio encoding.');
     assert.equal(api.explainClose(1013, '', 'transcribe').message, 'Too many live transcriptions at once. Try again shortly.');
+    assert.equal(api.explainClose(4008, 'Stream idle timeout', 'transcribe').message, 'No audio reached the server for a while, so it ended the stream.');
     assert.deepEqual(api.explainClose(4321, 'weird', 'live'), { message: 'Disconnected (code 4321).', detail: 'weird' });
   });
 
-  it("[REV-38] the server's handshake refusals: 4001 with no key at all asks for one; a lockout or rate limit (1008) says so on both endpoints", async () => {
+  it("[REV-38] the server's handshake refusals: 4001 asks to sign in; a lockout or rate limit (1008) says so on both endpoints", async () => {
     const { api } = await setup();
-    assert.equal(api.explainClose(4001, '', 'live').message, 'This server needs an API key. Enter it in Settings › Connection.', 'nothing was sent, so nothing was refused');
+    assert.equal(api.explainClose(4001, '', 'live').message, 'Sign in to continue.');
     for (const endpoint of ['live', 'transcribe']) {
-      assert.match(api.explainClose(1008, 'Too many failed API key attempts. Try again later.', endpoint).message, /^After too many wrong API keys from this address/);
+      assert.match(api.explainClose(1008, 'Too many failed sign-ins or tokens from this address. Try again later.', endpoint).message, /^After too many failed sign-ins from this address/);
       assert.equal(api.explainClose(1008, 'Rate limit exceeded. Try again later.', endpoint).message, 'Too many requests right now. Try again shortly.');
     }
     assert.equal(api.explainClose(1008, 'bad rate', 'transcribe').message, "The microphone's sample rate wasn't accepted.", 'any other 1008 on Transcribe is still the sample rate');
@@ -372,21 +298,21 @@ describe('core/api: sockets and media', () => {
 
   // A refused socket is accepted, then closed with 4001, 1008 or 4004
   // and the reason (src/middleware.py WS_*), so it opens first. One mapping says why, and one says
-  // what helps: Open Settings for a key, nothing for an address or a feature the server turned off, Retry otherwise.
+  // what helps: nothing for a sign-in, an address or a feature the server turned off, Retry otherwise.
   it('the server\'s refusals (opened, then closed with their code and reason) say why on every endpoint; closeAction says what helps', async () => {
-    const { api } = await setup({ key: 'k1' });
-    const KEY = 'Invalid or missing API key';
+    const { api } = await setup();
+    const KEY = 'Sign in to continue';
     const ORIGIN = 'Origin not allowed. List it in OS_WS_ALLOWED_ORIGINS to allow it.';
     for (const endpoint of ['live', 'transcribe', 'talk']) {
-      assert.equal(api.explainClose(4001, KEY, endpoint).message, 'The server refused the API key or ticket. Check Settings › Connection.', endpoint);
+      assert.equal(api.explainClose(4001, KEY, endpoint).message, 'Sign in to continue.', endpoint);
       assert.equal(api.explainClose(1008, ORIGIN, endpoint).message, "This page's address isn't allowed to connect. Open Open Speech from its own address, or set OS_WS_ALLOWED_ORIGINS.", endpoint);
-      assert.equal(api.closeAction(4001, KEY), 'open-settings', endpoint);
+      assert.equal(api.closeAction(4001, KEY), '', `${endpoint}: the sign-in screen takes over`);
       assert.equal(api.closeAction(1008, ORIGIN), '', `${endpoint}: a retry from this address is refused again`);
     }
     assert.equal(api.explainClose(4004, 'Live TTS is disabled', 'live').message, 'Live speech is turned off on this server (TTS_ENABLED or TTS_LIVE_ENABLED).');
     assert.equal(api.closeAction(4004, 'Live TTS is disabled'), '', 'turned off on the server: a retry can\'t help');
     assert.equal(api.closeAction(4004, 'Realtime API is disabled'), '');
-    assert.equal(api.closeAction(1008, 'Too many failed API key attempts. Try again later.'), 'open-settings');
+    assert.equal(api.closeAction(1008, 'Too many failed sign-ins or tokens from this address. Try again later.'), '');
     assert.equal(api.closeAction(1008, 'Invalid sample_rate: must be 8000-192000'), 'retry', 'a sample rate: Retry, as before');
     assert.equal(api.closeAction(1013, 'Too many concurrent streams'), 'retry');
     assert.equal(api.closeAction(1006, ''), 'retry', 'a drop');
@@ -406,7 +332,7 @@ describe('core/api: sockets and media', () => {
   });
 });
 
-describe('core/api: cancelling, timeouts and key races (foundation repair)', () => {
+describe('core/api: cancelling, timeouts and key races', () => {
   const settleAll = async () => { for (let i = 0; i < 6; i += 1) await new Promise((r) => setImmediate(r)); };
 
   it('a caller abort after the headers still aborts the download: the streamed body errors (streaming Stop)', async () => {
@@ -446,72 +372,6 @@ describe('core/api: cancelling, timeouts and key races (foundation repair)', () 
     assert.equal(outcome.kind, 'timeout');
   });
 
-  it('[AU-05] a 401 for a request sent with the old key never marks the new key refused', async () => {
-    let release;
-    const { api, auth, app } = await setup({ key: 'old-wrong', routes: {
-      'GET /api/models': (req) => (req.headers.authorization === 'Bearer right'
-        ? json(200, { models: [] })
-        : new Promise((r) => { release = () => r(json(401, { error: { message: 'Invalid API key' } })); })),
-    } });
-    const inflight = api.get('/api/models').catch((e) => e);
-    await settleAll();
-    auth.setKey('right');   // the listener saves the corrected key while the old request is out
-    release();
-    const late = await inflight;
-    assert.equal(late.kind, 'auth');
-    assert.equal(auth.isRefused(), false, 'the new key is not refused');
-    assert.notEqual(app.get().connection.state, 'unauthorized');
-    assert.deepEqual(await api.get('/api/models'), { models: [] });
-    assert.equal(env.fetch.calls.at(-1).headers.authorization, 'Bearer right', 'the right key is sent');
-  });
-
-  it("[AU-05] a 401 for a caller's own Authorization header leaves the app's key and connection alone", async () => {
-    const { api, auth, app } = await setup({ key: 'saved', routes: { 'GET /api/models': () => json(401, { error: { message: 'Invalid API key' } }) } });
-    await assert.rejects(api.get('/api/models', { headers: { Authorization: 'Bearer candidate' } }), (e) => e.kind === 'auth' && e.message === "The server didn't accept that API key.");
-    assert.equal(auth.isRefused(), false);
-    assert.notEqual(app.get().connection.state, 'unauthorized');
-  });
-
-  it('[AU-05] requests fired together with a key the server has not answered yet send it once: a wrong key fails the rest locally', async () => {
-    let answer;
-    const { api, auth } = await setup({ key: 'wrong', routes: {
-      'GET /api/models': () => new Promise((r) => { answer = () => r(json(401, { error: { message: 'Invalid API key' } })); }),
-      'GET /api/profiles': () => json(200, { profiles: [] }),
-      'GET /v1/audio/voices': () => json(200, { voices: [] }),
-      'GET /health': () => json(200, { status: 'ok' }),
-    } });
-    const results = Promise.allSettled([api.get('/api/models'), api.get('/api/profiles'), api.get('/v1/audio/voices'), api.get('/health')]);
-    await settleAll();
-    assert.deepEqual(env.fetch.calls.map((c) => c.path), ['/api/models', '/health'], 'one keyed request is out (the exempt /health is never held)');
-    answer();
-    const out = await results;
-    assert.deepEqual(out.map((r) => r.status), ['rejected', 'rejected', 'rejected', 'fulfilled']);
-    assert.equal(env.fetch.calls.filter((c) => c.headers.authorization).length, 2, 'the wrong key reached the server once (plus the exempt /health, which never counts)');
-    assert.equal(env.fetch.calls.filter((c) => c.path !== '/health').length, 1);
-    assert.equal(auth.isRefused(), true);
-  });
-
-  it('[AU-05] once the server accepted a key, requests run in parallel; a slow first answer holds the others at most 5 s', async () => {
-    let answer;
-    const { api } = await setup({ key: 'right', routes: {
-      'POST /api/models/:id/download': () => new Promise((r) => { answer = () => r(json(200, {})); }),
-      'GET /api/profiles': () => json(200, { profiles: [] }),
-      'GET /api/models': () => json(200, { models: [] }),
-    } });
-    const slow = api.post('/api/models/x/download');
-    await settleAll();
-    const held = api.get('/api/profiles');
-    await env.clock.tickAsync(4000);
-    assert.equal(env.fetch.callsTo('GET /api/profiles').length, 0, 'held while the first keyed request is out');
-    await env.clock.tickAsync(1000);
-    await held;
-    assert.equal(env.fetch.callsTo('GET /api/profiles').length, 1, 'released after 5 s');
-    answer();
-    await slow;
-    await Promise.all([api.get('/api/models'), api.get('/api/profiles')]);
-    const last = env.fetch.calls.slice(-2).map((c) => c.path).sort();
-    assert.deepEqual(last, ['/api/models', '/api/profiles']);
-  });
 });
 
 describe('core/api: readable details and sockets that never opened', () => {
@@ -613,7 +473,7 @@ describe('core/api: readable details and sockets that never opened', () => {
   });
 
   it("[REV-38][BUG-02] a socket that never opened and closes with 1006 (or no code) \"didn't open\", per endpoint; an open socket still \"dropped\"", async () => {
-    const { api } = await setup({ key: 'k1' });
+    const { api } = await setup();
     assert.deepEqual(api.explainClose(1006, '', 'transcribe', { opened: false }), {
       message: "The live transcription stream didn't open. Check that Open Speech is running and that this page comes from its own address.", detail: '',
     });
@@ -623,7 +483,7 @@ describe('core/api: readable details and sockets that never opened', () => {
     assert.equal(api.explainClose(1006, '', 'live', { opened: true }).message, 'The connection to the server dropped.');
     assert.equal(api.explainClose(1006, '', 'live').message, 'The connection to the server dropped.', 'without the option: as before');
     // Codes that do reach a page that never saw `open` keep their own copy.
-    assert.equal(api.explainClose(4001, 'bad ticket', 'live', { opened: false }).message, 'The server refused the API key or ticket. Check Settings › Connection.');
+    assert.equal(api.explainClose(4001, 'Sign in to continue', 'live', { opened: false }).message, 'Sign in to continue.');
     assert.equal(api.explainClose(1013, '', 'transcribe', { opened: false }).message, 'Too many live transcriptions at once. Try again shortly.');
   });
 });

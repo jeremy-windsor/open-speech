@@ -22,8 +22,8 @@ import asyncio
 import base64
 import binascii
 import concurrent.futures
+import contextvars
 import copy
-import json
 import logging
 import random
 import threading
@@ -51,6 +51,7 @@ from src.assistant.errors import (
 )
 from src.assistant.presets import PresetError
 from src.audio.levels import InputLevels
+from src.auth.core import ModelNotAvailableError
 from src.backends.parakeet import check_language
 from src.config import ASSISTANT_PROMPT_MAX_CHARS, settings
 from src.live_tts.segmenter import LiveTextSegmenter, TextSegment
@@ -66,16 +67,16 @@ from src.realtime.backchannel import is_backchannel
 from src.realtime.session import (
     FORMAT_SAMPLE_RATES,
     SessionConfig,
-    has_lone_surrogate,
     parse_audio_format,
     parse_voice,
 )
 from src.router import router as stt_router
-from src.services.stt import whisper_language_code
+from src.services.stt import UnknownModelError, check_stt_model_offered, whisper_language_code
 from src.services.tts import validate_tts_input_limit
 from src.tts.pipeline import float32_to_int16
 from src.tts.router import TTSRouter
 from src.utils.redact import redact_paths
+from src.utils.text import InvalidJSONError, has_lone_surrogate, parse_json, repair_surrogates_in
 from src.vad.silero import SileroVAD, get_vad_model
 from src.voice_identities import VOICE_PREFIX, resolve_named_voice
 
@@ -169,6 +170,34 @@ def _with_whisper_language(transcription: dict[str, Any] | None) -> dict[str, An
     if code == language:
         return transcription
     return {**transcription, "language": code}
+
+
+def _given(fields: dict[str, Any], name: str, default: Any) -> Any:
+    """A field's value, or ``default`` when it is left out or null."""
+    value = fields.get(name)
+    return default if value is None else value
+
+
+def _response_shape_error(response: Any) -> str | None:
+    """Why a response.create's ``response`` can't be used, or None: the fields read below must have their types.
+    A null field counts as left out."""
+    if not isinstance(response, dict):
+        return "response must be an object"
+    if not isinstance(_given(response, "instructions", ""), str):
+        return "response.instructions must be text"
+    items = _given(response, "input", [])
+    if not isinstance(items, list) or not all(
+        isinstance(item, dict) and isinstance(_given(item, "content", []), list)
+        and all(
+            isinstance(part, dict) and isinstance(_given(part, "text", ""), str) for part in _given(item, "content", [])
+        )
+        for item in items
+    ):
+        return "response.input must be a list of items whose content is a list of parts with text"
+    audio = _given(response, "audio", {})
+    if not isinstance(audio, dict) or not isinstance(_given(audio, "output", {}), dict):
+        return "response.audio must be an object with an output object"
+    return None
 
 
 def _stt_model_for(config: SessionConfig) -> str:
@@ -452,7 +481,7 @@ class RealtimeSession:
         self._response_cancel_event: threading.Event | None = None
         self._response_cancellable = False
         self._send_lock = asyncio.Lock()
-        self._last_commit_at = time.monotonic()
+        self._awaiting_commit_since: float | None = None
         self._reply_ended_at = float("-inf")
         # The user item the current VAD turn will be committed as
         self._turn_item_id: str | None = None
@@ -537,9 +566,13 @@ class RealtimeSession:
             }.get(event["type"], event["type"])
         try:
             async with self._send_lock:
-                await self.ws.send_json(event)
-        except Exception:
-            pass  # Connection may be closed
+                try:
+                    await self.ws.send_json(event)
+                except UnicodeEncodeError:
+                    # Half an emoji echoed from the client or the AI: send the event with whole characters.
+                    await self.ws.send_json(repair_surrogates_in(event))
+        except Exception as exc:  # the connection may be closed
+            logger.debug("Realtime event %s not sent: %s", event.get("type"), type(exc).__name__)
 
     async def close(self) -> None:
         """Cancel and collect any in-flight response task, and the waiting phrases being made."""
@@ -580,7 +613,8 @@ class RealtimeSession:
         try:
             await handler(self, data)
         except (TypeError, ValueError) as e:
-            await self._send(events.error(str(e), code="invalid_request", event_id=data.get("event_id")))
+            code = e.code if isinstance(e, (UnknownModelError, ModelNotAvailableError)) else "invalid_request"
+            await self._send(events.error(str(e), code=code, event_id=data.get("event_id")))
         except Exception as e:
             logger.exception("Error handling event %s", event_type)
             await self._send(events.error(
@@ -600,6 +634,14 @@ class RealtimeSession:
         config = copy.deepcopy(self.config)
         config.update_from(data)
         config.input_audio_transcription = _with_whisper_language(config.input_audio_transcription)
+        transcription_model = (config.input_audio_transcription or {}).get("model")
+        if transcription_model is not None and transcription_model != (
+            self.config.input_audio_transcription or {}
+        ).get("model"):
+            # A named transcription model must be one the server offers (UnknownModelError, a ValueError).
+            if isinstance(transcription_model, str):
+                transcription_model = resolve_stt_model(transcription_model, settings)
+            check_stt_model_offered(transcription_model, stt_router, settings)
         requested = data.get("session", data)
         if (
             config.ga and not was_ga and not requested.get("model")
@@ -609,6 +651,8 @@ class RealtimeSession:
             # A legacy session's model is its STT model unless the client chose a
             # voice model in ?model=; a GA session's is the one it speaks with.
             config.model = settings.tts_model
+        if _tts_model_for(config) != previous_voice[1]:
+            await asyncio.to_thread(self._check_tts_model, _tts_model_for(config))
         if config.voice.startswith(VOICE_PREFIX) and (config.voice, _tts_model_for(config)) != previous_voice:
             # As in the Live Reader, a named voice that doesn't resolve refuses the update.
             await self._provider_voice(_tts_model_for(config), config.voice)
@@ -621,8 +665,8 @@ class RealtimeSession:
         if self.audio_buffer is None or previous_turn_detection != self.config.turn_detection_dict:
             vad_loaded = await self._apply_turn_detection()
         if had_vad and not self.config.vad_enabled:
-            # Under server VAD the client owed no commit; in manual mode it owes one from now.
-            self._last_commit_at = time.monotonic()
+            # Under server VAD the client owed no commit; in manual mode its next audio starts the wait for one.
+            self._awaiting_commit_since = None
 
         await self._send(events.session_updated(self.config.to_dict()))
         if language_error:
@@ -636,15 +680,16 @@ class RealtimeSession:
         event_id = data.get("event_id")
         # With server VAD the server commits turns, so a client streaming
         # quiet audio is not idle; the receive loop catches silent clients.
-        if (
-            not self.config.vad_enabled
-            and (time.monotonic() - self._last_commit_at) > settings.os_realtime_idle_timeout_s
-        ):
-            await self._send(events.error(
-                "Session idle timeout waiting for commit", code="idle_timeout", event_id=event_id,
-            ))
-            await self.ws.close(code=4008, reason="Session idle timeout")
-            return
+        if not self.config.vad_enabled:
+            now = time.monotonic()
+            if self._awaiting_commit_since is None:
+                self._awaiting_commit_since = now  # the first audio since a commit or clear starts the wait
+            elif now - self._awaiting_commit_since > settings.os_realtime_idle_timeout_s:
+                await self._send(events.error(
+                    "Session idle timeout waiting for commit", code="idle_timeout", event_id=event_id,
+                ))
+                await self.ws.close(code=4008, reason="Session idle timeout")
+                return
 
         audio_b64 = data.get("audio", "")
         if not isinstance(audio_b64, str):
@@ -815,7 +860,7 @@ class RealtimeSession:
         held_back = self._input_audio.flush() if self._input_audio is not None else b""
         if self.audio_buffer:
             self.audio_buffer.clear(discarded_bytes=len(held_back))
-        self._last_commit_at = time.monotonic()  # nothing is left waiting for a commit
+        self._awaiting_commit_since = None  # nothing is left waiting for a commit
         await self._send(events.input_audio_buffer_cleared())
 
     async def _handle_response_start(self, data: dict[str, Any]) -> None:
@@ -836,6 +881,13 @@ class RealtimeSession:
         )
         self._response_task = task
         task.add_done_callback(self._consume_response_task_result)
+
+    async def _refuse_response(self, message: str, code: str, event_id: Any) -> None:
+        """A response.create refused before it starts: from here a response.cancel finds nothing to cancel, so it
+        can't cut the refusal off."""
+        if self._response_task is asyncio.current_task():
+            self._response_cancellable = False
+        await self._send(events.error(message, code=code, event_id=event_id))
 
     @staticmethod
     def _consume_response_task_result(task: asyncio.Task[None]) -> None:
@@ -888,23 +940,26 @@ class RealtimeSession:
     ) -> None:
         if cancel_event is None:
             cancel_event = threading.Event()
-        response_data = data.get("response", {})
+        response_data = data.get("response")
+        response_data = {} if response_data is None else response_data
+        shape_error = _response_shape_error(response_data)
+        if shape_error:
+            await self._refuse_response(shape_error, "invalid_request", data.get("event_id"))
+            return
         modalities = response_data.get("output_modalities", response_data.get("modalities"))
         text_only = (modalities if modalities is not None else self.config.output_modalities) == ["text"]
         if not text_only and not settings.tts_enabled:  # transcription keeps working; spoken replies need TTS
-            await self._send(events.error(
-                "TTS is disabled", code="tts_disabled", event_id=data.get("event_id"),
-            ))
+            await self._refuse_response("TTS is disabled", "tts_disabled", data.get("event_id"))
             return
 
         # Extract text to synthesize
-        instructions = response_data.get("instructions", "")
+        instructions = _given(response_data, "instructions", "")
         # Also check for input items with text content
-        input_items = response_data.get("input", [])
+        input_items = _given(response_data, "input", [])
         text_to_speak = instructions
         if not text_to_speak and input_items:
             for item in input_items:
-                content = item.get("content", [])
+                content = _given(item, "content", [])
                 for c in content:
                     if c.get("type") == "input_text" and c.get("text"):
                         text_to_speak = c["text"]
@@ -914,34 +969,36 @@ class RealtimeSession:
 
         # Text is spoken word for word; a response with no text goes to the AI.
         ask_assistant = not text_to_speak and self.assistant is not None
+        event_id = data.get("event_id")
+        if ask_assistant and self.config.type == "transcription":
+            await self._refuse_response(
+                "A transcription session doesn't answer: send the text to speak in instructions or input",
+                "invalid_request", event_id,
+            )
+            return
         if text_only and not ask_assistant:
-            await self._send(events.error(
+            await self._refuse_response(
                 "A text-only response is the AI assistant's reply; text to speak needs audio output",
-                code="unsupported_modality",
-                event_id=data.get("event_id"),
-            ))
+                "unsupported_modality", event_id,
+            )
             return
         if not text_to_speak and not ask_assistant:
-            await self._send(events.error(
-                "No text provided for TTS. Include 'instructions' or input text content.",
-                code="missing_input",
-                event_id=data.get("event_id"),
-            ))
+            await self._refuse_response(
+                "No text provided for TTS. Include 'instructions' or input text content.", "missing_input", event_id,
+            )
             return
-        if isinstance(text_to_speak, str) and has_lone_surrogate(text_to_speak):
+        if has_lone_surrogate(text_to_speak):
             # Its transcript and response.done couldn't be sent back.
-            await self._send(events.error(
+            await self._refuse_response(
                 "The response's text has a lone surrogate (half of a UTF-16 pair, such as half an emoji), which "
                 "can't be sent back; send whole characters",
-                code="invalid_request", event_id=data.get("event_id"),
-            ))
+                "invalid_request", event_id,
+            )
             return
         if text_to_speak and len(text_to_speak) > settings.tts_max_input_length:
-            await self._send(events.error(
-                f"Input too long. Max: {settings.tts_max_input_length} characters",
-                code="string_above_max_length",
-                event_id=data.get("event_id"),
-            ))
+            await self._refuse_response(
+                f"Input too long. Max: {settings.tts_max_input_length} characters", "string_above_max_length", event_id,
+            )
             return
         ai = self._assistant_settings() if ask_assistant else None
         # An AI voice turn logs its timings once it ends.
@@ -970,7 +1027,7 @@ class RealtimeSession:
             loop = asyncio.get_running_loop()
             voice = parse_voice(response_data.get("voice", self.config.voice))
             output_format = self.config.output_audio_format
-            output_audio = response_data.get("audio", {}).get("output", {})
+            output_audio = _given(_given(response_data, "audio", {}), "output", {})
             if "voice" in output_audio:
                 voice = parse_voice(output_audio["voice"])
             if "format" in output_audio:
@@ -979,6 +1036,7 @@ class RealtimeSession:
             tts_model = resolve_tts_model(
                 response_data.get("model") or (self.config.model if self.config.ga else None), settings,
             )
+            await asyncio.to_thread(self._check_tts_model, tts_model)
             provider_voice, reference = await self._provider_voice(tts_model, voice)
             speech = _Speech(tts_model, provider_voice, self.config.speed, output_format, reference)
             if self.config.ga:
@@ -1092,11 +1150,16 @@ class RealtimeSession:
             await self._finish_cancelled(response_obj)
             raise
         except Exception as e:
-            logger.exception("TTS synthesis failed in realtime session")
+            refused = isinstance(e, ModelNotAvailableError)
+            if refused:
+                logger.warning("Realtime session %s: %s", self.config.id, e)
+            else:
+                logger.exception("TTS synthesis failed in realtime session")
             response_obj["status"] = "failed"
             self._mark_response_terminal(resp_id)
             # A reply the client's response.create asked for names it; one server VAD started has no event_id.
-            await self._send(events.error(redact_paths(str(e)), code="tts_error", event_id=data.get("event_id")))
+            await self._send(events.error(redact_paths(str(e)), code=e.code if refused else "tts_error",
+                                          event_id=data.get("event_id")))
             await self._send(events.response_done(response_obj))
         finally:
             if turn is not None:
@@ -1283,7 +1346,7 @@ class RealtimeSession:
             finally:
                 loop.call_soon_threadsafe(chunks_ready.put_nowait, None)
 
-        synthesis = loop.run_in_executor(_executor, _synthesize)
+        synthesis = loop.run_in_executor(_executor, contextvars.copy_context().run, _synthesize)
         # A cancelled response never awaits it; its error is reported only when it is awaited.
         synthesis.add_done_callback(lambda future: future.cancelled() or future.exception())
         return chunks_ready, synthesis
@@ -1436,6 +1499,14 @@ class RealtimeSession:
         if reference_audio_id:
             await asyncio.to_thread(self._reference, reference_audio_id)
         return provider_voice, reference_audio_id or None
+
+    def _check_tts_model(self, model: str) -> None:
+        """Refuse a model the account may not speak with (ModelNotAvailableError): a member's must already be on the
+        server. Called on the session's own task, where the account is known, and again by each synthesis, which
+        runs in the pool with the session's context."""
+        check_model = getattr(self.tts_router, "check_model", None)
+        if callable(check_model):
+            check_model(model)
 
     def _reference(self, reference_id: str) -> tuple[bytes, str | None]:
         """A cloned voice's recording and its words (blocking: run it in a worker)."""
@@ -1640,7 +1711,7 @@ class RealtimeSession:
                     chunks_ready.put_nowait(covers)
                 if text.strip():
                     # One at a time, in the realtime pool: a worker never waits on the AI for the next sentence.
-                    await loop.run_in_executor(_executor, speak, text.strip())
+                    await loop.run_in_executor(_executor, contextvars.copy_context().run, speak, text.strip())
             if not cancel_event.is_set() and "encoder" in voice:
                 await loop.run_in_executor(_executor, flush)
         finally:
@@ -1723,7 +1794,7 @@ class RealtimeSession:
             return future
         self._filler_cache.pop(key, None)
         # As run_in_executor, keeping the pool's job to tell whether a cancel stopped it.
-        job = _executor.submit(self._phrase_audio, speech, phrase)
+        job = _executor.submit(contextvars.copy_context().run, self._phrase_audio, speech, phrase)
         future = asyncio.wrap_future(job)
         self._phrase_jobs[future] = job
         future.add_done_callback(self._forget_phrase_job)
@@ -1833,6 +1904,7 @@ class RealtimeSession:
             return
         self._cancel_reason = reason
         self._response_cancellable = False
+        started = self._current_response_id is not None
         if self._current_response_id:
             self._cancelled_responses.add(self._current_response_id)
             self._current_response_id = None
@@ -1847,6 +1919,14 @@ class RealtimeSession:
                 self._response_task = None
             if self._response_cancel_event is cancel_event:
                 self._response_cancel_event = None
+            if not started:
+                # Cancelled before its task sent response.created (a cancel right behind its response.create): the
+                # client still gets the pair, ending cancelled. The task never ran its finally, so the barge-in ends here.
+                self._end_barge_in()
+                response_obj = {"id": events._response_id(), "object": "realtime.response", "status": "in_progress",
+                                "output": []}
+                await self._send(events.response_created(response_obj))
+                await self._finish_cancelled(response_obj)
 
     # ── Barge-in ───────────────────────────────────────────────────────────
 
@@ -1914,6 +1994,16 @@ class RealtimeSession:
     async def _commit_and_transcribe(
         self, turn: tuple[int, int] | None = None, item_id: str | None = None, *, auto_reply: bool = False,
     ) -> None:
+        """_commit_turn, releasing a reply held for barge-in whatever it raises."""
+        try:
+            await self._commit_turn(turn, item_id, auto_reply=auto_reply)
+        except Exception:
+            await self._resolve_barge_in(None)
+            raise
+
+    async def _commit_turn(
+        self, turn: tuple[int, int] | None = None, item_id: str | None = None, *, auto_reply: bool = False,
+    ) -> None:
         """Commit a VAD turn's (start, end) buffer range, or the whole buffer, and run STT. ``auto_reply``
         (server VAD's end of turn) lets create_response start the AI's reply; a client's commit doesn't."""
         if self.audio_buffer is None:
@@ -1923,7 +2013,7 @@ class RealtimeSession:
             audio_data = self.audio_buffer.commit()
         else:
             audio_data = self.audio_buffer.commit_through(turn[1], start=turn[0])
-        self._last_commit_at = time.monotonic()
+        self._awaiting_commit_since = None
         if len(audio_data) < MIN_COMMIT_BYTES:
             await self._resolve_barge_in(None)
             return
@@ -1955,6 +2045,13 @@ class RealtimeSession:
             await self._resolve_barge_in(None)
             return
         model = _stt_model_for(self.config)
+        try:
+            check_stt_model_offered(model, stt_router, settings)
+        except UnknownModelError as e:
+            await self._send(events.conversation_item_input_audio_transcription_failed(item_id, 0, str(e)))
+            await self._send(events.error(str(e), code=e.code))
+            await self._resolve_barge_in(None)
+            return
 
         # Transcribe in executor
         loop = asyncio.get_running_loop()
@@ -2105,14 +2202,12 @@ async def realtime_endpoint(
                 ))
                 continue
             try:
-                data = json.loads(raw)
-            except json.JSONDecodeError:
-                await session._send(events.error(
-                    "Invalid JSON", code="invalid_json"
-                ))
+                data = parse_json(raw)
+            except InvalidJSONError as exc:
+                await session._send(events.error(str(exc), code="invalid_json"))
                 continue
 
-            if not isinstance(data, dict) or "type" not in data:
+            if not isinstance(data, dict) or not isinstance(data.get("type"), str):
                 await session._send(events.error(
                     "Event must be a JSON object with a 'type' field",
                     code="invalid_event",

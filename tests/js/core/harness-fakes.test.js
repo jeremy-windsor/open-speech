@@ -1,5 +1,5 @@
 // The fake browser behaves like a real one where the difference would let a view test pass on code that
-// fails in a browser (foundation repair): aborts after the headers, WebSocket close codes, media src and
+// fails in a browser: aborts after the headers, WebSocket close codes, media src and
 // module singletons between tests.
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';

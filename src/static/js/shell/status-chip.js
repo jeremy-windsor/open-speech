@@ -15,7 +15,7 @@ import { navigate } from '../core/router.js';
 import { clock } from '../core/format.js';
 
 const CHIP_IDS = ['app-status', 'app-status-rail', 'app-more-status'];
-const STATE_WORDS = { connecting: 'Connecting', online: 'Connected', offline: "Can't reach the server", unauthorized: 'API key needed', locked: 'Locked out' };
+const STATE_WORDS = { connecting: 'Connecting', online: 'Connected', offline: "Can't reach the server", unauthorized: 'Signed out', locked: 'Locked out' };
 
 let st = null;
 
@@ -158,7 +158,7 @@ export function openStatusSheet(trigger) {
 }
 
 function focusAfterRoute(id) {
-  // The route change focuses the view heading; a specific target (Settings › Connection) wins when present.
+  // The route change focuses the view heading; a specific target (Settings › Account) wins when present.
   const target = document.getElementById(id);
   if (target) {
     if (!target.hasAttribute('tabindex')) target.setAttribute('tabindex', '-1');
@@ -167,10 +167,10 @@ function focusAfterRoute(id) {
   }
 }
 
-/** Open Settings and focus its Connection section (the banner and the status sheet use it). */
+/** Open Settings and focus its Account section (the banner and the status sheet use it). */
 export async function openConnectionSettings() {
   await navigate('settings', { focus: 'heading' });
-  focusAfterRoute('se-connection-title');
+  focusAfterRoute('se-account-title');
 }
 
 /**

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import collections
 import concurrent.futures
+import contextlib
 import contextvars
 import functools
 import json
@@ -26,15 +28,18 @@ from scipy.signal import resample_poly
 
 from src.audio.postprocessing import StreamingEdgeTrimmer, process_tts_chunks
 from src.cache.tts_cache import PCM_SAMPLE_RATE
+from src.config import settings as app_settings
 from src.effects.chain import apply_chain, effect_parameter_error
+from src.model_manager import pinned_default_models
 from src.model_registry import get_known_model, model_display_name
 from src.pronunciation.dictionary import parse_ssml
 from src.tts.external import ExternalProviderError
 from src.tts.models import VoiceListResponse, VoiceObject
 from src.tts.pipeline import encode_audio, encode_audio_streaming, get_content_type
-from src.tts.router import NoTTSBackendsError, speed_in_range
+from src.tts.router import NoTTSBackendsError, speed_in_range, synthesis_cancel
+from src.utils.redact import redact_paths
 from src.voice_identities import VoiceIdentityManager, canonical_named_voice, resolve_named_voice
-from src.voice_library import DesignedSampleError, VoiceNotFoundError
+from src.voice_library import DesignedSampleError, VoiceNameTakenError, VoiceNotFoundError
 
 logger = logging.getLogger("open-speech")
 
@@ -165,7 +170,7 @@ def synthesize_array(*, text: str, model: str, voice: str, speed: float, sample_
 def _provider_missing(exc: NoTTSBackendsError) -> HTTPException:
     return HTTPException(
         status_code=503,
-        detail={"message": str(exc), "code": "provider_missing"},
+        detail={"message": redact_paths(str(exc)), "code": "provider_missing"},
     )
 
 
@@ -243,8 +248,13 @@ def validate_tts_text(*, tts_router, model_id: str, text: str) -> str | None:
     try:
         validate_text(model_id, text)
     except ValueError as exc:
-        return str(exc)
+        return redact_paths(str(exc))
     return None
+
+
+# What a model speaks may be longer than its input (Supertonic spells out numbers, dates and symbols): at most this
+# many times TTS_MAX_INPUT_LENGTH.
+MAX_SPOKEN_FACTOR = 2
 
 
 def validate_tts_input_limit(*, tts_router, model_id: str, text: str) -> str | None:
@@ -254,6 +264,22 @@ def validate_tts_input_limit(*, tts_router, model_id: str, text: str) -> str | N
     limit = get_limit(model_id)
     if type(limit) is int and len(text) > limit:
         return f"Input too long for {model_id}. Max: {limit} characters"
+    return spelled_out_error(tts_router=tts_router, model_id=model_id, text=text)
+
+
+def spelled_out_error(*, tts_router, model_id: str, text: str, max_input_length: int | None = None) -> str | None:
+    """Why ``text`` is too long once a backend that spells out numbers and symbols (Supertonic) has, or None: past
+    MAX_SPOKEN_FACTOR times ``max_input_length`` (TTS_MAX_INPUT_LENGTH)."""
+    get_backend = getattr(tts_router, "get_backend", None)
+    spoken_text = getattr(get_backend(model_id), "spoken_text", None) if callable(get_backend) else None
+    if callable(spoken_text):
+        most = app_settings.tts_max_input_length if max_input_length is None else max_input_length
+        spoken, bound = len(spoken_text(text)), MAX_SPOKEN_FACTOR * most
+        if spoken > bound:
+            return (
+                f"Input too long for {model_id} once numbers, dates and symbols are spelled out: {spoken} characters "
+                f"to speak, the limit is {bound}"
+            )
     return None
 
 
@@ -274,7 +300,7 @@ def validate_tts_feature_support(
     try:
         backend = tts_router.get_backend(model_id)
     except ValueError as exc:
-        return str(exc)
+        return redact_paths(str(exc))
 
     backend_name = getattr(backend, "name", model_id)
     capabilities = tts_capabilities(tts_router=tts_router, model_id=model_id)
@@ -315,7 +341,7 @@ def validate_tts_feature_support(
             try:
                 validate_voice(model_id, voice)
             except ValueError as exc:
-                return str(exc)
+                return redact_paths(str(exc))
     if language:
         # A hint the model has no pipeline for would otherwise fail inside synthesis.
         validate_language = getattr(tts_router, "validate_language", None)
@@ -323,7 +349,7 @@ def validate_tts_feature_support(
             try:
                 validate_language(model_id, language)
             except ValueError as exc:
-                return str(exc)
+                return redact_paths(str(exc))
     return None
 
 
@@ -418,7 +444,7 @@ def list_voices(*, settings, tts_router, model: str | None = None):
     except NoTTSBackendsError as exc:
         raise _provider_missing(exc) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=redact_paths(str(exc)))
 
     listed = [
         VoiceObject(id=voice.id, name=voice.name, language=voice.language, gender=voice.gender, model=model)
@@ -508,7 +534,7 @@ def get_tts_capabilities_response(*, settings, tts_router, model: str | None = N
     except NoTTSBackendsError as exc:
         raise _provider_missing(exc) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=redact_paths(str(exc)))
 
 
 def load_tts_model(*, settings, tts_router, model_id: str, operation_lock=None, make_room=None):
@@ -533,12 +559,13 @@ def load_tts_model(*, settings, tts_router, model_id: str, operation_lock=None, 
     except NoTTSBackendsError as exc:
         raise _provider_missing(exc) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=redact_paths(str(exc)))
 
     with operation_lock or nullcontext():
         evicted_models: list[str] = []
+        pinned = pinned_default_models()  # the pinned TTS_MODEL stays loaded next to it
         for loaded in tts_router.loaded_models():
-            if loaded.model != model_id:
+            if loaded.model != model_id and loaded.model not in pinned:
                 try:
                     tts_router.unload_model(loaded.model)
                     evicted_models.append(loaded.model)
@@ -557,11 +584,11 @@ def load_tts_model(*, settings, tts_router, model_id: str, operation_lock=None, 
             raise provider_http_error(exc)
         except ValueError as exc:
             _restore_tts_models(tts_router, evicted_models)
-            raise HTTPException(status_code=400, detail=str(exc))
+            raise HTTPException(status_code=400, detail=redact_paths(str(exc)))
         except Exception as exc:
             _restore_tts_models(tts_router, evicted_models)
             logger.exception("Failed to load TTS model %s", model_id)
-            raise HTTPException(status_code=500, detail=str(exc))
+            raise HTTPException(status_code=500, detail=redact_paths(str(exc)))
     response = {"status": "loaded", "model": model_id}
     if room is not None and room.notice:
         response["notice"] = room.notice
@@ -592,7 +619,7 @@ def unload_tts_model(*, settings, tts_router, model_id: str, operation_lock=None
     except NoTTSBackendsError as exc:
         raise _provider_missing(exc) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
+        raise HTTPException(status_code=400, detail=redact_paths(str(exc)))
     return {"status": "unloaded", "model": model_id}
 
 
@@ -768,12 +795,76 @@ def _provider_executor(tts_router, model_id: str) -> concurrent.futures.ThreadPo
         return executor
 
 
-async def run_on_provider(tts_router, model_id: str, fn, /, *args, **kwargs):
-    """Run blocking work that takes the model's provider lock, on that provider's thread."""
+# Speech requests running and waiting for each provider (TTS_MAX_QUEUED bounds them).
+_provider_queued: collections.Counter[str] = collections.Counter()
+_provider_queued_lock = threading.Lock()
+
+
+@contextlib.contextmanager
+def provider_slot(tts_router, model_id: str):
+    """Hold one of the provider's TTS_MAX_QUEUED places while a request runs or waits for it; with none free,
+    429 tts_queue_full with Retry-After."""
+    provider = _registered_provider(tts_router, model_id) or model_id
+    limit = app_settings.tts_max_queued
+    with _provider_queued_lock:
+        if limit and _provider_queued[provider] >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "message": f"{limit} speech requests are already running or waiting for {provider}; try again shortly",
+                    "code": "tts_queue_full",
+                },
+                headers={"Retry-After": "5"},
+            )
+        _provider_queued[provider] += 1
+    try:
+        yield
+    finally:
+        with _provider_queued_lock:
+            _provider_queued[provider] -= 1
+            if not _provider_queued[provider]:
+                del _provider_queued[provider]
+
+
+class ClientGoneError(Exception):
+    """The client left while its request waited for the provider: nothing was synthesised."""
+
+
+async def _client_gone(client) -> None:
+    """Return once the client disconnects (its body is read, so the next message is the disconnect); never, for a
+    request that can't say."""
+    receive = getattr(client, "receive", None)
+    try:
+        while callable(receive) and (await receive())["type"] != "http.disconnect":
+            pass
+        if callable(receive):
+            return
+    except Exception:  # noqa: BLE001 - a request object without a usable receive channel
+        pass
+    await asyncio.Event().wait()
+
+
+async def run_on_provider(tts_router, model_id: str, fn, /, *args, client=None, **kwargs):
+    """Run blocking work that takes the model's provider lock, on that provider's thread.
+
+    With ``client`` (the HTTP request), the work holds a provider_slot, and work that hasn't started when the client
+    disconnects is dropped: ClientGoneError.
+    """
     call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
-    return await asyncio.get_running_loop().run_in_executor(
-        _provider_executor(tts_router, model_id), call
-    )
+    executor = _provider_executor(tts_router, model_id)
+    if client is None or executor is None:
+        return await asyncio.get_running_loop().run_in_executor(executor, call)
+    with provider_slot(tts_router, model_id):
+        work = executor.submit(call)
+        result = asyncio.wrap_future(work)
+        gone = asyncio.ensure_future(_client_gone(client))
+        try:
+            await asyncio.wait({result, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not result.done() and work.cancel():
+                raise ClientGoneError()
+            return await result  # started already: it finishes, so the provider is free when this returns
+        finally:
+            gone.cancel()
 
 
 def _to_pcm_rate(samples: np.ndarray, sample_rate: int, fmt: str) -> tuple[np.ndarray, int]:
@@ -996,11 +1087,15 @@ async def synthesize_speech_response(*, request, raw_request, stream: bool, cach
                 resolve_named_voice, request.model, request.voice, request.voice_library_ref
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=redact_paths(str(exc))) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=redact_paths(str(exc))) from exc
         request = request.model_copy(update={"voice": voice, "voice_library_ref": reference})
 
+    check_model = getattr(tts_router, "check_model", None)
+    if callable(check_model):
+        # Before anything loads, and before a streamed answer's headers go out (a member's model, src/main.py).
+        await asyncio.to_thread(check_model, request.model)
     if request.voice_library_ref and request.reference_audio:
         raise HTTPException(
             status_code=400,
@@ -1109,11 +1204,15 @@ async def synthesize_speech_response(*, request, raw_request, stream: bool, cach
         chunk_queue = _LoopQueue(loop)
         cancel_event = threading.Event()
         worker_done = asyncio.Event()
+        slot = provider_slot(tts_router, request.model)
+        slot.__enter__()  # 429 tts_queue_full here; the worker gives the place back when it ends
 
         def _run_worker(**kwargs) -> None:
+            synthesis_cancel.set(cancel_event)  # this thread's own context: the router skips a cancelled stream
             try:
                 _streaming_synthesis_worker(**kwargs)
             finally:
+                slot.__exit__(None, None, None)
                 try:
                     loop.call_soon_threadsafe(worker_done.set)
                 except RuntimeError:
@@ -1138,21 +1237,35 @@ async def synthesize_speech_response(*, request, raw_request, stream: bool, cach
             daemon=True,
             name=f"tts-http-stream-{request.model}",
         )
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            slot.__exit__(None, None, None)
+            raise
         # Wait for the first chunk before sending headers, so a request that fails before any
         # audio gets an error status instead of a 200 with an empty body.
+        first = asyncio.ensure_future(chunk_queue.get())
+        gone = asyncio.ensure_future(_client_gone(raw_request))
         try:
-            first_item = await chunk_queue.get()
+            await asyncio.wait({first, gone}, return_when=asyncio.FIRST_COMPLETED)
         except BaseException:
+            first.cancel()
             cancel_event.set()
             raise
+        finally:
+            gone.cancel()
+        if not first.done():  # the client left while the stream waited for its provider
+            first.cancel()
+            cancel_event.set()
+            return Response(status_code=499)
+        first_item = first.result()
         if isinstance(first_item, Exception):
             cancel_event.set()
             await _wait_for_worker()
             if isinstance(first_item, ExternalProviderError):
                 raise provider_http_error(first_item)
             logger.error("TTS synthesis failed", exc_info=first_item)
-            raise HTTPException(status_code=500, detail=str(first_item))
+            raise HTTPException(status_code=500, detail=redact_paths(str(first_item)))
 
         # Logged once the first chunk is audio, so a stream that fails before any audio leaves no entry; one that
         # fails later keeps it, since audio was sent.
@@ -1275,9 +1388,9 @@ async def synthesize_speech_response(*, request, raw_request, stream: bool, cach
                 sample_rate=sample_rate,
             )
 
-        samples = await run_on_provider(tts_router, request.model, _synthesize)
+        samples = await run_on_provider(tts_router, request.model, _synthesize, client=raw_request)
         audio_bytes = await asyncio.to_thread(_encode, samples)
-        if cache_eligible:
+        if cache_eligible and samples.size:  # text with nothing to speak isn't kept: a retry may yet speak it
             await asyncio.to_thread(
                 lambda: tts_cache.set(
                     text=synth_input,
@@ -1292,11 +1405,15 @@ async def synthesize_speech_response(*, request, raw_request, stream: bool, cach
                     **cache_options,
                 ),
             )
+    except ClientGoneError:
+        return Response(status_code=499)  # nobody is there to read it
+    except HTTPException:
+        raise  # tts_queue_full
     except ExternalProviderError as exc:
         raise provider_http_error(exc)
     except Exception as exc:
         logger.exception("TTS synthesis failed")
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail=redact_paths(str(exc)))
 
     if settings.os_history_enabled and raw_request.headers.get("x-history", "").lower() == "true":
         try:
@@ -1336,8 +1453,10 @@ async def upload_voice_reference(*, name: str, audio: UploadFile, transcript: st
         metadata = await asyncio.to_thread(voice_library.save, name, audio_bytes, content_type, transcript=transcript)
     except DesignedSampleError:
         raise HTTPException(status_code=409, detail=DESIGNED_SAMPLE_DETAIL) from None
+    except VoiceNameTakenError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(status_code=422, detail=redact_paths(str(exc)))
     return JSONResponse(metadata, status_code=201)
 
 
@@ -1382,7 +1501,7 @@ def update_library_voice_transcript(
     except DesignedSampleError:
         raise HTTPException(status_code=409, detail=DESIGNED_SAMPLE_DETAIL) from None
     except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(status_code=422, detail=redact_paths(str(exc)))
     return JSONResponse(metadata)
 
 
@@ -1508,7 +1627,7 @@ async def clone_speech_response(*, input_text: str, model: str, reference_audio:
         raise provider_http_error(exc)
     except Exception as exc:
         logger.exception("Voice cloning synthesis failed")
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=500, detail=redact_paths(str(exc)))
 
     return StreamingResponse(
         iter([audio_bytes]),

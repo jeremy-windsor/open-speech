@@ -1,110 +1,168 @@
 /**
- * The API key: kept in memory and in KEYS.apiKey, sent only as an Authorization header by api.js.
- * A key the server refused is never sent again until a key is entered: the server counts every wrong key
- * toward OS_AUTH_FAILURE_LIMIT and then locks out this address, even with the right key.
+ * Who this browser is signed in as. The server's session cookie (HttpOnly, never seen here) signs the browser in;
+ * app.account holds the signed-in account once GET /api/auth/me has answered (`checked`). Signing out clears what
+ * this browser kept for the person (core/prefs.js forgetPersonal and the Speak, Reader and favorites keys). A key
+ * an older version kept in this browser is removed at start.
  * @module core/auth
  */
 import { KEYS, read, write, remove } from './storage.js';
 import { app, emit } from './store.js';
-import { post } from './api.js';
+import { get, post } from './api.js';
+import * as prefs from './prefs.js';
 
-let key = '';
-let refusedKey = null;
+/** What the browser keeps for the person who uses it, cleared at sign-out (besides prefs.forgetPersonal). */
+const PERSONAL_KEYS = Object.freeze([KEYS.speakDraft, KEYS.speak, KEYS.favorites, KEYS.readerVoice, KEYS.readerSpeed]);
+
+let account = { checked: false, user: null, mustChange: false };
 
 function publish() {
-  app.set({ auth: { hasKey: !!key, refused: isRefused() } });
+  app.set({ account: { ...account } });
 }
 
-/** Read the stored key (trimmed) into memory and app.auth. */
-export function init() {
-  key = String(read(KEYS.apiKey, '') || '').trim();
-  refusedKey = null;
+function setAccount(me) {
+  const user = me && me.user && typeof me.user === 'object'
+    ? { id: me.user.id, username: String(me.user.username || ''), role: me.user.role === 'admin' ? 'admin' : 'member' }
+    : null;
+  const next = { checked: true, user, mustChange: !!(user && me.must_change_password) };
+  if (JSON.stringify(next) === JSON.stringify(account)) return;
+  account = next;
   publish();
 }
 
-/** @returns {string} the key ('' when unset) */
-export function getKey() { return key; }
+/** Remove a key an older version kept, and publish the account as not checked yet. */
+export function init() {
+  remove(KEYS.apiKey);
+  publish();
+}
 
-/** @returns {boolean} */
-export function hasKey() { return !!key; }
+/** @returns {{checked: boolean, user: null|{id: number, username: string, role: 'admin'|'member'},
+ *   mustChange: boolean}} */
+export function getAccount() { return { ...account }; }
+
+/** @returns {string} the signed-in account's id, '' when nobody is: an answer for another account says nothing */
+export function accountKey() { return account.user ? String(account.user.id) : ''; }
+
+/** @returns {string} what to tell the listener when the server wants a sign-in */
+export function refusalMessage() { return 'Sign in to continue.'; }
 
 /**
- * A header can carry only Latin-1 characters: a pasted curly quote or a newline makes the key unsendable.
- * @param {string} value
- * @returns {boolean}
+ * Ask the server who this browser is (GET /api/auth/me).
+ * @returns {Promise<object>} getAccount()
  */
-export function isSendable(value) {
+export async function loadAccount() {
   try {
-    // eslint-disable-next-line no-new
-    new Headers({ Authorization: `Bearer ${value}` });
-    return true;
+    setAccount(await get('/api/auth/me', { anonymous: true }));
   } catch {
-    return false;
+    // Unreachable for now: the first refused request shows the sign-in screen anyway.
+  }
+  return getAccount();
+}
+
+/** A request answered 401: the session ended (signed out elsewhere, expired, or a reset password). */
+export function markSignedOut() {
+  if (!account.checked || account.user) setAccount({ user: null });
+}
+
+/** A request answered 403 password_change_required. */
+export function markMustChange() {
+  if (account.user && !account.mustChange) {
+    account = { ...account, mustChange: true };
+    publish();
   }
 }
 
-/**
- * Store a new key (trimmed; empty removes it), clear the refusal and emit 'auth:changed'.
- * @param {string} value
- * @returns {{ok: true} | {ok: false, reason: 'unsendable'}} an unsendable key is stored but never sent
- */
-export function setKey(value) {
-  key = String(value ?? '').trim();
-  refusedKey = null;
-  if (key) write(KEYS.apiKey, key);
-  else remove(KEYS.apiKey);
-  publish();
-  emit('auth:changed', { hasKey: !!key });
-  return key && !isSendable(key) ? { ok: false, reason: 'unsendable' } : { ok: true };
+/** Forget what this browser kept for the person: their preferences, drafts, favorites and reading voice. */
+export function clearPersonalData() {
+  for (const name of PERSONAL_KEYS) remove(name);
+  prefs.forgetPersonal();
+}
+
+function signedIn(me) {
+  const last = read(KEYS.account, '');
+  const id = me && me.user ? String(me.user.id) : '';
+  const switched = !!last && last !== id;
+  if (switched) clearPersonalData();
+  if (id) write(KEYS.account, id);
+  setAccount(me);
+  emit('auth:changed', { signedIn: true });
+  const notices = me && Array.isArray(me.notices) ? me.notices.filter((n) => typeof n === 'string' && n) : [];
+  return { account: getAccount(), switched, notices };
 }
 
 /**
- * @returns {Record<string, string>} {} or {Authorization: 'Bearer …'}; {} when the key is refused or unsendable
+ * Sign in. A browser that another account used last forgets that account's data first. An account with two-step
+ * sign-in answers with `secondStep` instead: nobody is signed in until signInSecondStep() (within 5 minutes).
+ * @param {string} username
+ * @param {string} password
+ * @returns {Promise<{account: object, switched: boolean, notices?: string[], secondStep?: {methods: string[],
+ *   passkeyNote: string}}>} switched: another account used this browser before; notices: what the server tells the
+ *   account once (wrong two-step codes were entered for it); methods: 'totp', 'passkey', 'recovery'
+ * @throws {ApiError} 401 invalid_credentials, 429 login_delayed or auth_locked, 403 https_required, 503 auth_busy
  */
-export function authHeaders() {
-  if (!key || isRefused() || !isSendable(key)) return {};
-  return { Authorization: `Bearer ${key}` };
+export async function signIn(username, password) {
+  const me = await post('/api/auth/login', { username: String(username || '').trim(), password: String(password || '') }, { anonymous: true });
+  if (me && me.second_step_required) {
+    const methods = Array.isArray(me.methods) ? me.methods.filter((m) => typeof m === 'string') : [];
+    return { account: getAccount(), switched: false, secondStep: { methods, passkeyNote: String(me.passkey_note || '') } };
+  }
+  return signedIn(me);
 }
 
 /**
- * A key got a 401: it is not sent again until setKey(). Pass the key the refused request carried: a late
- * 401 for a key the listener has replaced since never marks the new key refused.
- * @param {string} [sentKey] defaults to the current key
- * @returns {boolean} whether the current key is now refused
+ * The second step of a sign-in: {code}, {recovery_code} or {passkey} (a credential as JSON).
+ * @returns {Promise<{account: object, switched: boolean, notices: string[], recoveryCodesLeft: number|null}>}
+ * @throws {ApiError} 401 wrong_code, code_used, wrong_passkey, passkey_expired or second_step_expired (sign in
+ *   again), 429 login_delayed or auth_locked
  */
-export function markRefused(sentKey = key) {
-  if (!key || String(sentKey) !== key) return false;
-  refusedKey = key;
-  publish();
-  return true;
+export async function signInSecondStep(proof) {
+  const me = await post('/api/auth/second-step', proof, { anonymous: true });
+  const left = me && typeof me.recovery_codes_left === 'number' ? me.recovery_codes_left : null;
+  return { ...signedIn(me), recoveryCodesLeft: left };
 }
 
-/** @returns {boolean} whether the current key was refused */
-export function isRefused() {
-  return !!key && refusedKey === key;
-}
-
-/** @returns {string} what to tell the listener about a missing, unsendable or refused key */
-export function refusalMessage() {
-  if (!key) return 'This server needs an API key. Enter it in Settings › Connection.';
-  if (!isSendable(key)) return "The API key contains a character that can't be sent, such as a curly quote. Check it in Settings › Connection.";
-  return "The server didn't accept the API key. Check it in Settings › Connection.";
+/** The challenge for signing in with a passkey (navigator.credentials.get options), for the pending sign-in. */
+export function signInPasskeyOptions() {
+  return post('/api/auth/second-step/passkey-options', undefined, { anonymous: true });
 }
 
 /**
- * A one-time WebSocket ticket: null without a key, else a fresh POST /api/auth/ws-ticket per call.
- * @returns {Promise<string|null>}
+ * Change your own password (POST /api/auth/password). Your other sessions end; this one stays.
+ * @param {string} current
+ * @param {string} next
+ * @returns {Promise<object>} getAccount()
  */
-export async function wsTicket() {
-  if (!key) return null;
-  const data = await post('/api/auth/ws-ticket');
-  const ticket = data && data.ticket;
-  if (!ticket) throw new Error('The server did not issue a connection ticket.');
-  return String(ticket);
+export async function changePassword(current, next) {
+  const wasForced = account.mustChange;
+  setAccount(await post('/api/auth/password', { current: String(current || ''), new: String(next || '') }));
+  if (wasForced) emit('auth:changed', { signedIn: true });
+  return getAccount();
+}
+
+/**
+ * Enter the password again, for an action the server asks it for (403 reauth_required); with two-step sign-in also
+ * a second step in `proof` ({code}, {recovery_code} or {passkey}), else 403 second_step_required.
+ */
+export async function reauthenticate(password, proof = {}) {
+  await post('/api/auth/reauth', { ...proof, password: String(password || '') });
+}
+
+/**
+ * Sign out (POST /api/auth/logout) and forget what this browser kept for the person. Emits 'auth:signed-out'
+ * (the shell reloads the page, so nothing of theirs stays on screen).
+ */
+export async function signOut() {
+  try {
+    await post('/api/auth/logout');
+  } catch {
+    // The session ends here whatever the server answered: the data goes anyway.
+  }
+  clearPersonalData();
+  remove(KEYS.account);
+  setAccount({ user: null });
+  emit('auth:signed-out', {});
 }
 
 /** Test hook. */
 export function __resetForTests() {
-  key = '';
-  refusedKey = null;
+  account = { checked: false, user: null, mustChange: false };
 }

@@ -27,9 +27,11 @@ interruptible fits 5.
   `verify=False` to httpx, or turn HTTPS off on a trusted network (`OS_SSL_ENABLED=false`, then `http://` and
   `ws://`). An IP address, `localhost` or a LAN name works as `HOST`; a public DNS name must be listed in
   `OS_ALLOWED_HOSTS` ([Host names](SECURITY.md#host-names)).
-- **The API key.** With `OS_API_KEY` set on the server, send `Authorization: Bearer KEY` on every request and
-  every WebSocket handshake. A browser can't set headers on a WebSocket: it asks `POST /api/auth/ws-ticket`
-  (with the key) for a one-time ticket and connects with `?ticket=TICKET` within 60 seconds.
+- **An API token.** Every request needs one: sign in to the web app, make a token in **Settings › Account › API
+  tokens** ([API tokens](SECURITY.md#api-tokens)), and send `Authorization: Bearer TOKEN` on every request and
+  every WebSocket handshake. The examples below read it from `OPEN_SPEECH_TOKEN`. A browser can't set headers on
+  a WebSocket: it asks `POST /api/auth/ws-ticket` (with the token) for a one-time ticket and connects with
+  `?ticket=TICKET` within 60 seconds.
 - **OpenAI SDKs** work unchanged with the base URL `https://HOST:8100/v1`. `whisper-1` means the server's
   `STT_MODEL`, and `tts-1` its `TTS_MODEL` (Kokoro by default); OpenAI's voice names map to Kokoro voices
   ([OpenAI clients](API.md#openai-clients)).
@@ -47,6 +49,7 @@ One recording in, its text out: OpenAI's transcription API.
 
 ```bash
 curl -sk https://HOST:8100/v1/audio/transcriptions \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -F "file=@audio.wav" \
   -F "response_format=json"
 ```
@@ -58,11 +61,13 @@ with code `language_unsupported`, so name a Whisper model such as the one above 
 Python SDK:
 
 ```python
+import os
+
 import httpx
 from openai import OpenAI
 
-client = OpenAI(base_url="https://HOST:8100/v1", api_key="not-needed",  # your OS_API_KEY if one is set
-                http_client=httpx.Client(verify=False))                # accept the self-signed certificate
+client = OpenAI(base_url="https://HOST:8100/v1", api_key=os.environ["OPEN_SPEECH_TOKEN"],  # an API token
+                http_client=httpx.Client(verify=False))  # accept the self-signed certificate
 with open("audio.wav", "rb") as f:
     print(client.audio.transcriptions.create(model="whisper-1", file=f).text)
 ```
@@ -87,7 +92,9 @@ For a live microphone: send audio as it is recorded, and get the words back whil
 4. Send `{"type": "stop"}` to end. The server finishes the utterance and answers `session.end`.
 
 ```javascript
-const ws = new WebSocket("wss://HOST:8100/v1/audio/stream?vad=true");
+const { ticket } = await (await fetch("https://HOST:8100/api/auth/ws-ticket", {
+  method: "POST", headers: { Authorization: `Bearer ${token}` } })).json();
+const ws = new WebSocket(`wss://HOST:8100/v1/audio/stream?vad=true&ticket=${ticket}`);
 ws.onmessage = (e) => console.log(JSON.parse(e.data));
 ws.onopen = () => ws.send(audioChunkArrayBuffer);
 ```
@@ -128,6 +135,7 @@ A whole reply in, its audio out: OpenAI's speech API.
 
 ```bash
 curl -sk https://HOST:8100/v1/audio/speech \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"model":"kokoro","input":"Hello world","voice":"af_heart"}' \
   -o output.mp3
@@ -138,6 +146,7 @@ and play the 24 kHz PCM16 as it arrives.
 
 ```bash
 curl -sk "https://HOST:8100/v1/audio/speech?stream=true" \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"model":"kokoro","input":"Hello world","voice":"af_heart","response_format":"pcm"}' \
   -o output.pcm
@@ -269,12 +278,13 @@ voices, the legacy sessions and every limit are in the API reference's [Realtime
 Open Speech speaks the [Wyoming protocol](https://github.com/rhasspy/wyoming) on TCP port `10400`, for Home
 Assistant's voice pipelines: speech to text with `STT_MODEL` and text to speech with `TTS_MODEL`.
 
-The Docker image and the base Compose file turn it on (publish port `10400` with `docker run`). A source
-install needs:
+The Docker image and the base Compose file turn it on. The base Compose file publishes it on `127.0.0.1` only; for
+Home Assistant on another machine set `OS_WYOMING_HOST=0.0.0.0` in `.env` (with `docker run`, publish port `10400`).
+A source install needs:
 
 ```bash
 OS_WYOMING_ENABLED=true
-OS_WYOMING_HOST=0.0.0.0
+OS_WYOMING_HOST=127.0.0.1  # 0.0.0.0 for Home Assistant on another machine
 ```
 
 In Home Assistant, add the Wyoming integration with Open Speech's address and port, or in YAML:
@@ -285,7 +295,7 @@ wyoming:
     port: 10400
 ```
 
-The Wyoming port has **no authentication**: `OS_API_KEY`, the Host and Origin checks and rate limits don't
+The Wyoming port has **no authentication**: API tokens, the Host and Origin checks and rate limits don't
 apply to it, so keep it on a network you trust. Speech comes back as 16 kHz PCM. Limits are in the API reference's
 [Wyoming](API.md#wyoming).
 

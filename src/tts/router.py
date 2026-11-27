@@ -17,7 +17,12 @@ from typing import Any, Iterator
 import numpy as np
 
 from src.tts.backends.base import TTSBackend, TTSLoadedModelInfo, VoiceInfo
-from src.tts.external import ExternalProviderError, ExternalTTSBackend, parse_external_provider_urls
+from src.tts.external import (
+    ExternalProviderError,
+    ExternalTTSBackend,
+    parse_external_provider_urls,
+    synthesis_cancel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +380,14 @@ class TTSRouter:
                 backend = self._backends.get(model_id.split("/", 1)[0])
             return backend
 
+    # Called with each model a synthesis asks for, before anything loads (src/main.py: a member may use only
+    # TTS_MODEL and models already downloaded or loaded); it raises to refuse. None: no check.
+    model_guard: Any = None
+
+    def check_model(self, model: str) -> None:
+        if self.model_guard is not None:
+            self.model_guard(model)
+
     def synthesize(
         self,
         text: str,
@@ -385,6 +398,7 @@ class TTSRouter:
         **backend_options: Any,
     ) -> Iterator[np.ndarray]:
         """Synthesize text to audio chunks."""
+        self.check_model(model)
         # Routing and voice checks run outside the router lock: a worker answers both from its
         # manifest over HTTP.
         backend = self.get_backend(model)
@@ -412,6 +426,9 @@ class TTSRouter:
         # closed by the caller's thread while this provider-scoped lock is held.
         # A request waiting for the lock already counts as use of its model.
         with self._request_usage().track(model), synthesis_lock:
+            cancel = synthesis_cancel.get()
+            if cancel is not None and cancel.is_set():
+                return
             if getattr(backend, "requires_model_id", False):
                 backend_options["model_id"] = model
             yield from backend.synthesize(

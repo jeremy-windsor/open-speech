@@ -1856,3 +1856,172 @@ def test_the_web_uis_rebuild_command_can_succeed_and_keeps_the_default_image_pro
     assert set(ui) == bakeable
     assert image_default <= set(ui)
     assert bakeable.isdisjoint({"qwen3", "chatterbox", "fish"})
+
+
+@pytest.fixture
+def whisper_hub(tmp_path, monkeypatch):
+    """An empty Hugging Face hub cache of this test's own."""
+    cache = tmp_path / "hub"
+    cache.mkdir()
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(settings, "stt_model_dir", None)
+    monkeypatch.setattr(settings, "stt_device", "cpu")
+    return cache
+
+
+def test_delete_during_a_faster_whisper_fetch_is_409_and_keeps_the_files(whisper_hub):
+    """docs/API.md: 409 model_fetching while the model's files are being downloaded (a first use or a preload)."""
+    from src.router import BackendRouter
+
+    stt = BackendRouter()
+    manager = ModelManager(stt_router=stt, tts_router=FakeTTSRouter())
+    repo = whisper_hub / "models--Systran--faster-whisper-tiny"
+    writing, finish = threading.Event(), threading.Event()
+
+    def slow_download(model_id, cache_dir=None, **_kwargs):
+        (repo / "blobs").mkdir(parents=True)
+        (repo / "blobs" / "0123abcd.incomplete").write_bytes(b"half a model")
+        writing.set()
+        assert finish.wait(30)
+        return str(repo)
+
+    with patch("faster_whisper.utils.download_model", slow_download):
+        future = stt.start_fetch("Systran/faster-whisper-tiny")               # what a first use or STT_PRELOAD_MODELS starts
+        assert writing.wait(30)
+        try:
+            outcome: object = manager.delete_artifacts("Systran/faster-whisper-tiny")
+        except ModelLifecycleError as exc:
+            outcome = exc
+        still_there = repo.exists()
+        finish.set()
+        future.result(30)
+
+    assert isinstance(outcome, ModelLifecycleError) and outcome.code == "model_fetching", (
+        f"expected 409 model_fetching while the download runs, got {outcome!r}"
+    )
+    assert still_there, "the folder the download was writing into was deleted under it"
+
+
+def test_delete_during_a_tts_download_is_409(monkeypatch):
+    # Kokoro and Piper fetch outside the operation lock, so a delete could pull the files out from under them.
+    manager = ModelManager(stt_router=FakeSTTRouter(), tts_router=_tts_router())
+    downloading, finish = threading.Event(), threading.Event()
+
+    def slow_fetch(model_id, model_type, provider):
+        downloading.set()
+        assert finish.wait(30)
+        return True
+
+    monkeypatch.setattr(manager, "_fetch_without_loading", slow_fetch)
+    thread = threading.Thread(target=lambda: manager.download("kokoro"))
+    thread.start()
+    assert downloading.wait(30)
+    try:
+        with pytest.raises(ModelLifecycleError) as caught:
+            manager.delete_artifacts("kokoro")
+    finally:
+        finish.set()
+        thread.join(30)
+    assert (caught.value.code, caught.value.status_code) == ("model_fetching", 409)
+
+
+def test_a_download_while_the_files_are_being_deleted_is_409(monkeypatch):
+    manager = ModelManager(stt_router=FakeSTTRouter(), tts_router=_tts_router())
+    deleting, finish = threading.Event(), threading.Event()
+
+    def slow_delete(model_id):
+        deleting.set()
+        assert finish.wait(30)
+        return {"status": "deleted", "model": model_id, "provider": "kokoro", "deleted_paths": []}
+
+    monkeypatch.setattr(manager, "_delete_artifacts", slow_delete)
+    thread = threading.Thread(target=lambda: manager.delete_artifacts("kokoro"))
+    thread.start()
+    assert deleting.wait(30)
+    try:
+        with pytest.raises(ModelLifecycleError) as caught:
+            manager.download("kokoro")
+    finally:
+        finish.set()
+        thread.join(30)
+    assert (caught.value.code, caught.value.status_code) == ("model_deleting", 409)
+
+
+def test_a_whisper_cache_delete_holds_no_status_read_and_a_fetch_waits_for_it(whisper_hub, monkeypatch):
+    import shutil
+
+    from src.backends import faster_whisper as fw
+
+    backend = fw.FasterWhisperBackend()
+    repo = whisper_hub / "models--Systran--faster-whisper-tiny"
+    (repo / "snapshots" / "abc").mkdir(parents=True)
+    (repo / "snapshots" / "abc" / "model.bin").write_bytes(b"weights")
+    removing, finish = threading.Event(), threading.Event()
+    real_rmtree = shutil.rmtree
+
+    def slow_rmtree(path, *args, **kwargs):
+        removing.set()
+        assert finish.wait(30)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(fw.shutil, "rmtree", slow_rmtree)
+    fetched = []
+    monkeypatch.setattr(fw.FasterWhisperBackend, "_download", lambda self, model_id: fetched.append(model_id) or "x")
+    deleter = threading.Thread(target=lambda: backend.delete_cached_model("Systran/faster-whisper-tiny"))
+    deleter.start()
+    assert removing.wait(30)
+    reader = threading.Thread(target=backend.loaded_models)
+    reader.start()
+    reader.join(5)
+    assert not reader.is_alive(), "a status read waited for the delete"
+    fetcher = threading.Thread(target=lambda: backend.start_fetch("Systran/faster-whisper-tiny").result(30))
+    fetcher.start()
+    fetcher.join(0.5)
+    assert fetcher.is_alive() and fetched == [], "a fetch started while the files were being deleted"
+    finish.set()
+    deleter.join(30)
+    fetcher.join(30)
+    assert fetched == ["Systran/faster-whisper-tiny"] and not repo.exists()
+
+
+def test_a_hub_folder_counts_as_downloaded_only_with_a_finished_snapshot(tmp_path):
+    from src.utils.hf_cache import hub_repo_complete
+
+    repo = tmp_path / "models--org--name"
+    (repo / "blobs").mkdir(parents=True)
+    (repo / "blobs" / "abc.incomplete").write_bytes(b"half")
+    assert not hub_repo_complete(repo)
+    (repo / "snapshots" / "rev").mkdir(parents=True)
+    (repo / "snapshots" / "rev" / "model.bin").write_bytes(b"w")
+    assert not hub_repo_complete(repo), "a blob is still being written"
+    (repo / "blobs" / "abc.incomplete").unlink()
+    assert hub_repo_complete(repo)
+
+
+def test_deleting_a_model_whose_folder_links_to_another_leaves_the_other(tmp_path, monkeypatch):
+    from src.config import settings
+
+    cache = tmp_path / "hub"
+    base = cache / "models--Systran--faster-whisper-base" / "snapshots" / "abc"
+    base.mkdir(parents=True)
+    (base / "model.bin").write_bytes(b"base weights")
+    link = cache / "models--Systran--faster-whisper-tiny"
+    try:
+        link.symlink_to(cache / "models--Systran--faster-whisper-base", target_is_directory=True)
+    except OSError:
+        pytest.skip("this machine can't make symlinks")
+    monkeypatch.setenv("HF_HUB_CACHE", str(cache))
+    monkeypatch.setattr(settings, "stt_model_dir", None)
+    manager = ModelManager(stt_router=FakeSTTRouter(), tts_router=FakeTTSRouter())
+
+    manager.delete_artifacts("Systran/faster-whisper-tiny")
+
+    assert (base / "model.bin").exists() and not link.exists()
+
+
+def test_the_translation_model_s_files_can_be_deleted(monkeypatch):
+    from src.config import settings
+
+    monkeypatch.setattr(settings, "stt_translate_model", "someone/translate-model")
+    manager = ModelManager(stt_router=FakeSTTRouter(), tts_router=FakeTTSRouter())
+    assert manager._resolve_type("someone/translate-model") == "stt"

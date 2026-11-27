@@ -49,6 +49,12 @@
     <span>Stop recording to listen.</span>
   </p>
   <div class="vo-list" id="vo-rec-list"></div>
+  <!-- Admins only (js/views/voices/shared-recordings.js): the recordings every account reads. -->
+  <section class="vo-shared-recs" id="vo-shared-recs" aria-labelledby="vo-shared-recs-title" hidden>
+    <h2 class="vo-shared-recs__title" id="vo-shared-recs-title">Shared recordings</h2>
+    <p class="vo-intro">Recordings every account can use, for the shared presets and named voices. Only admins see them here.</p>
+    <ul class="vo-shared-recs__list" id="vo-shared-recs-list" aria-labelledby="vo-shared-recs-title"></ul>
+  </section>
 </div>
 
 <div class="vo-wizard" id="vo-wizard" hidden>

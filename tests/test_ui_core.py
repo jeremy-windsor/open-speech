@@ -56,7 +56,7 @@ REQUIRED_REGIONS = {
     "studio": [("st-render-status", "status"), ("st-mix-status", "status")],
     "history": [("hi-count", "status")],
     "models": [("mo-summary", "status")],
-    "settings": [("se-key-status", "status")],
+    "settings": [("se-account-status", "status"), ("se-users-status", "status")],
 }
 
 
@@ -962,52 +962,51 @@ def test_js_mime_type_does_not_depend_on_the_host():
     assert res.headers["cache-control"] == "no-cache"
 
 
-def test_the_server_auth_answers_are_the_ones_core_api_parses():
+def test_the_server_auth_answers_are_the_ones_core_api_parses(monkeypatch, tmp_path):
     """The real SecurityMiddleware answers the way core/api.js and core/status.js expect: a 401 envelope
-    {error: {message}}, a lockout 429 whose message mentions the API key with Retry-After, an auth-exempt
-    /health that still answers during a lockout (a 2xx there never clears "locked" or "unauthorized"), and
-    one-time tickets {ticket, expires_in: 60}."""
-    from unittest.mock import patch
-
+    {error: {message, code: login_required}} that shows the sign-in screen, a lockout 429 with code auth_locked and
+    Retry-After, and an auth-exempt /health that still answers during a lockout (a 2xx there never clears "locked")."""
+    from argon2 import PasswordHasher
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
     import src.middleware as mw
-    from src.config import Settings
+    from src.auth import passwords
+    from src.auth import store as auth_store
+    from src.config import settings
 
-    def client(**overrides):
-        app = FastAPI()
-        app.add_middleware(mw.SecurityMiddleware)
-        app.include_router(mw.create_auth_router())
+    monkeypatch.setattr(settings, "os_auth_db_path", str(tmp_path / "auth.db"))
+    monkeypatch.setattr(settings, "os_auth_failure_limit", 2)
+    monkeypatch.setattr(passwords, "_hasher", PasswordHasher(time_cost=1, memory_cost=8, parallelism=1))
+    app = FastAPI()
+    app.add_middleware(mw.SecurityMiddleware)
+    app.include_router(mw.create_auth_router())
 
-        @app.get("/api/models")
-        async def models():
-            return {"models": []}
+    @app.get("/api/models")
+    async def models():
+        return {"models": []}
 
-        @app.get("/health")
-        async def health():
-            return {"status": "ok"}
+    @app.get("/health")
+    async def health():
+        return {"status": "ok"}
 
-        return app, Settings(_env_file=None, **overrides)
-
-    app, settings = client(os_api_key="secret123", os_auth_failure_limit=2)
     mw.reset_security_state_for_tests()
-    with patch("src.middleware.settings", settings), _reset_security_state_after(mw):
-        c = TestClient(app)
-        assert c.get("/api/models").status_code == 401
-        wrong = c.get("/api/models", headers={"Authorization": "Bearer guess"})
-        assert wrong.status_code == 401
-        assert isinstance(wrong.json()["error"]["message"], str)
-        good = {"Authorization": "Bearer secret123"}
-        ticket = c.post("/api/auth/ws-ticket", headers=good).json()
-        assert set(ticket) >= {"ticket", "expires_in"} and ticket["expires_in"] == 60
-        assert c.post("/api/auth/ws-ticket", headers=good).json()["ticket"] != ticket["ticket"], "one ticket per call"
-        c.get("/api/models", headers={"Authorization": "Bearer guess"})
-        locked = c.get("/api/models", headers=good)
-        assert locked.status_code == 429
-        assert re.search(r"API key", locked.json()["error"]["message"], re.I)
-        assert int(locked.headers["Retry-After"]) > 0
-        assert c.get("/health").status_code == 200, "/health stays reachable (auth-exempt), so status.js keeps 'locked'"
+    with _reset_security_state_after(mw):
+        try:
+            c = TestClient(app, headers={"Authorization": ""})
+            refused = c.get("/api/models")
+            assert refused.status_code == 401
+            assert refused.json()["error"] == {"message": "Sign in to continue.", "code": "login_required"}
+            for _ in range(2):
+                c.get("/api/models", headers={"Authorization": "Bearer os_guess"})
+            locked = c.get("/api/models", headers={"Authorization": "Bearer os_guess"})
+            assert locked.status_code == 429
+            assert locked.json()["error"]["code"] == "auth_locked"
+            assert int(locked.headers["Retry-After"]) > 0
+            assert c.get("/health").status_code == 200, "/health stays reachable (auth-exempt), so status.js keeps 'locked'"
+        finally:
+            auth_store.close_all()
+            passwords.dummy_hash.cache_clear()
 
 
 @contextlib.contextmanager

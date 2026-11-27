@@ -1,4 +1,5 @@
-"""Conversation manager for Studio conversation mode."""
+"""Conversation manager for Studio conversation mode. Each conversation is its owner's (src/auth/ownership.py):
+another account's reads as missing."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from uuid import UUID, uuid4
 
 import numpy as np
 
+from src.auth.ownership import owner_id
 from src.config import settings
 from src.effects.chain import apply_chain, effect_parameter_error
 from src.storage import snapshot, transaction
@@ -109,8 +111,8 @@ class ConversationManager:
         now = _now_iso()
         with transaction() as db:
             db.execute(
-                "INSERT INTO conversations (id, name, created_at, updated_at, render_output_path, meta_json) VALUES (?, ?, ?, ?, NULL, ?)",
-                (cid, name, now, now, json.dumps({})),
+                "INSERT INTO conversations (id, owner_id, name, created_at, updated_at, render_output_path, meta_json) VALUES (?, ?, ?, ?, ?, NULL, ?)",
+                (cid, owner_id(), name, now, now, json.dumps({})),
             )
             for idx, turn in enumerate(turns or []):
                 self._insert_turn(db, cid, idx, turn.get("speaker") or "Speaker", turn.get("text") or "", turn.get("profile_id"), turn.get("effects"))
@@ -118,17 +120,18 @@ class ConversationManager:
 
     def list_all(self, limit=50, offset=0) -> dict:
         with snapshot() as db:
-            total = db.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+            owner = owner_id()
+            total = db.execute("SELECT COUNT(*) FROM conversations WHERE owner_id = ?", (owner,)).fetchone()[0]
             rows = db.execute(
-                "SELECT * FROM conversations ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?",
-                (int(limit), int(offset)),
+                "SELECT * FROM conversations WHERE owner_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                (owner, int(limit), int(offset)),
             ).fetchall()
         items = [self._conversation_row(r) for r in rows]
         return {"items": items, "total": total}
 
     def get(self, conversation_id: str) -> dict | None:
         with snapshot() as db:
-            row = db.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+            row = db.execute("SELECT * FROM conversations WHERE id = ? AND owner_id = ?", (conversation_id, owner_id())).fetchone()
             if not row:
                 return None
             turns = db.execute(
@@ -141,7 +144,7 @@ class ConversationManager:
 
     def add_turn(self, conversation_id: str, speaker: str, text: str, profile_id=None, effects=None) -> dict:
         with transaction() as db:
-            exists = db.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+            exists = db.execute("SELECT id FROM conversations WHERE id = ? AND owner_id = ?", (conversation_id, owner_id())).fetchone()
             if not exists:
                 raise ConversationNotFoundError(conversation_id)
             idx = db.execute("SELECT COALESCE(MAX(turn_index), -1) + 1 FROM conversation_turns WHERE conversation_id = ?", (conversation_id,)).fetchone()[0]
@@ -152,6 +155,9 @@ class ConversationManager:
 
     def delete_turn(self, conversation_id: str, turn_id: str) -> bool:
         with transaction() as db:
+            if not db.execute("SELECT 1 FROM conversations WHERE id = ? AND owner_id = ?",
+                              (conversation_id, owner_id())).fetchone():
+                return False
             cur = db.execute("DELETE FROM conversation_turns WHERE id = ? AND conversation_id = ?", (turn_id, conversation_id))
             if cur.rowcount <= 0:
                 return False
@@ -160,6 +166,33 @@ class ConversationManager:
                 db.execute("UPDATE conversation_turns SET turn_index = ? WHERE id = ?", (idx, row["id"]))
             self._turns_changed(db, conversation_id)
         return True
+
+    def move_turn(self, conversation_id: str, turn_id: str, position: int) -> dict | None:
+        """Move one turn to ``position`` (0-based) in one transaction; the others keep their order.
+
+        Returns the conversation, or None when it has no such turn. Raises ConversationNotFoundError for an unknown
+        conversation and ValueError for a position past the last turn.
+        """
+        with transaction() as db:
+            if db.execute("SELECT 1 FROM conversations WHERE id = ? AND owner_id = ?", (conversation_id, owner_id())).fetchone() is None:
+                raise ConversationNotFoundError(conversation_id)
+            ids = [
+                row["id"]
+                for row in db.execute(
+                    "SELECT id FROM conversation_turns WHERE conversation_id = ? ORDER BY turn_index ASC",
+                    (conversation_id,),
+                ).fetchall()
+            ]
+            if turn_id not in ids:
+                return None
+            if position >= len(ids):
+                raise ValueError(f"position must be at most {len(ids) - 1}")
+            order = [tid for tid in ids if tid != turn_id]
+            order.insert(position, turn_id)
+            if order != ids:
+                db.executemany("UPDATE conversation_turns SET turn_index = ? WHERE id = ?", list(enumerate(order)))
+                self._turns_changed(db, conversation_id)
+        return self.get(conversation_id)
 
     def _turns_changed(self, db, conversation_id: str) -> None:
         # The saved render no longer matches the turns, so /audio must not serve it.
@@ -171,11 +204,11 @@ class ConversationManager:
     def delete(self, conversation_id: str) -> bool:
         with transaction() as db:
             exists = db.execute(
-                "SELECT id FROM conversations WHERE id = ?", (conversation_id,)
+                "SELECT id FROM conversations WHERE id = ? AND owner_id = ?", (conversation_id, owner_id())
             ).fetchone()
             if not exists:
                 return False
-            cur = db.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+            cur = db.execute("DELETE FROM conversations WHERE id = ? AND owner_id = ?", (conversation_id, owner_id()))
         try:
             self._delete_owned_artifacts(conversation_id)
         except OSError:
@@ -185,9 +218,21 @@ class ConversationManager:
             )
         return cur.rowcount > 0
 
+    def remove_owner(self, owner: int) -> int:
+        """Delete every conversation of ``owner`` (its account was deleted), with its renders."""
+        with transaction() as db:
+            ids = [row["id"] for row in db.execute("SELECT id FROM conversations WHERE owner_id = ?", (owner,))]
+            db.execute("DELETE FROM conversations WHERE owner_id = ?", (owner,))
+        for conversation_id in ids:
+            try:
+                self._delete_owned_artifacts(conversation_id)
+            except OSError:
+                logger.warning("Could not remove the files of deleted conversation %s", conversation_id)
+        return len(ids)
+
     def _exists(self, conversation_id: str) -> bool:
         with snapshot() as db:
-            return db.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone() is not None
+            return db.execute("SELECT 1 FROM conversations WHERE id = ? AND owner_id = ?", (conversation_id, owner_id())).fetchone() is not None
 
     def _delete_owned_artifacts(self, conversation_id: str) -> None:
         try:
@@ -208,7 +253,7 @@ class ConversationManager:
 
     def render(self, conversation_id: str, format="wav", sample_rate=24000, save_turn_audio=True) -> dict:
         with snapshot() as db:
-            conversation = db.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+            conversation = db.execute("SELECT * FROM conversations WHERE id = ? AND owner_id = ?", (conversation_id, owner_id())).fetchone()
             if not conversation:
                 raise ConversationNotFoundError(conversation_id)
             turns = db.execute(
@@ -286,7 +331,7 @@ class ConversationManager:
             except FileNotFoundError:
                 staged = None  # the conversation was deleted meanwhile; the transaction says so
             with transaction() as db:
-                if not db.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone():
+                if not db.execute("SELECT id FROM conversations WHERE id = ? AND owner_id = ?", (conversation_id, owner_id())).fetchone():
                     raise ConversationNotFoundError(conversation_id)
                 # A turn added or deleted meanwhile retired this render, so it must neither be
                 # served nor overwrite a newer render of the edited turns. Its turn files and paths
@@ -399,7 +444,9 @@ class ConversationManager:
         return turn_id
 
     def _conversation_row(self, row) -> dict:
-        return dict(row)
+        data = dict(row)
+        data.pop("owner_id", None)
+        return data
 
     def _turn_row(self, row) -> dict:
         data = dict(row)

@@ -196,6 +196,8 @@ describe('transcribe view: states, names and timers', () => {
     await settle(t.env, 5000);
     const { app } = await load('core/store.js');
     assert.equal(app.get().recording.owner, 'transcribe', 'still recording while another view shows');
+    const { chipModel } = await load('core/status.js');
+    assert.equal(chipModel(app.get()).label, 'Recording', 'never "Mic paused"');
     t.ctl.show(ROUTE, { focus: 'none' });
     await settle(t.env);
     assert.equal(t.$('tr-timer').textContent, '0:05');

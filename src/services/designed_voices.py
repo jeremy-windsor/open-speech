@@ -30,6 +30,7 @@ from src.storage import transaction
 from src.tts.external import ExternalProviderError
 from src.tts.models import ModelOptionValues
 from src.tts.router import NoTTSBackendsError
+from src.utils.redact import redact_paths
 from src.voice_identities import SampleOwnedError, VoiceIdentityManager
 from src.voice_library import (
     MAX_TRANSCRIPT_CHARS,
@@ -207,7 +208,7 @@ def _check_versions(models: list[str], *, sample: str, audio: bytes, transcript:
                 clone_transcript=transcript,
             )
         except ValueError as exc:
-            error = str(exc)
+            error = redact_paths(str(exc))
         if error:
             raise HTTPException(status_code=400, detail=f"{model}: {error}")
 

@@ -21,6 +21,7 @@ function seeded() {
       { id: 'mix-1', name: 'Intro bed', created_at: '2026-10-20T10:00:00Z', render_output_path: 'data/composer/render_mix-1.wav', meta: { format: 'wav', duration_ms: 65000 } },
       { id: 'mix-2', name: 'Old MP3 mix', created_at: '2026-10-19T10:00:00Z', render_output_path: 'data/composer/render_mix-2.mp3', meta: { format: 'mp3', duration_ms: 3000 } },
     ],
+    recordings: [{ name: 'intro', label: 'Intro', duration_s: 2 }],
   });
 }
 
@@ -28,14 +29,18 @@ const tracks = () => t.$$('.st-track');
 const lastPost = () => t.calls('POST /api/composer/render').at(-1);
 
 describe('pure helpers', () => {
-  it('[REV-04] wavSources lists only WAV renders and WAV mixes (the Composer reads WAV only)', async () => {
-    const { wavSources, isWav } = await load('views/studio/composer.js');
+  it('[REV-04] wavSources lists only WAV renders, WAV mixes and recordings, each by its kind and id', async () => {
+    const { wavSources, isWav, sourceOf } = await load('views/studio/composer.js');
     const src = wavSources(
-      [{ name: 'A', render_output_path: '/c/a/render.wav' }, { name: 'B', render_output_path: '/c/b/render.mp3' }, { name: 'C', render_output_path: null }],
-      [{ name: 'M', render_output_path: 'data/composer/render_m.wav' }, { name: 'N', render_output_path: 'data/composer/render_n.mp3' }],
+      [{ id: 'a', name: 'A', render_output_path: '/c/a/render.wav' }, { id: 'b', name: 'B', render_output_path: '/c/b/render.mp3' }, { id: 'c', name: 'C', render_output_path: null }],
+      [{ id: 'm', name: 'M', render_output_path: 'data/composer/render_m.wav' }, { id: 'n', name: 'N', render_output_path: 'data/composer/render_n.mp3' }],
+      [{ name: 'intro', label: 'Intro' }],
     );
-    assert.deepEqual(src.conversations, [{ path: '/c/a/render.wav', label: 'A' }]);
-    assert.deepEqual(src.mixes, [{ path: 'data/composer/render_m.wav', label: 'M' }]);
+    assert.deepEqual(src.conversations, [{ ref: 'conversation:a', label: 'A' }]);
+    assert.deepEqual(src.mixes, [{ ref: 'composition:m', label: 'M' }]);
+    assert.deepEqual(src.recordings, [{ ref: 'recording:intro', label: 'Intro' }]);
+    assert.deepEqual(sourceOf('recording:intro'), { kind: 'recording', id: 'intro' });
+    assert.equal(sourceOf(''), null);
     assert.equal(isWav('x.WAV'), true);
     assert.equal(isWav('x.mp3'), false);
   });
@@ -48,10 +53,10 @@ describe('pure helpers', () => {
     assert.equal(clampVolume(5), 2);
     assert.equal(clampVolume(0), 0.1);
     assert.equal(volumeSpoken(1), '1.0 times');
-    assert.deepEqual(trackPayload({ source_path: ' a.wav ', offset_s: '1.5', volume: '0.7', muted: 1, solo: 0 }), { source_path: 'a.wav', offset_s: 1.5, volume: 0.7, muted: true, solo: false, effects: [] });
+    assert.deepEqual(trackPayload({ source: 'recording:a', offset_s: '1.5', volume: '0.7', muted: 1, solo: 0 }), { source: { kind: 'recording', id: 'a' }, offset_s: 1.5, volume: 0.7, muted: true, solo: false, effects: [] });
     assert.deepEqual(activeTracks([{ k: 1 }, { k: 2, solo: true }, { k: 3, solo: true, muted: true }]).map((x) => x.k), [2]);
     assert.equal(trackNamedIn('Track 2: unknown effect', [{}, {}]), 1);
-    assert.equal(trackNamedIn('Track source not found: data/b.wav', [{ source_path: 'a.wav' }, { source_path: 'data/b.wav' }]), 1);
+    assert.equal(trackNamedIn("Track 1: no recording 'b'", [{ muted: true }, {}]), 1, 'the server counts the tracks it mixes');
     assert.equal(trackNamedIn('No active tracks to render', [{}]), -1);
     assert.equal(mixFileName('mp3', 1760000000000), 'composer-mix-1760000000000.mp3');
   });
@@ -82,14 +87,15 @@ describe('tracks', () => {
     assertAccessibleNames(t.$('st-tracks'));
   });
 
-  it('[CO-01][REV-04] the source select lists WAV conversation renders by name and WAV mixes, plus Other server path…', async () => {
+  it('[CO-01][REV-04] the source select lists the user’s WAV conversation renders by name, WAV mixes and recordings', async () => {
     t = await studioEnv({ server: seeded(), path: 'studio/composer' });
     const src = tracks()[0].querySelector('select.st-src');
     const groups = [...src.querySelectorAll('optgroup')].map((g) => [g.getAttribute('label'), [...g.querySelectorAll('option')].map((o) => o.textContent)]);
-    assert.deepEqual(groups, [['Conversation renders', ['The Mad Tea-Party']], ['Previous mixes', ['Intro bed']]]);
+    assert.deepEqual(groups, [['Conversation renders', ['The Mad Tea-Party']], ['Previous mixes', ['Intro bed']], ['Recordings', ['Intro']]]);
     const texts = [...src.querySelectorAll('option')].map((o) => o.textContent);
     assert.ok(!texts.includes('Rendered as MP3') && !texts.includes('Old MP3 mix') && !texts.includes('Never rendered'), texts.join('|'));
-    assert.equal(texts.at(-1), 'Other server path…');
+    assert.ok(!texts.some((text) => /path/i.test(text)), 'no server path can be typed');
+    assert.equal(tracks()[0].querySelector('input.st-path'), null);
     noNode(tracks()[0].querySelector('[id$="-src-hint"]'), 'with sources listed, the intro says why only WAV shows');
     assert.match(document.getElementById('st-mix').querySelector('.st-mix__intro').textContent, /WAV/);
   });
@@ -98,48 +104,33 @@ describe('tracks', () => {
     t = await studioEnv({ server: studioServer({ conversations: [{ id: 'c-mp3', name: 'MP3 only', render_output_path: '/x/render.mp3', turns: [{ speaker: 'A', text: 'x' }] }] }), path: 'studio/composer' });
     const src = tracks()[0].querySelector('select.st-src');
     const hint = tracks()[0].querySelector('[id$="-src-hint"]');
-    assert.equal(hint.textContent, 'Render a conversation as WAV to list it here.');
+    assert.equal(hint.textContent, 'Render a conversation as WAV, or save a recording, to list it here.');
     assert.equal(src.getAttribute('aria-describedby'), hint.id);
-    assert.deepEqual([...src.querySelectorAll('option')].map((o) => o.textContent), ['Choose a WAV file', 'Other server path…']);
+    assert.deepEqual([...src.querySelectorAll('option')].map((o) => o.textContent), ['Choose a WAV file']);
   });
 
-  it('[CO-01] "Other server path…" reveals a path field (mono, with the data-folder hint); a listed source hides it again', async () => {
-    t = await studioEnv({ server: seeded(), path: 'studio/composer' });
-    const track = tracks()[0];
-    const field = track.querySelector('.st-track__path');
-    assert.equal(field.hidden, true);
-    t.env.change(track.querySelector('select.st-src'), 'other');
-    assert.equal(field.hidden, false);
-    const path = field.querySelector('input');
-    assert.ok(path.classList.contains('mono'));
-    assert.equal(field.querySelector('.field__hint').textContent, 'A WAV file inside the server’s data folder.');
-    t.env.change(track.querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
-    assert.equal(field.hidden, true);
-  });
-
-  it('[CO-02] every edit updates the track at once: offset and volume as numbers, Mute and Solo as booleans, the path as typed', async () => {
+  it('[CO-02] every edit updates the track at once: offset and volume as numbers, Mute and Solo as booleans, the source as chosen', async () => {
     t = await studioEnv({ server: seeded(), path: 'studio/composer' });
     t.env.click(t.$('st-add-track'));
     await t.settle();
     assert.equal(tracks().length, 2);
     sameNode(document.activeElement, tracks()[1].querySelector('select.st-src'), 'a new track takes focus');
     const [one, two] = tracks();
-    t.env.change(one.querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(one.querySelector('select.st-src'), 'conversation:conv-1');
     t.env.click(one.querySelector('[data-step="1"]'));
     t.env.click(one.querySelector('[data-step="1"]'));
     t.env.change(one.querySelector('input[type="range"]'), '0.7');
     assert.equal(one.querySelector('input[type="range"]').getAttribute('aria-valuetext'), '0.7 times');
     t.env.click(one.querySelector('[data-field="muted"]'));
     assert.equal(one.querySelector('[data-field="muted"]').getAttribute('aria-pressed'), 'true');
-    t.env.change(two.querySelector('select.st-src'), 'other');
-    t.env.input(two.querySelector('.st-path'), 'data/voices/intro.wav');
+    t.env.change(two.querySelector('select.st-src'), 'recording:intro');
     t.env.input(two.querySelector('[data-field="offset"]'), '1.25', { change: true });
     assert.equal(two.querySelector('[data-field="offset"]').value, '1.3', 'tidied on change');
     t.env.click(two.querySelector('[data-field="solo"]'));
     await t.click(t.$('st-mix-render'));
     assert.deepEqual(lastPost().json.tracks, [
-      { source_path: '/data/conversations/conv-1/render.wav', offset_s: 0.2, volume: 0.7, muted: true, solo: false, effects: [] },
-      { source_path: 'data/voices/intro.wav', offset_s: 1.3, volume: 1, muted: false, solo: true, effects: [] },
+      { source: { kind: 'conversation', id: 'conv-1' }, offset_s: 0.2, volume: 0.7, muted: true, solo: false, effects: [] },
+      { source: { kind: 'recording', id: 'intro' }, offset_s: 1.3, volume: 1, muted: false, solo: true, effects: [] },
     ]);
   });
 
@@ -173,7 +164,7 @@ describe('the mix', () => {
     const server = seeded();
     const original = server.routes['POST /api/composer/render'];
     t = await studioEnv({ server, path: 'studio/composer', routes: { 'POST /api/composer/render': (req) => delay(3000, () => original(req)) } });
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     t.env.click(t.$('st-mix-format').querySelector('input[value="mp3"]'));
     t.env.click(t.$('st-mix-render'));
     await t.settle();
@@ -193,31 +184,29 @@ describe('the mix', () => {
     assert.equal(t.$('st-mix-download').textContent.trim(), 'Download MP3');
     assert.equal(t.calls('GET /api/composer/renders').length, listed + 1, 'past mixes reload');
     const [call] = t.calls('GET /api/composer/renders');
-    assert.equal(call.query.get('limit'), '50');
+    assert.equal(call.query.get('limit'), '200');
     assert.equal(call.query.get('offset'), '0');
   });
 
-  it('[CO-03] a failure shows a banner with the reason; a refused path (403) or a missing source (400) shows on that track', async () => {
+  it('[CO-03] a failure shows a banner with the reason; a source that is gone (404) or can’t be mixed (400) shows on its track', async () => {
     const server = seeded();
-    let reply = () => server.envelope(400, 'Track source not found: data/voices/missing.wav');
+    let reply = () => server.envelope(404, "Track 2: no recording 'intro'");
     t = await studioEnv({ server, path: 'studio/composer', routes: { 'POST /api/composer/render': () => reply() } });
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     t.env.click(t.$('st-add-track'));
     await t.settle();
     const second = tracks()[1];
-    t.env.change(second.querySelector('select.st-src'), 'other');
-    t.env.input(second.querySelector('.st-path'), 'data/voices/missing.wav');
+    t.env.change(second.querySelector('select.st-src'), 'recording:intro');
     t.$('st-mix-render').focus();   // a click focuses the button in a browser; the harness's click does not
     await t.click(t.$('st-mix-render'));
-    const path = tracks()[1].querySelector('.st-path');
-    assert.equal(path.getAttribute('aria-invalid'), 'true');
-    assert.match(tracks()[1].querySelector('[id$="-path-error"]').textContent, /Track source not found: data\/voices\/missing\.wav/);
+    const src = tracks()[1].querySelector('select.st-src');
+    assert.equal(src.getAttribute('aria-invalid'), 'true');
+    assert.match(tracks()[1].querySelector('[id$="-src-error"]').textContent, /This source is gone/);
     assert.equal(t.$('st-mix-banner').querySelector('.banner__msg').textContent, 'Check track 2.');
-    assert.ok(document.activeElement === path, `focus goes from Render mix to the field: ${document.activeElement && document.activeElement.id}`);
-    reply = () => server.envelope(403, 'Track source path is outside allowed roots');
-    t.env.input(path, '/etc/passwd.wav');
+    assert.ok(document.activeElement === src, `focus goes from Render mix to the select: ${document.activeElement && document.activeElement.id}`);
+    reply = () => server.envelope(400, 'Track 2: the conversation is MP3; the Composer mixes WAV only');
     await t.click(t.$('st-mix-render'));
-    assert.match(tracks()[1].querySelector('[id$="-path-error"]').textContent, /doesn’t allow this path/);
+    assert.match(tracks()[1].querySelector('[id$="-src-error"]').textContent, /WAV only/);
     reply = () => server.envelope(500, 'ffmpeg failed');
     await t.click(t.$('st-mix-render'));
     const banner = t.$('st-mix-banner');
@@ -229,10 +218,9 @@ describe('the mix', () => {
 
   it('[CO-03] a refused track that comes back while the user edits another field leaves their focus there', async () => {
     const server = seeded();
-    t = await studioEnv({ server, path: 'studio/composer', routes: { 'POST /api/composer/render': () => delay(2000, () => server.envelope(403, 'Track source path is outside allowed roots')) } });
+    t = await studioEnv({ server, path: 'studio/composer', routes: { 'POST /api/composer/render': () => delay(2000, () => server.envelope(404, "Track 1: no recording 'intro'")) } });
     const track = tracks()[0];
-    t.env.change(track.querySelector('select.st-src'), 'other');
-    t.env.input(track.querySelector('.st-path'), '/etc/music.wav');
+    t.env.change(track.querySelector('select.st-src'), 'recording:intro');
     t.$('st-mix-render').focus();
     t.env.click(t.$('st-mix-render'));
     await t.settle();
@@ -240,28 +228,26 @@ describe('the mix', () => {
     offset.focus();
     await t.settle(2500);
     await t.settle();
-    assert.match(tracks()[0].querySelector('[id$="-path-error"]').textContent, /doesn’t allow this path/);
+    assert.match(tracks()[0].querySelector('[id$="-src-error"]').textContent, /This source is gone/);
     assert.ok(document.activeElement === offset, `focus stays in the field being edited: ${document.activeElement && document.activeElement.id}`);
   });
 
-  it('[CO-04] Download saves composer-mix-<ts>.<the format that was rendered>, fetched with the key when one is set', async () => {
-    t = await studioEnv({ server: seeded(), path: 'studio/composer', seed: { 'open-speech-api-key': 'k-9' } });
+  it('[CO-04] Download saves composer-mix-<ts>.<the format that was rendered> through a plain link', async () => {
+    t = await studioEnv({ server: seeded(), path: 'studio/composer' });
     const downloads = captureDownloads(t.env);
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     t.env.click(t.$('st-mix-format').querySelector('input[value="mp3"]'));
     await t.click(t.$('st-mix-render'));
     t.env.click(t.$('st-mix-format').querySelector('input[value="wav"]'));
     await t.click(t.$('st-mix-download'));
     assert.equal(downloads.length, 1);
     assert.match(downloads[0].download, /^composer-mix-\d+\.mp3$/, 'the format that was rendered, not the one chosen since');
-    assert.match(downloads[0].href, /^blob:/);
-    const fetched = t.calls('GET /api/composer/render/:id/audio').at(-1);
-    assert.equal(fetched.headers.authorization, 'Bearer k-9');
+    assert.match(downloads[0].href, /^\/api\/composer\/render\/[^/]+\/audio/, 'the session cookie goes with the link');
   });
 
   it('[CO-03] the new mix plays on the shared player, homed on the Composer', async () => {
     t = await studioEnv({ server: seeded(), path: 'studio/composer' });
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     await t.click(t.$('st-mix-render'));
     await t.click(t.$('st-mix-play'));
     const player = t.app.get().player;
@@ -285,13 +271,27 @@ describe('past mixes', () => {
     assertAccessibleNames(t.$('st-mixes'));
   });
 
+  it('[CO-05] past mixes load page by page; past 1000 the list says how many of how many it shows', async () => {
+    const all = Array.from({ length: 1100 }, (_, i) => ({ id: `m${i}`, name: `Mix ${i}`, render_output_path: `data/composer/render_m${i}.wav`, created_at: '2026-10-01T00:00:00Z' }));
+    const routes = {
+      'GET /api/composer/renders': (req) => {
+        const limit = Number(req.query.get('limit'));
+        const offset = Number(req.query.get('offset'));
+        return json(200, { items: all.slice(offset, offset + limit), total: all.length, limit, offset });
+      },
+    };
+    t = await studioEnv({ server: studioServer(), path: 'studio/composer', routes });
+    assert.equal(t.$$('.st-mix-row').length, 1000);
+    assert.equal(t.$('st-mixes').querySelector('.st-list-partial').textContent, 'Showing the newest 1000 of 1100 mixes.');
+  });
+
   it('[CO-05] an empty list says "No mixes yet."', async () => {
     t = await studioEnv({ server: studioServer(), path: 'studio/composer' });
     assert.equal(t.$('st-mixes').textContent.trim(), 'No mixes yet.');
   });
 
-  it('[CO-05] Play plays the mix (fetched with the key) and Download saves composer-<id>.<ext>', async () => {
-    t = await studioEnv({ server: seeded(), path: 'studio/composer', seed: { 'open-speech-api-key': 'k-1' } });
+  it('[CO-05] Play plays the mix and Download saves composer-<id>.<ext>', async () => {
+    t = await studioEnv({ server: seeded(), path: 'studio/composer' });
     const downloads = captureDownloads(t.env);
     await t.click(t.$$('.st-mix-row')[1].querySelector('[data-action="download-past"]'));
     assert.deepEqual(downloads.map((d) => d.download), ['composer-mix-2.mp3']);
@@ -299,54 +299,7 @@ describe('past mixes', () => {
     const player = t.app.get().player;
     assert.equal(player.id, 'mix:mix-1');
     assert.equal(player.homeRoute, 'studio/composer');
-    assert.match(document.getElementById('app-audio').src, /^blob:/, 'keyed media is fetched, never linked');
-    assert.equal(t.calls('GET /api/composer/render/:id/audio').every((c) => c.headers.authorization === 'Bearer k-1'), true);
-  });
-
-  it('[CO-05] the newest Play press wins: a slow mix that lands after another mix started is dropped; a second press while it loads downloads it once', async () => {
-    const server = seeded();
-    const audioRoute = server.routes['GET /api/composer/render/:id/audio'];
-    t = await studioEnv({
-      server, path: 'studio/composer', seed: { 'open-speech-api-key': 'k-1' },
-      routes: { 'GET /api/composer/render/:id/audio': (req) => delay(req.params.id === 'mix-1' ? 2000 : 100, () => audioRoute(req)) },
-    });
-    const play = (id) => t.$(`st-mix-${id}`).querySelector('[data-action="play-past"]');
-    const revokedBefore = t.env.revokedUrls.length;
-    t.env.click(play('mix-1'));
-    await t.settle(50);
-    t.env.click(play('mix-2'));
-    await t.settle(300);
-    assert.equal(t.app.get().player.id, 'mix:mix-2');
-    await t.settle(2000);
-    await t.settle();
-    assert.equal(t.app.get().player.id, 'mix:mix-2', 'the older press never takes the player back');
-    assert.equal(t.app.get().player.playing, true);
-    assert.equal(t.env.revokedUrls.length - revokedBefore, 1, 'the dropped download is released');
-    assert.equal(t.toasts().length, 0);
-
-    // Play the slow mix, then the quick one, then the slow one again while it still loads: that last press wins.
-    t.env.fetch.reset();
-    t.env.click(play('mix-1'));
-    await t.settle(50);
-    t.env.click(play('mix-2'));
-    await t.settle(300);
-    assert.equal(t.app.get().player.id, 'mix:mix-2');
-    t.env.click(play('mix-1'));
-    await t.settle(2000);
-    await t.settle();
-    assert.equal(t.calls('GET /api/composer/render/:id/audio').filter((c) => c.params.id === 'mix-1').length, 1, 'one download for two presses');
-    assert.equal(t.app.get().player.id, 'mix:mix-1', 'the newest press plays');
-    assert.equal(t.app.get().player.playing, true);
-
-    // An older press whose audio lands first, while the newest still loads, never plays.
-    t.env.click(play('mix-2'));
-    t.env.click(play('mix-1'));
-    await t.settle(300);
-    assert.notEqual(t.app.get().player && t.app.get().player.id, 'mix:mix-2', 'the quick answer of the older press is dropped');
-    await t.settle(2000);
-    await t.settle();
-    assert.equal(t.app.get().player.id, 'mix:mix-1');
-    assert.equal(t.app.get().player.playing, true);
+    assert.match(document.getElementById('app-audio').src, /\/api\/composer\/render\/mix-1\/audio/, 'the media URL itself: the cookie goes with it');
   });
 
   it('[CO-05] a mix that lands after other audio started (a take in Speak) leaves that audio playing', async () => {
@@ -411,7 +364,7 @@ describe('past mixes', () => {
   });
 });
 
-/* ───────────── repair pass (review of Studio) ───────────── */
+/* ───────────── a mix that ends elsewhere ───────────── */
 
 const toastAction = (pattern) => {
   const el = [...document.querySelectorAll('.toast')].find((x) => pattern.test(x.querySelector('.toast__msg').textContent));
@@ -423,7 +376,7 @@ describe('a mix that ends while the Composer is not on screen', () => {
   it('[CO-03] a mix that fails while Conversations shows is told by a persistent error toast with Open; its banner waits in the Composer', async () => {
     const server = seeded();
     t = await studioEnv({ server, path: 'studio/composer', routes: { 'POST /api/composer/render': () => delay(3000, () => server.envelope(500, 'ffmpeg failed')) } });
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     t.env.click(t.$('st-mix-render'));
     await t.settle();
     await t.go('studio/conversations/conv-1');
@@ -441,7 +394,7 @@ describe('a mix that ends while the Composer is not on screen', () => {
 
   it('[CO-03] a mix that finishes on another view says “The mix is ready” with Open, which leads to its Play button', async () => {
     t = await studioEnv({ server: seeded(), path: 'studio/composer', routes: { 'POST /api/composer/render': (req) => delay(3000, () => studioServer().routes['POST /api/composer/render'](req)) } });
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     t.env.click(t.$('st-mix-render'));
     await t.settle();
     await t.go('history');
@@ -456,18 +409,18 @@ describe('a mix that ends while the Composer is not on screen', () => {
 
   it('[CO-03] a mix that ends while the Composer shows says it in its status line, with no toast', async () => {
     t = await studioEnv({ server: seeded(), path: 'studio/composer' });
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     await t.click(t.$('st-mix-render'));
     assert.equal(t.$('st-mix-status-text').textContent, 'Mixed · 0:09');
     assert.equal(t.toasts().length, 0);
   });
 
-  it('[CO-03] an API-key refusal says "API key needed" in the mix banner, with Open Settings', async () => {
+  it('[CO-03] an API-key refusal says "Signed out" in the mix banner, with Open Settings', async () => {
     t = await studioEnv({ server: seeded(), path: 'studio/composer', routes: { 'POST /api/composer/render': () => json(401, { error: { message: 'Invalid API key' } }) } });
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     await t.click(t.$('st-mix-render'));
     const banner = t.$('st-mix-banner');
-    assert.equal(banner.querySelector('.banner__title').textContent, 'API key needed');
+    assert.equal(banner.querySelector('.banner__title').textContent, 'Signed out');
     const open = [...banner.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Open Settings');
     assert.ok(open);
     assert.ok(![...banner.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Retry'), 'Retry would only be refused again');
@@ -512,7 +465,7 @@ describe('playback on the Composer', () => {
   it('[CO-03] while a mix plays on the Composer (where the mini-player hides), an inline transport shows its position and seeks, under the result or in its row', async () => {
     t = await studioEnv({ server: seeded(), path: 'studio/composer' });
     const { miniPlayerState } = await load('core/audio.js');
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     await t.click(t.$('st-mix-render'));
     assert.equal(t.$('st-mix-transport').hidden, true, 'nothing plays yet');
     await t.click(t.$('st-mix-play'));
@@ -555,7 +508,7 @@ describe('playback on the Composer', () => {
       server, path: 'studio/composer', playPolicy: 'gesture', seed: { 'open-speech-api-key': 'k-2' },
       routes: { 'GET /api/composer/render/:id/audio': (req) => delay(300, () => audioRoute(req)) },
     });
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     await t.click(t.$('st-mix-render'));
     t.env.click(t.$('st-mix-play'));
     await t.settle(400);
@@ -574,7 +527,7 @@ describe('playback on the Composer', () => {
 
   it('[CO-03] with autoplay refused (the mix waits paused), the result’s transport shows as soon as the mix’s metadata loads', async () => {
     t = await studioEnv({ server: seeded(), path: 'studio/composer', playPolicy: 'NotAllowedError' });
-    t.env.change(tracks()[0].querySelector('select.st-src'), 'p:/data/conversations/conv-1/render.wav');
+    t.env.change(tracks()[0].querySelector('select.st-src'), 'conversation:conv-1');
     await t.click(t.$('st-mix-render'));
     await t.click(t.$('st-mix-play'));
     const player = t.app.get().player;

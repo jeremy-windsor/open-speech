@@ -1,9 +1,8 @@
 /**
- * Save files. Server files that need the API key are fetched with it; without a key a plain link is used.
+ * Save files. A server file is a plain link: the session cookie goes with it.
  * @module core/download
  */
 import { request } from './api.js';
-import { hasKey } from './auth.js';
 
 // WebKit starts a blob download asynchronously: revoking the URL too early fails it ("WebKitBlobResource error 1").
 const REVOKE_AFTER_MS = 60000;
@@ -32,18 +31,12 @@ export function downloadBlob(blob, filename) {
 }
 
 /**
- * Save a server file. With a key it is fetched with the key into a Blob; without one a plain
- * <a download> link is used. Same-origin paths only.
+ * Save a server file through a plain <a download> link. Same-origin paths only.
  * @param {string} path e.g. '/api/conversations/<id>/audio'
  * @param {string} filename
  */
 export async function downloadFromApi(path, filename) {
   const url = new URL(String(path), location.href);
   if (url.origin !== location.origin) throw new TypeError('cross-origin request blocked');
-  if (!hasKey()) {
-    clickLink(`${url.pathname}${url.search}`, filename);
-    return;
-  }
-  const blob = await request(`${url.pathname}${url.search}`, { accept: 'blob' });
-  downloadBlob(blob, filename);
+  clickLink(`${url.pathname}${url.search}`, filename);
 }

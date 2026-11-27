@@ -103,8 +103,9 @@ def create(client, *, name="Bright", audio=None, speak_with=None, **fields):
 
 def leftovers(client, library) -> tuple[list, list]:
     """Named voices and library files: what a failed request must not leave behind."""
+    folder = library._folder()
     return client.get("/api/voices/identities?check_availability=false").json()["voices"], sorted(
-        path.name for path in library.library_path.iterdir())
+        path.name for path in folder.iterdir()) if folder.is_dir() else []
 
 
 def test_a_designed_voice_is_a_named_voice_with_its_design_and_a_hidden_sample(env):
@@ -359,7 +360,7 @@ def test_a_commit_that_fails_after_the_move_moves_the_sample_back(env, monkeypat
     with pytest.raises(RuntimeError):
         client.delete(f"/api/voices/identities/{voice['id']}")
     assert library.metadata(sample)["designed"]["identity_id"] == voice["id"]
-    assert sorted(path.name for path in library.library_path.iterdir()) == [
+    assert sorted(path.name for path in library._folder().iterdir()) == [
         f"{sample}.audio.wav", f"{sample}.meta.json"]
 
 

@@ -21,6 +21,22 @@ PCM_SAMPLE_RATE = 24000
 STALE_TEMP_FILE_S = 600
 
 
+# Bumped when the audio a request speaks changes (a backend reads text otherwise, or what is cached changes), so
+# entries made before are not served.
+CACHE_REVISION = 2
+
+# An entry is its account's (src/auth/ownership.py): another account's request never hits it, nor learns it is there.
+_CURRENT_OWNER = object()
+
+
+def _owner(owner):
+    if owner is _CURRENT_OWNER:
+        from src.auth.ownership import current_owner
+
+        return current_owner()
+    return owner
+
+
 class TTSCache:
     """File-backed TTS response cache with LRU eviction."""
 
@@ -47,13 +63,17 @@ class TTSCache:
         trim: bool = True,
         normalize: bool = True,
         options: dict | None = None,
+        owner=_CURRENT_OWNER,
     ) -> str:
-        # Entries outlive restarts, so the post-processing settings that shaped them are keyed too.
+        # Entries outlive restarts, so the post-processing settings that shaped them are keyed too, and so is
+        # CACHE_REVISION. ``owner`` is the account the entry is for: the current one unless given.
         fields = {
+            "revision": CACHE_REVISION,
             "format": f"pcm_{PCM_SAMPLE_RATE}" if fmt == "pcm" else fmt,
             "language": language,
             "model": model,
             "normalize": normalize,
+            "owner": _owner(owner),
             "speed": speed,
             "text": text,
             "trim": trim,
@@ -84,10 +104,12 @@ class TTSCache:
         trim: bool = True,
         normalize: bool = True,
         options: dict | None = None,
+        owner=_CURRENT_OWNER,
     ) -> bytes | None:
         if not self.enabled:
             return None
-        key = self.make_key(text, voice, speed, fmt, model, language, trim=trim, normalize=normalize, options=options)
+        key = self.make_key(text, voice, speed, fmt, model, language, trim=trim, normalize=normalize, options=options,
+                            owner=owner)
         path = self._path_for(key, fmt)
         with self._lock:
             try:
@@ -114,10 +136,12 @@ class TTSCache:
         trim: bool = True,
         normalize: bool = True,
         options: dict | None = None,
+        owner=_CURRENT_OWNER,
     ) -> None:
         if not self.enabled or not audio:
             return
-        key = self.make_key(text, voice, speed, fmt, model, language, trim=trim, normalize=normalize, options=options)
+        key = self.make_key(text, voice, speed, fmt, model, language, trim=trim, normalize=normalize, options=options,
+                            owner=owner)
         path = self._path_for(key, fmt)
         temp_path = self.cache_dir / (
             f".{key}.{os.getpid()}.{threading.get_ident()}.tmp"
@@ -194,8 +218,8 @@ _shared_caches_lock = threading.Lock()
 def get_shared_tts_cache(cache_dir: str, max_size_mb: int = 500, enabled: bool = False) -> TTSCache:
     """Return the process-wide cache for ``cache_dir``, creating it on the first call.
 
-    HTTP speech and Wyoming share cache entries, so they must share one instance: its lock
-    orders every write and eviction in the directory. The first call's settings apply.
+    One instance per directory, so every user of it shares the lock that orders every write and
+    eviction there. The first call's settings apply.
     """
     key = os.path.normcase(os.path.abspath(cache_dir))
     with _shared_caches_lock:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import io
 import threading
 import wave
@@ -54,7 +55,7 @@ def test_history_logs_tts_and_stt_via_api(tmp_path):
         assert tts_resp.status_code == 200
 
         files = {"file": ("sample.wav", _wav_bytes(), "audio/wav")}
-        stt_resp = client.post("/v1/audio/transcriptions", files=files, data={"model": "mock", "response_format": "json"}, headers={"X-History": "true"})
+        stt_resp = client.post("/v1/audio/transcriptions", files=files, data={"model": "Systran/faster-whisper-tiny", "response_format": "json"}, headers={"X-History": "true"})
         assert stt_resp.status_code == 200
 
     listing = client.get("/api/history")
@@ -154,7 +155,8 @@ def test_log_tts_leaves_another_threads_transaction_alone(tmp_path):
     other.start()
     assert inserted.wait(timeout=5)
     writer = threading.Thread(
-        target=lambda: logged.append(hm.log_tts("kokoro", "af_heart", 1.0, "mp3", "mine", None, 10)),
+        target=contextvars.copy_context().run,
+        args=(lambda: logged.append(hm.log_tts("kokoro", "af_heart", 1.0, "mp3", "mine", None, 10)),),
         daemon=True,
     )
     writer.start()
@@ -429,11 +431,11 @@ def test_history_keeps_ssml_markup_as_its_input_type_says(dictionary_client):
     assert (entry["full_text"], entry["meta"]["input_type"]) == (ssml, "ssml")
 
 
-@pytest.mark.parametrize("parameter", ["limit", "offset"])
-def test_history_paging_past_sqlites_integer_range_is_a_client_error(tmp_path, parameter):
+@pytest.mark.parametrize(("parameter", "too_big", "largest"), [("limit", 5001, 5000), ("offset", 2**63, 2**63 - 1)])
+def test_history_paging_past_sqlites_integer_range_is_a_client_error(tmp_path, parameter, too_big, largest):
     # SQLite binds at most 2**63 - 1; a larger value was an OverflowError 500.
     _reset_db(tmp_path)
     client = TestClient(app)
 
-    assert client.get("/api/history", params={parameter: 2**63}).status_code == 422
-    assert client.get("/api/history", params={parameter: 2**63 - 1}).status_code == 200
+    assert client.get("/api/history", params={parameter: too_big}).status_code == 422
+    assert client.get("/api/history", params={parameter: largest}).status_code == 200

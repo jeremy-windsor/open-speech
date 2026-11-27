@@ -33,7 +33,7 @@ from wyoming.tts import Synthesize
 from src.backends.parakeet import LanguageUnsupportedError, check_language
 from src.config import settings
 from src.model_registry import stt_model_languages
-from src.services.stt import whisper_language_code
+from src.services.stt import UnknownModelError, check_stt_model_offered, whisper_language_code
 from src.utils.redact import redact_paths
 from src.wyoming.stt_handler import audio_format_error, handle_transcribe
 from src.wyoming.tts_handler import handle_synthesize
@@ -351,6 +351,12 @@ class OpenSpeechEventHandler(AsyncEventHandler):
             except ValueError as exc:
                 return await self._reply_error(str(exc), "invalid_language")
             self._transcribe_model = getattr(transcribe, "name", None)
+            if self._transcribe_model:
+                try:
+                    # No unauthenticated client may make the server fetch and load a model it names.
+                    check_stt_model_offered(self._transcribe_model, self.stt_router, settings)
+                except UnknownModelError as exc:
+                    return await self._reply_error(str(exc), exc.code)
             try:
                 # Parakeet transcribes English only; its Info lists English alone.
                 check_language(self._transcribe_model or settings.stt_model, language)
@@ -361,9 +367,9 @@ class OpenSpeechEventHandler(AsyncEventHandler):
 
         if AudioStart.is_type(event.type):
             start = AudioStart.from_event(event)
+            self._reset_audio()  # a new stream: audio left from an abandoned one isn't part of it
             format_error = audio_format_error(start.rate, start.width, start.channels)
             if format_error:
-                self._reset_audio()
                 return await self._reply_error(format_error, "unsupported_audio")
             return True
 
@@ -373,6 +379,13 @@ class OpenSpeechEventHandler(AsyncEventHandler):
             if format_error:
                 self._reset_audio()
                 return await self._reply_error(format_error, "unsupported_audio")
+            if self._audio_chunks and (chunk.rate, chunk.width, chunk.channels) != (
+                self._audio_rate, self._audio_width, self._audio_channels
+            ):
+                self._reset_audio()
+                return await self._reply_error(
+                    "The chunks of one audio stream must share one rate, width and channel count", "unsupported_audio"
+                )
             self._audio_bytes += len(chunk.audio)
             if self._audio_bytes > max_audio_bytes():
                 self._reset_audio()

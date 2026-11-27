@@ -1,6 +1,8 @@
 /**
  * Hash routes: '#home', '#reader', '#reader/<docId>', '#speak', '#speak/live', '#voices/recordings', …
  * route = {view, sub, id, path, shot}; `path` is the canonical hash without '#', ids encodeURIComponent-ed.
+ * The screenshot hook ('?shot=<state>') applies only in a browser under automation (navigator.webdriver, as the
+ * screenshot tooling runs it): elsewhere a shared link's shot is dropped.
  * @module core/router
  */
 import { app } from './store.js';
@@ -18,6 +20,8 @@ export const SUBS = Object.freeze({
 });
 const ALIASES = { voicelab: 'voices/recordings', tts: 'speak', stt: 'transcribe' };
 const DEFAULT_PATH = 'home';
+/** A hash segment never reaches Object.prototype ('#constructor', '#__proto__'). */
+const own = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
 
 let onRouteCb = null;
 let cur = null;
@@ -64,7 +68,7 @@ export function parseHash(hash, { lastRoute = '' } = {}) {
     const target = remembered || parseHash('models');
     return { ...target, shot };
   }
-  if (ALIASES[head]) {
+  if (own(ALIASES, head)) {
     const target = parseHash(ALIASES[head]);
     return { ...target, shot };
   }
@@ -89,6 +93,17 @@ export function parseHash(hash, { lastRoute = '' } = {}) {
  */
 export function format(route) {
   return `#${buildPath(route.view, route.sub || '', route.id || '')}`;
+}
+
+/** Whether ?shot= applies: only in a browser driven by automation (the screenshot tooling). */
+export function shotsAllowed() {
+  return globalThis.navigator?.webdriver === true;
+}
+
+/** The route for a hash as the app applies it: a shot is dropped where shots don't apply. */
+function routeFor(hash) {
+  const route = parseHash(hash, { lastRoute: prefs.get().lastRoute });
+  return route && route.shot && !shotsAllowed() ? { ...route, shot: '' } : route;
 }
 
 function hashFor(route) {
@@ -120,7 +135,7 @@ function installedLaunch() {
 const WIZARD_HOME = Object.freeze({ clone: 'voices/recordings', design: 'voices' });
 
 function remember(route) {
-  const wizard = route.view === 'voices' && WIZARD_HOME[route.sub];
+  const wizard = route.view === 'voices' && own(WIZARD_HOME, route.sub) && WIZARD_HOME[route.sub];
   const stored = wizard || route.path;
   if (prefs.get().lastRoute !== stored) prefs.set({ lastRoute: stored });
 }
@@ -160,8 +175,7 @@ function normalise(route) {
 }
 
 function onHashChange() {
-  const parsed = parseHash(currentHash(), { lastRoute: prefs.get().lastRoute });
-  const route = parsed || defaultRoute();
+  const route = routeFor(currentHash()) || defaultRoute();
   normalise(route);
   if (latest && route.path === latest.path && route.shot === latest.shot) return;
   apply(route, { focus: 'heading' });
@@ -175,7 +189,7 @@ function onHashChange() {
  * @returns {Promise<object>} the applied route
  */
 export function navigate(path, { replace = false, focus = 'heading' } = {}) {
-  const route = parseHash(path, { lastRoute: prefs.get().lastRoute }) || defaultRoute();
+  const route = routeFor(path) || defaultRoute();
   if (latest && route.path === latest.path && route.shot === latest.shot) {
     if (currentHash() !== hashFor(route)) normalise(route);
     return latestRun;
@@ -202,7 +216,7 @@ export function start(onRoute) {
     listening = onHashChange;
     window.addEventListener('hashchange', listening);
   }
-  let route = parseHash(currentHash(), { lastRoute: prefs.get().lastRoute });
+  let route = routeFor(currentHash());
   if (route && !route.id && !route.sub && !route.shot && installedLaunch()) route = null;
   route = route || defaultRoute();
   normalise(route);

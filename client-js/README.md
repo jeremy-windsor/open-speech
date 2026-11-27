@@ -14,7 +14,8 @@ npm install ../client-js
 import { OpenSpeechClient } from "@open-speech/client";
 
 // baseUrl defaults to "https://localhost:8100". Use "http://..." if the server runs with OS_SSL_ENABLED=false.
-const client = new OpenSpeechClient({ baseUrl: "https://localhost:8100", apiKey: "" });
+// apiKey: an API token from Settings › Account › API tokens; a page on the server's own origin can leave it out.
+const client = new OpenSpeechClient({ baseUrl: "https://localhost:8100", apiKey: token });
 
 const tx = await client.transcribe(await (await fetch("/sample.wav")).arrayBuffer());
 console.log(tx.text);
@@ -64,17 +65,19 @@ await live.append("Text from a user, HTTP feed, or AI output stream. ");
 await live.commit();
 ```
 
-HTTP calls send `apiKey` as `Authorization: Bearer KEY`. Browser WebSocket APIs cannot attach that
+Every request needs a signed-in account or an API token. HTTP calls send `apiKey`, an API token, as
+`Authorization: Bearer TOKEN`. Browser WebSocket APIs cannot attach that
 header, so with `apiKey` set the realtime, Live Speech, and streaming-transcription helpers first
-request a one-time ticket from `POST /api/auth/ws-ticket` and connect with `?ticket=...`; the key itself
+request a one-time ticket from `POST /api/auth/ws-ticket` and connect with `?ticket=...`; the token itself
 never appears in a WebSocket URL. A ticket works once and expires after 60 seconds, so every
 connection, reconnects included, requests a new one. With `apiKey` set, `RealtimeSession` and
 `LiveSpeechSession` therefore open their socket only after the ticket arrives. When the ticket request
 fails, `ready` rejects with `WebSocket ticket request failed (<status>)`, or with the network error.
 Calling `close()` before the ticket arrives rejects `ready` and opens no socket. `streamTranscribe`
-throws at once when the server refuses the ticket with a 4xx status (a wrong key gives 401, and an
-address locked out after too many wrong keys gives 429), and retries network and server (5xx) errors
-within its reconnect attempts. Without `apiKey`, the helpers connect directly.
+throws at once when the server refuses the ticket with a 4xx status (a wrong, revoked or expired token gives
+401, and an address locked out after too many wrong tokens gives 429), and retries network and server (5xx) errors
+within its reconnect attempts. Without `apiKey`, the helpers connect directly, and a page on the server's own
+origin is signed in by its session cookie.
 
 By default only the server's own pages can call it from a browser; earlier versions allowed any
 origin. A page served from another origin must be listed on the server in `OS_CORS_ORIGINS`
@@ -91,11 +94,13 @@ code and a reason (the server's [Refused WebSockets](../docs/API.md#refused-webs
 
 | Close code | When |
 |---|---|
-| `4001` | `Invalid or missing API key`: no key, a wrong one, or a used or expired ticket |
+| `4001` | `Sign in to continue`: no session or token, a wrong, revoked or expired token, or a used or expired ticket |
 | `1008` | The page's Origin isn't in `OS_WS_ALLOWED_ORIGINS`; on `/v1/audio/stream` also a query value the server can't take, which the reason names (`Invalid sample_rate: ...`, `Invalid endpointing: ...`, `Invalid vad: ...`) |
+| `1009` | An audio frame on `/v1/audio/stream` holds more than 10 seconds of audio: send smaller frames |
+| `4008` | `/v1/audio/stream` received nothing for `OS_STREAM_IDLE_TIMEOUT_S`: the audio source stopped |
 | `4004` | The feature is turned off: the Live Reader (`TTS_ENABLED`, `TTS_LIVE_ENABLED`) or the realtime API (`OS_REALTIME_ENABLED`) |
 
-The SDK reports these three as `StreamRefusedError`, which it exports, with `code` and `reason`,
+The SDK reports these as `StreamRefusedError`, which it exports, with `code` and `reason`,
 like the Python client's. It never reconnects after one, since the same socket gets the same answer:
 
 - `streamTranscribe` throws it from the loop.

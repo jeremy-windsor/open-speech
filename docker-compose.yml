@@ -14,7 +14,9 @@ services:
     #   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --force-recreate
     ports:
       - "8100:8100"
-      - "10400:10400"
+      # Wyoming has no authentication: published on this host's loopback unless OS_WYOMING_HOST names an
+      # address, such as 0.0.0.0 (every interface) for Home Assistant on another machine.
+      - "${OS_WYOMING_HOST:-127.0.0.1}:10400:10400"
     # Same probe as the Dockerfile HEALTHCHECK: it reads OS_SSL_ENABLED and OS_PORT as the app does.
     healthcheck:
       test:
@@ -35,12 +37,15 @@ services:
       # OS_* (server/shared). An empty value counts as unset: the app default applies, or the old
       # STT_* name when .env still uses it. A default here would hide that old name, so a setting
       # whose container default differs falls back to the old name itself (${OS_X:-${STT_X:-...}}).
-      # OS_HOST, OS_PORT and OS_WYOMING_PORT stay fixed, whatever .env says: the container must
-      # listen on 0.0.0.0:8100 and 10400 for `ports:`. Change the host side of `ports:` instead.
+      # OS_HOST, OS_PORT, OS_WYOMING_HOST and OS_WYOMING_PORT stay fixed, whatever .env says: the container must
+      # listen on 0.0.0.0:8100 and 10400 for `ports:`. Change the host side of `ports:` instead; .env's
+      # OS_WYOMING_HOST is the host address `ports:` publishes Wyoming on.
       - OS_HOST=0.0.0.0
       - OS_PORT=8100
-      - OS_API_KEY=${OS_API_KEY:-}
-      - OS_AUTH_REQUIRED=${OS_AUTH_REQUIRED:-}
+      - OS_AUTH_DB_PATH=${OS_AUTH_DB_PATH:-}
+      - OS_AUTH_KEY_PATH=${OS_AUTH_KEY_PATH:-}
+      - OS_SESSION_IDLE_DAYS=${OS_SESSION_IDLE_DAYS:-}
+      - OS_SESSION_MAX_DAYS=${OS_SESSION_MAX_DAYS:-}
       - OS_AUTH_FAILURE_LIMIT=${OS_AUTH_FAILURE_LIMIT:-}
       - OS_CORS_ORIGINS=${OS_CORS_ORIGINS:-}
       - OS_WS_ALLOWED_ORIGINS=${OS_WS_ALLOWED_ORIGINS:-}
@@ -59,7 +64,7 @@ services:
       - OS_SSL_KEYFILE=${OS_SSL_KEYFILE:-}
       - OS_TLS_EXTRA_SANS=${OS_TLS_EXTRA_SANS:-}
       - OS_WYOMING_ENABLED=${OS_WYOMING_ENABLED:-true}
-      - OS_WYOMING_HOST=${OS_WYOMING_HOST:-0.0.0.0}
+      - OS_WYOMING_HOST=0.0.0.0
       - OS_WYOMING_PORT=10400
       - OS_REALTIME_ENABLED=${OS_REALTIME_ENABLED:-true}
       - OS_REALTIME_MAX_BUFFER_MB=${OS_REALTIME_MAX_BUFFER_MB:-50}
@@ -105,7 +110,7 @@ services:
       - STT_MODEL=${STT_MODEL:-${STT_DEFAULT_MODEL:-nvidia/parakeet-tdt-0.6b-v2}}
       - STT_DEVICE=${STT_DEVICE:-cpu}
       - STT_COMPUTE_TYPE=${STT_COMPUTE_TYPE:-int8}
-      # The image entrypoint always sets STT_MODEL_DIR to /home/openspeech/.cache/huggingface/hub.
+      # Empty: the image's model cache, /home/openspeech/.cache/huggingface/hub.
       - STT_MODEL_DIR=${STT_MODEL_DIR:-}
       - STT_PRELOAD_MODELS=${STT_PRELOAD_MODELS:-}  # Comma-separated model IDs to auto-load at startup
       # Empty: whisper-1 translations use STT_MODEL. Parakeet and turbo can't translate (400 translation_unsupported):

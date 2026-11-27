@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import contextvars
 import http.client
 import json
 import math
@@ -26,12 +27,19 @@ from src.tts.backends.base import (
     check_declared_language,
 )
 
+# Set by a thread whose client may leave while it waits for the provider (an HTTP speech stream, a Live Reader
+# segment): the router checks it once it holds the provider lock, and a worker_busy wait ends at it, so nothing is made
+# for a client that has gone or a text that was stopped.
+synthesis_cancel: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar("synthesis_cancel", default=None)
+
 MANIFEST_SCHEMA_VERSION = 1
 PROVIDER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 MODEL_LOAD_TIMEOUT_S = 1800.0
 # A worker stays busy until the chunk in flight when a stream was cancelled finishes, so
-# the next request (such as the next Live Reader segment) waits out that window.
-WORKER_BUSY_RETRY_S = 2.0
+# the next request (such as the next Live Reader segment) waits out that window: one chunk of
+# a large model on a small GPU can take many seconds. The core sends one request at a time to
+# a worker, so only such a tail keeps it busy.
+WORKER_BUSY_RETRY_S = 30.0
 WORKER_BUSY_MAX_BACKOFF_S = 0.5
 # A worker that couldn't be reached (a timeout, a refused connection, no such host) is not read
 # again, by health or manifest, for the failed read's window (1 s health, 2 s manifest) or four
@@ -220,6 +228,7 @@ class ExternalTTSBackend:
         """Open a worker request, retrying briefly while the worker answers worker_busy."""
         deadline = time.monotonic() + self._busy_retry_s
         backoff = 0.1
+        cancel = synthesis_cancel.get()
         while True:
             try:
                 return self._opener.open(request, timeout=timeout)
@@ -232,7 +241,10 @@ class ExternalTTSBackend:
                 if wait > deadline - time.monotonic():
                     raise error from exc
                 exc.close()  # release the refused response's connection before retrying
-                time.sleep(wait)
+                if cancel is None:
+                    time.sleep(wait)
+                elif cancel.wait(wait):
+                    raise error from exc  # stopped while waiting: the request is not sent again
                 backoff = min(backoff * 2, WORKER_BUSY_MAX_BACKOFF_S)
 
     def _json_request(

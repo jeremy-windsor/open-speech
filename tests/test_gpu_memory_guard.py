@@ -23,9 +23,11 @@ import pytest
 from src.config import settings
 from src.gpu_memory import (
     BIG_MODEL_MB,
+    LOCKED,
     GpuMemory,
     GpuMemoryGuard,
     GpuMemoryProbe,
+    GpuResident,
     InsufficientGpuMemoryError,
     max_big_models,
 )
@@ -1127,3 +1129,257 @@ def test_models_load_passes_a_persons_load_on_as_explicit(monkeypatch):
 
     assert row["state"] == "loaded"
     assert row["notice"].startswith("Parakeet was unloaded to make room")
+
+
+# ── Overlapping loads ──
+
+
+@pytest.fixture
+def overlap_settings(monkeypatch):
+    monkeypatch.setattr(settings, "os_gpu_memory_guard", True)
+    monkeypatch.setattr(settings, "os_gpu_headroom_mb", 600)
+    monkeypatch.setattr(settings, "os_gpu_max_big_models", "auto")
+    monkeypatch.setattr(settings, "os_pin_default_models", True)
+    monkeypatch.setattr(settings, "stt_model", "nvidia/parakeet-tdt-0.6b-v2")
+    monkeypatch.setattr(settings, "tts_model", "kokoro")
+    monkeypatch.setattr(settings, "tts_enabled", True)
+    monkeypatch.setattr(settings, "stt_device", "cuda")
+    monkeypatch.setattr(settings, "tts_device", "cuda")
+    monkeypatch.setattr(ModelManager, "_growth_mb", staticmethod(lambda model_id, gpu_mb: 0))
+    monkeypatch.setattr(ModelManager, "_may_displace_stt", lambda self, model_id, model_type: False)
+
+
+def _big(server: Server) -> set[str]:
+    return {m.id for m in server.manager.list_loaded() if gpu_mb(m.id) >= BIG_MODEL_MB}
+
+
+@pytest.mark.usefixtures("overlap_settings")
+def test_overlapping_big_loads_respect_the_cap():
+    """A speech model loading in its worker while a transcription loads Whisper: a load admitted but still
+    running counts toward OS_GPU_MAX_BIG_MODELS."""
+    server = Server(FakeCard(GB8, other_mb=0))      # empty 8 GiB card: both fit by memory, the cap alone decides
+    worker = server.workers["qwen3"]
+    real_open = worker.open
+    in_load, finish_load = threading.Event(), threading.Event()
+
+    def slow_open(request, timeout=None):
+        if request.full_url.endswith("/v1/models/load"):
+            in_load.set()
+            assert finish_load.wait(30)
+        return real_open(request, timeout)
+
+    server.tts._backends["qwen3"]._opener.open = slow_open
+    errors: list[BaseException] = []
+
+    def load_qwen():
+        try:
+            server.tts.load_model(QWEN3)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    thread = threading.Thread(target=load_qwen)
+    thread.start()
+    assert in_load.wait(30), "the Qwen3 load never reached its worker"
+    refused = None
+    try:
+        server.stt.transcribe(b"a", WHISPER_TURBO)  # first use: admitted while Qwen3 is still loading
+    except InsufficientGpuMemoryError as exc:
+        refused = exc                               # a refusal honours the cap too
+    finally:
+        finish_load.set()
+        thread.join(30)
+    assert not errors, errors
+    big = _big(server)
+    assert len(big) <= 1, (
+        f"OS_GPU_MAX_BIG_MODELS=auto allows 1 big model on an 8 GiB card, but {sorted(big)} are loaded together "
+        f"(refused={refused!r})"
+    )
+
+
+class _FreeCard:
+    def __init__(self, free_mb: int, total_mb: int = 8192) -> None:
+        self.free_mb, self.total_mb = free_mb, total_mb
+
+    def read(self) -> GpuMemory:
+        return GpuMemory(free_mb=self.free_mb, total_mb=self.total_mb)
+
+
+@pytest.mark.usefixtures("overlap_settings")
+def test_admission_waits_for_another_admissions_unload(monkeypatch):
+    """Load A is unloading the one idle model, whose memory fits A and B. Load B waits for that unload instead
+    of being refused."""
+    monkeypatch.setattr(settings, "os_gpu_max_big_models", "0")
+    card = _FreeCard(free_mb=200)
+    guard = GpuMemoryGuard(card, sleep=lambda _s: time.sleep(0.01))
+    loaded = {"idle-old": 6000}                      # one idle model holding 6000 MiB
+    unloading, finish_unload = threading.Event(), threading.Event()
+
+    def residents():
+        return [GpuResident(id=m, type="stt", gpu_mb=mb, last_used_at=1.0) for m, mb in loaded.items()]
+
+    def unload_idle(resident):
+        unloading.set()
+        assert finish_unload.wait(30)
+        card.free_mb += loaded.pop(resident.id)      # the memory comes back when the unload ends
+        return True
+
+    results: dict[str, object] = {}
+
+    def load(name: str, need: int) -> None:
+        try:
+            with guard.admission(name, need, residents=residents, unload_idle=unload_idle):
+                results[name] = "admitted"
+        except InsufficientGpuMemoryError as exc:
+            results[name] = exc
+
+    first = threading.Thread(target=load, args=("model-a", 1000))
+    first.start()
+    assert unloading.wait(30)
+    second = threading.Thread(target=load, args=("model-b", 1000))   # 1000 + 600 fits in the 6200 about to be free
+    second.start()
+    second.join(2.0)                                 # B is still waiting here
+    early = results.get("model-b")
+    finish_unload.set()
+    first.join(30)
+    second.join(30)
+    assert results.get("model-a") == "admitted"
+    assert not isinstance(early, InsufficientGpuMemoryError), (
+        f"model-b was refused while the only idle model was being unloaded for model-a: {early}"
+    )
+    assert results.get("model-b") == "admitted", results.get("model-b")
+
+
+@pytest.mark.usefixtures("overlap_settings")
+def test_the_cap_never_unloads_for_a_load_that_cannot_fit(monkeypatch):
+    """A load that would not fit even with every idle model unloaded unloads none, the cap's idle big model
+    included."""
+    card = _FreeCard(free_mb=1000, total_mb=8192)        # 8 GiB card: OS_GPU_MAX_BIG_MODELS=auto is 1
+    guard = GpuMemoryGuard(card, sleep=lambda _s: None)
+    loaded = {"whisper-turbo": 2100}                  # one idle big model
+    unloaded: list[str] = []
+
+    def residents():
+        return [GpuResident(id=m, type="stt", gpu_mb=mb, last_used_at=1.0) for m, mb in loaded.items()]
+
+    def unload_idle(resident):
+        unloaded.append(resident.id)
+        card.free_mb += loaded.pop(resident.id)
+        return True
+
+    with pytest.raises(InsufficientGpuMemoryError):   # 5200 + 600 can't fit in 1000 + 2100
+        with guard.admission("qwen3-1.7b", 5200, residents=residents, unload_idle=unload_idle):
+            pass
+    assert unloaded == [], f"the load was refused, yet {unloaded} was unloaded for it"
+
+class _RCard:
+    def __init__(self, free_mb, total_mb=8192):
+        self.free_mb, self.total_mb = free_mb, total_mb
+
+    def read(self):
+        return GpuMemory(free_mb=self.free_mb, total_mb=self.total_mb)
+
+
+@pytest.mark.usefixtures("overlap_settings")
+def test_a_big_model_another_admission_is_unloading_still_counts_toward_the_cap():
+    """cap 1: A picks idle big X to unload; B (big) arrives while that unload runs, and the unload comes back
+    LOCKED, so X stays. B waits for the unload's outcome (up to ADMISSION_WAIT_S) instead of passing the cap."""
+    card = _RCard(free_mb=6000)
+    now = [0.0]
+    guard = GpuMemoryGuard(card, sleep=lambda s: now.__setitem__(0, now[0] + s), clock=lambda: now[0])
+    loaded = {"X": 2100}
+    log = []
+
+    def residents():
+        return [GpuResident(id=m, type="stt", gpu_mb=mb, last_used_at=1.0) for m, mb in loaded.items()]
+
+    def unload_b(resident):
+        log.append(("B unloads", resident.id))
+        return False
+
+    def unload_a(resident):
+        log.append(("A unloads", resident.id))
+        # B starts meanwhile (another thread in real use; the guard's lock isn't held here)
+        try:
+            with guard.admission("B", 2100, residents=residents, unload_idle=unload_b):
+                loaded["B"] = 2100
+                card.free_mb -= 2100
+            log.append("B admitted")
+        except InsufficientGpuMemoryError as exc:
+            log.append(("B refused", str(exc)[:80]))
+        return LOCKED  # B's load holds the STT lock: X can't be unloaded now
+
+    try:
+        with guard.admission("A", 2100, residents=residents, unload_idle=unload_a):
+            loaded["A"] = 2100
+        log.append("A admitted")
+    except InsufficientGpuMemoryError as exc:
+        log.append(("A refused", str(exc)[:80]))
+    big = sorted(m for m, mb in loaded.items() if mb >= 2048)
+    assert len(big) <= 1, f"cap 1 but loaded together: {big}; log={log}"
+
+
+@pytest.mark.usefixtures("overlap_settings")
+def test_a_pinned_big_model_still_loading_does_not_count_toward_the_cap():
+    """cap 1 "next to the pinned defaults": a pinned big default that is still loading doesn't count."""
+    card = _RCard(free_mb=8000)
+    guard = GpuMemoryGuard(card, sleep=lambda _s: None)
+    loaded: dict = {}
+
+    def residents():
+        return [GpuResident(id=m, type="stt", gpu_mb=mb, last_used_at=1.0, pinned=(m == "P"))
+                for m, mb in loaded.items()]
+
+    result = {}
+    with guard.admission("P", 2100, residents=residents, unload_idle=lambda r: False, pinned=True):
+        try:
+            with guard.admission("Q", 2100, residents=residents, unload_idle=lambda r: False):
+                result["Q"] = "admitted"
+        except InsufficientGpuMemoryError as exc:
+            result["Q"] = str(exc)
+    loaded["P"] = 2100
+    # once P is loaded, Q fits under the cap:
+    with guard.admission("Q", 2100, residents=residents, unload_idle=lambda r: False):
+        result["Q after"] = "admitted"
+    assert result["Q"] == "admitted", result
+
+
+@pytest.mark.usefixtures("overlap_settings")
+def test_a_load_that_only_fits_after_another_unload_waits_instead_of_unloading_more():
+    """A is unloading X. B fits only with X gone, not by unloading idle Y: it unloads nothing."""
+    card = _RCard(free_mb=500, total_mb=24576)
+    def sleep(_s):
+        raise TimeoutError("B waits")
+    guard = GpuMemoryGuard(card, sleep=sleep)
+    loaded = {"X": 3000, "Y": 1000}
+    unloaded = []
+
+    def residents():
+        return [GpuResident(id=m, type="stt", gpu_mb=mb, last_used_at=1.0 if m == "X" else 2.0)
+                for m, mb in loaded.items()]
+
+    def unload_b(resident):
+        unloaded.append(resident.id)
+        card.free_mb += loaded.pop(resident.id)
+        return True
+
+    out = {}
+
+    def unload_a(resident):
+        # B needs 2500+600: free 500 + Y 1000 < 3100, but X (3000, being unloaded by A) would give room
+        try:
+            with guard.admission("B", 2500, residents=residents, unload_idle=unload_b):
+                out["B"] = "admitted"
+        except InsufficientGpuMemoryError:
+            out["B"] = "refused"
+        except TimeoutError:
+            out["B"] = "waited"
+        card.free_mb += loaded.pop(resident.id)
+        return True
+
+    # B runs inside A's unload here, so it can't see that unload end: its first decision is what is checked
+    try:
+        with guard.admission("A", 2800, residents=residents, unload_idle=unload_a):
+            out["A"] = "admitted"
+    except InsufficientGpuMemoryError:
+        out["A"] = "refused"
+    assert unloaded == [], f'B unloaded {unloaded} while it could not fit without X: {out}'

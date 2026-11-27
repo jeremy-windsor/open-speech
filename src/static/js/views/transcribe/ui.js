@@ -212,7 +212,7 @@ export function errorActions(error, retryAction) {
   const e = error || {};
   const out = [];
   if (e.kind === 'notice') return out;
-  const keyProblem = e.action === 'open-settings' || e.code === 4001 || (e.code === 1008 && /api key/i.test(String(e.detail || '')));
+  const keyProblem = e.action === 'open-settings' || e.code === 4001 || (e.code === 1008 && /failed sign-ins/i.test(String(e.detail || '')));
   if (keyProblem) out.push({ action: 'open-settings', label: 'Open Settings' });
   // A refusal a retry can't change (an address not allowed; api.closeAction).
   else if (e.kind === 'close' && e.action === '') return out;

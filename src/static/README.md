@@ -63,8 +63,8 @@ js/views/<view>/     index.js (the view contract) plus that view's modules
 
 | Module | What it is |
 |---|---|
-| `api.js` | `request/get/post/put/patch/del`, `openSocket` (one-time ticket per socket), `mediaUrl`, `ApiError` (with `detailText`), `explain`, `explainClose` (a socket that never opened says so), `readableDetail` |
-| `auth.js` | the API key (never re-sends a refused key), `wsTicket()` |
+| `api.js` | `request/get/post/put/patch/del`, `openSocket`, `mediaUrl`, `ApiError` (with `detailText`), `explain`, `explainClose` (a socket that never opened says so), `readableDetail` |
+| `auth.js` | the signed-in account (`loadAccount`, `signIn`, `signOut`, `changePassword`, `reauthenticate`), clearing what the browser kept at sign-out |
 | `storage.js` / `prefs.js` | `KEYS`, safe read/write; validated preferences and reading appearance |
 | `store.js` | `app` store, `select()`, the event bus (`emit/on`), cross-view intents (`setIntent/takeIntent`; the view host drops an intent whose navigation was superseded) |
 | `router.js` | hash routes (`#reader/<id>`, `#voices/presets`…), `navigate`, `start`, `parseHash` (pure) |

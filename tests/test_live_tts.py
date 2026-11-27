@@ -9,11 +9,12 @@ import json
 import threading
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocket
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from src import main as main_module
 from src.live_tts.server import (
@@ -159,6 +160,47 @@ def _configure(websocket, *, sample_rate: int = 24000, speed: float = 1.0):
         }
     )
     assert websocket.receive_json()["type"] == "session.updated"
+
+
+@pytest.mark.parametrize("frame", [
+    '{"type": "input_text.append", "text": "x", "n": ' + "1" * 5000 + "}",
+    "[" * 100_000 + "]" * 100_000,
+], ids=["huge-number", "deep-nesting"])
+def test_a_frame_python_cannot_read_gets_invalid_json_and_the_session_goes_on(live_client, frame):
+    client, _fake_router = live_client
+    with client.websocket_connect("/v1/audio/speech/stream") as websocket:
+        _configure(websocket)
+        websocket.send_text(frame)
+        error = websocket.receive_json()
+        assert error["type"] == "error" and error["error"]["code"] == "invalid_json"
+        websocket.send_json({"type": "input_text.append", "text": "Hello world."})
+        assert websocket.receive_json()["type"] == "input_text.accepted"
+
+
+@pytest.mark.parametrize(("frame", "code"), [
+    ('{"type": "no.such.event\\ud83d"}', "unknown_event"),
+    ('{"type": "input_text.append", "text": "Hi \\ud83d"}', "invalid_event"),
+], ids=["echoed-in-the-error", "in-the-text"])
+def test_half_an_emoji_gets_a_plain_error_and_the_session_goes_on(live_client, monkeypatch, frame, code):
+    from starlette.websockets import WebSocket
+
+    original = WebSocket.send
+
+    async def send(self, message):
+        if "text" in message:
+            message["text"].encode("utf-8")  # as a real socket encodes it
+        return await original(self, message)
+
+    monkeypatch.setattr(WebSocket, "send", send)
+    client, _fake_router = live_client
+    with client.websocket_connect("/v1/audio/speech/stream") as websocket:
+        _configure(websocket)
+        websocket.send_text(frame)
+        error = websocket.receive_json()
+        assert error["type"] == "error" and error["error"]["code"] == code
+        assert "codec" not in error["error"]["message"]
+        websocket.send_json({"type": "input_text.append", "text": "Hello world."})
+        assert websocket.receive_json()["type"] == "input_text.accepted"
 
 
 def test_live_tts_streams_pcm_and_owns_generator_on_one_worker_thread(live_client):
@@ -886,6 +928,8 @@ class _ExampleClientSocket:
         self.sent.append(message)
         if message["type"] == "session.update":
             self.events.put_nowait({"type": "session.updated", "session": self._session(self.model_rate)})
+        elif message["type"] == "input_text.append":
+            self.events.put_nowait({"type": "input_text.accepted", "buffered_chars": 0})
         elif message["type"] == "input_text.commit":
             asyncio.get_running_loop().call_soon(self._answer)
 
@@ -926,7 +970,7 @@ async def test_live_tts_example_writes_the_wav_at_the_chosen_models_rate(
     monkeypatch.setattr(module, "connect", lambda *_args, **_kwargs: socket)
     monkeypatch.setattr(sys, "stdin", io.StringIO("Rate check.\n"))
     output = tmp_path / "live-reader.wav"
-    args = SimpleNamespace(url="http://localhost:8100", api_key="", model=model, voice="af_heart", speed=1.0,
+    args = SimpleNamespace(url="http://localhost:8100", token="", model=model, voice="af_heart", speed=1.0,
                            latency="natural", output=str(output), insecure=False)
 
     await asyncio.wait_for(module.run(args), timeout=10)
@@ -1437,26 +1481,25 @@ def test_session_update_is_refused_while_text_is_read_and_accepted_right_after_c
 
 
 def test_a_one_time_ticket_opens_the_live_stream_once(monkeypatch):
-    # A browser cannot set headers on a WebSocket: with OS_API_KEY set, Live asks POST /api/auth/ws-ticket
-    # for a fresh ticket for every connection and passes it as ?ticket=, never the key.
+    # A client that can't set headers on a WebSocket asks POST /api/auth/ws-ticket for a fresh ticket for every
+    # connection and passes it as ?ticket=.
     from starlette.websockets import WebSocketDisconnect
 
     import src.middleware as mw
 
-    monkeypatch.setattr(main_module.settings, "os_api_key", "s3cret")
     monkeypatch.setattr(main_module, "tts_router", _VoiceCheckingRouter())
     monkeypatch.setattr(main_module, "pronunciation_dict", _Pronunciation())
     monkeypatch.setattr(main_module.settings, "tts_live_enabled", True)
     mw.reset_security_state_for_tests()
     try:
         client = TestClient(app)
-        issued = client.post("/api/auth/ws-ticket", headers={"Authorization": "Bearer s3cret"})
+        issued = client.post("/api/auth/ws-ticket")
         assert issued.status_code == 200, issued.text
         ticket = issued.json()["ticket"]
-        with client.websocket_connect(f"/v1/audio/speech/stream?ticket={ticket}") as websocket:
+        with client.websocket_connect(f"/v1/audio/speech/stream?ticket={ticket}", headers={"Authorization": ""}) as websocket:
             assert websocket.receive_json()["type"] == "session.created"
         with pytest.raises(WebSocketDisconnect):
-            with client.websocket_connect(f"/v1/audio/speech/stream?ticket={ticket}") as websocket:
+            with client.websocket_connect(f"/v1/audio/speech/stream?ticket={ticket}", headers={"Authorization": ""}) as websocket:
                 websocket.receive_json()
     finally:
         mw.reset_security_state_for_tests()
@@ -1680,3 +1723,250 @@ def test_input_text_context_is_refused_once_text_is_accepted_and_taken_again_aft
     assert not_text["error"]["code"] == "invalid_event"
     assert too_late["error"]["code"] == "invalid_event" and "input_text.context" in too_late["error"]["message"]
     assert next_reply["type"] == "session.keepalive.ack", next_reply
+
+
+class _FailingPronunciation:
+    """A pronunciation step that fails for one word, as any bug inside the synthesis loop would."""
+
+    @staticmethod
+    def apply(text: str) -> str:
+        if "boom" in text:
+            raise RuntimeError("pronunciation step failed")
+        return text
+
+
+def _until(websocket, event_type: str, limit: int = 200) -> list[dict]:
+    events = []
+    for _ in range(limit):
+        event = websocket.receive_json()
+        events.append(event)
+        if event["type"] == "response.output_audio.delta":
+            websocket.send_json({"type": "playback.ack", "response_id": event["response_id"],
+                                 "sequence": event["sequence"]})
+        if event["type"] == event_type:
+            return events
+    raise AssertionError(f"no {event_type}: {[e['type'] for e in events]}")
+
+
+def test_a_sentence_that_fails_inside_the_session_is_reported_and_the_next_is_spoken(live_client, monkeypatch):
+    client, _router = live_client
+    monkeypatch.setattr(main_module, "pronunciation_dict", _FailingPronunciation())
+    with client.websocket_connect("/v1/audio/speech/stream") as websocket:
+        _configure(websocket)
+        websocket.send_json({"type": "input_text.append", "text": "This goes boom. "})
+        websocket.send_json({"type": "input_text.append", "text": "This one is fine. "})
+        websocket.send_json({"type": "input_text.commit"})
+        events = _until(websocket, "input_text.done")
+
+    types = [event["type"] if event["type"] != "error" else event["error"]["code"] for event in events]
+    assert "tts_error" in types and "input_text.skipped" in types, types
+    assert "response.output_audio.delta" in types[types.index("tts_error"):], types
+
+
+def test_the_place_is_free_after_a_session_whose_synthesis_loop_failed(live_client, monkeypatch):
+    from src.live_tts.server import LiveTTSSession
+
+    client, _router = live_client
+
+    async def broken(self):
+        raise RuntimeError("flow control broke")
+
+    monkeypatch.setattr(LiveTTSSession, "_wait_for_flow", broken)
+    with client.websocket_connect("/v1/audio/speech/stream") as websocket:
+        _configure(websocket)
+        websocket.send_json({"type": "input_text.append", "text": "Hello there. "})
+        websocket.send_json({"type": "input_text.commit"})
+        events = _until(websocket, "error")
+        assert events[-1]["error"]["code"] == "internal_error"
+        with pytest.raises(WebSocketDisconnect) as closed:
+            for _ in range(20):
+                websocket.receive_json()
+        assert closed.value.code == 1011
+
+    with client.websocket_connect("/v1/audio/speech/stream") as second:
+        assert second.receive_json()["type"] == "session.created"
+
+
+def test_an_append_longer_than_the_buffer_is_refused_as_too_large_not_retried(live_client, monkeypatch):
+    client, _router = live_client
+    monkeypatch.setattr(main_module.settings, "tts_live_max_buffer_chars", 100)
+    with client.websocket_connect("/v1/audio/speech/stream") as websocket:
+        _configure(websocket)
+        websocket.send_json({"type": "input_text.append", "text": "word " * 30})
+        error = websocket.receive_json()
+
+    assert error["error"]["code"] == "invalid_event"
+    assert "at most TTS_LIVE_MAX_BUFFER_CHARS (100)" in error["error"]["message"]
+
+
+def test_an_open_session_keeps_its_worker_model_counted_as_in_use():
+    from src.live_tts.server import LiveTTSSession
+    from src.tts.external import ExternalTTSBackend
+    from src.tts.router import _RequestUsage
+
+    worker = object.__new__(ExternalTTSBackend)
+    usage = _RequestUsage()
+    router = SimpleNamespace(
+        get_backend=lambda model: worker if model.startswith("qwen3/") else object(),
+        _request_usage=lambda: usage,
+    )
+    session = LiveTTSSession(MagicMock(), tts_router=router, pronunciation_dict=_Pronunciation(),
+                             settings=main_module.settings)
+    session.model = "qwen3/0.6b-custom-voice"
+
+    session._hold_model()
+    held = router._request_usage().pending()
+    session.model = "kokoro"
+    session._hold_model()  # an in-process model reloads on its next synthesis: nothing to hold
+    after_switch = router._request_usage().pending()
+    session.release_model()
+
+    assert held == {"qwen3/0.6b-custom-voice"}
+    assert after_switch == set()
+
+
+class _BufferedExampleSocket(_ExampleClientSocket):
+    """As _ExampleClientSocket, with a small input buffer that empties a moment after each append, reported by
+    session.status. An append past it is refused with buffer_overflow, and so is the first one (as if the buffer
+    had filled since the client's last status)."""
+
+    def __init__(self, *, limit: int, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.limit = limit
+        self.buffered = 0
+        self.refused = 0
+        self.accepted: list[str] = []
+        created = self.events.get_nowait()
+        created["session"]["limits"] = {"max_buffer_chars": limit}
+        self.events.put_nowait(created)
+
+    async def send(self, raw: str) -> None:
+        message = json.loads(raw)
+        if message["type"] != "input_text.append":
+            await super().send(raw)
+            return
+        self.sent.append(message)
+        if self.buffered + len(message["text"]) > self.limit or not self.refused:
+            self.refused += 1
+            self.events.put_nowait({"type": "error", "error": {"code": "buffer_overflow", "message": "full"}})
+            asyncio.get_running_loop().call_later(0.01, self._drain)
+            return
+        self.buffered += len(message["text"])
+        self.accepted.append(message["text"])
+        self.events.put_nowait({"type": "input_text.accepted", "buffered_chars": self.buffered})
+        asyncio.get_running_loop().call_later(0.01, self._drain)
+
+    def _drain(self) -> None:
+        self.buffered = 0
+        self.events.put_nowait({"type": "session.status", "buffered_chars": 0})
+
+
+async def test_live_tts_example_sends_text_longer_than_the_servers_buffer(monkeypatch, tmp_path):
+    import io
+    import sys
+    import wave
+
+    spec = importlib.util.spec_from_file_location("live_tts_client", "examples/live_tts_client.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    socket = _BufferedExampleSocket(limit=120, created_rate=24000, model_rate=24000, samples=2400)
+    monkeypatch.setattr(module, "connect", lambda *_args, **_kwargs: socket)
+    text = "".join(f"Line {n} of a text longer than the buffer holds.\n" for n in range(40)) + "x" * 300 + "\n"
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+    output = tmp_path / "live-reader.wav"
+    args = SimpleNamespace(url="http://localhost:8100", token="", model="kokoro", voice="af_heart", speed=1.0,
+                           latency="natural", output=str(output), insecure=False)
+
+    await asyncio.wait_for(module.run(args), timeout=10)
+
+    assert socket.refused  # it waited for room at least once
+    assert "".join(socket.accepted) == text  # every piece arrived, in order, once
+    assert max(map(len, socket.accepted)) <= 120
+    with wave.open(str(output), "rb") as wav:
+        assert wav.getnframes() == 2400
+
+
+class _SlowChunks(_ThreadBoundChunks):
+    """One chunk after a pause long enough that the client has gone when the worker finishes."""
+
+    def __next__(self):
+        if not self.sent:
+            time.sleep(0.4)
+        return super().__next__()
+
+
+class _SlowRouter(_FakeRouter):
+    def synthesize(self, **kwargs):
+        self.calls.append(("create", threading.get_ident()))
+        self.requests.append(kwargs)
+        return _SlowChunks(self.calls, self.samples)
+
+
+def test_a_socket_closed_while_its_worker_still_speaks_frees_the_slot_once_the_worker_ends(live_client, monkeypatch):
+    """The test client cancels the handler right after the close, as a server does on shutdown: the slot used to stay
+    held (draining) for good when the cancel came while the session was waiting for its worker."""
+    client, _router = live_client
+    monkeypatch.setattr(main_module, "tts_router", _SlowRouter())
+    with client.websocket_connect("/v1/audio/speech/stream") as websocket:
+        _configure(websocket)
+        websocket.send_json({"type": "input_text.append", "text": "Hello there. "})
+        websocket.send_json({"type": "input_text.commit"})
+        while websocket.receive_json()["type"] != "input_text.accepted":
+            pass
+    deadline = time.monotonic() + 5
+    while _admission.active() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not _admission.active(), "the slot is free once the worker has ended"
+    with client.websocket_connect("/v1/audio/speech/stream") as second:
+        assert second.receive_json()["type"] == "session.created"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("worker_running", [False, True])
+async def test_a_handler_cancelled_during_shutdown_still_frees_the_slot(monkeypatch, worker_running):
+    import concurrent.futures
+
+    from src.live_tts import server as live_server
+
+    worker: concurrent.futures.Future = concurrent.futures.Future()
+    if not worker_running:
+        worker.set_result(None)
+    shutting_down = asyncio.Event()
+    released: list[bool] = []
+
+    class Session:
+        worker_job = worker
+
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        async def run(self) -> None:
+            raise WebSocketDisconnect(1000)
+
+        async def shutdown(self) -> bool:
+            shutting_down.set()
+            await asyncio.Event().wait()
+            return True
+
+        def release_model(self) -> None:
+            released.append(True)
+
+    class Socket:
+        async def accept(self) -> None:
+            return None
+
+    monkeypatch.setattr(live_server, "LiveTTSSession", Session)
+    handler = asyncio.create_task(live_tts_endpoint(
+        Socket(), tts_router=None, pronunciation_dict=None, settings=SimpleNamespace(tts_live_max_connections=1)))
+    await shutting_down.wait()
+    handler.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await handler
+    assert released == [True], "the model hold is let go"
+    if worker_running:
+        assert _admission.active(), "the slot drains while the worker still runs"
+        threading.Thread(target=worker.set_result, args=(None,)).start()
+        deadline = time.monotonic() + 5
+        while _admission.active() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+    assert not _admission.active()

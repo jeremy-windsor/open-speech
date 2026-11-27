@@ -30,7 +30,6 @@ import * as router from '../../core/router.js';
 import * as models from '../../core/models.js';
 import * as audio from '../../core/audio.js';
 import { request, explain } from '../../core/api.js';
-import * as auth from '../../core/auth.js';
 import * as perf from '../../core/perf.js';
 import * as prefs from '../../core/prefs.js';
 import { KEYS, readJson, writeJson } from '../../core/storage.js';
@@ -45,6 +44,7 @@ import * as theme from '../../core/theme.js';
 import { listNamed, withModel } from '../../core/voices.js';
 import { bindMenuButton } from '../../components/menu.js';
 import { bindAskButton, openAskAi } from '../../components/ask-ai.js';
+import { checkRelease } from '../../shell/view-host.js';
 import { createEditor, checkInput } from './editor.js';
 import { createInspector, renderBanner, errorBanner, realizationFor } from './inspector.js';
 import * as presets from './presets.js';
@@ -238,6 +238,7 @@ function init(root) {
         return ctx.live;
       } catch (error) {
         if (globalThis.console) globalThis.console.error(error);
+        checkRelease().catch(() => {});
         render(el.liveSlot, html`<div class="empty sp-live-missing">${icon('alert', { className: 'ico empty__icon' })}<h2 class="empty__title">Live isn't available</h2><p class="empty__text">This page couldn't load Live mode. Reload the page, or use Generate.</p></div>`);
         return null;
       } finally {
@@ -390,8 +391,8 @@ function init(root) {
     if (!st.models.fetchedAt) {
       if (!st.models.error) return { reason: 'Loading models…' };
       // The shell's connection banner says how to fix a refused key; the hint only names it.
-      if (st.connection.state === 'unauthorized') return { reason: 'API key needed.' };
-      if (st.connection.state === 'locked') return { reason: 'Too many wrong API keys.' };
+      if (st.connection.state === 'unauthorized') return { reason: 'Signed out.' };
+      if (st.connection.state === 'locked') return { reason: 'Too many failed sign-ins.' };
       return { reason: "The models didn't load." };
     }
     if (!models.ttsModels(st.models.list).length) return { reason: 'No speech model is available.' };
@@ -1461,7 +1462,7 @@ function init(root) {
     const spec = CODE[kind];
     if (!spec) return;
     const request_ = req || snapshot(editor.value().trim() || SAMPLE_TEXT).req;
-    const code = spec.fn(request_, { origin: globalThis.location ? location.origin : '', hasKey: auth.hasKey() });
+    const code = spec.fn(request_, { origin: globalThis.location ? location.origin : '', hasKey: true });
     const ok = await copyText(code);
     toast(ok ? `Copied the request as ${spec.label}` : "Couldn't copy to the clipboard", { kind: ok ? 'success' : 'error' });
   }
@@ -1706,7 +1707,7 @@ function init(root) {
       if (!ctx.setupStarted) {
         maybeStartSetup();
       } else if (nav && nav.reason === 'auth') {
-        // A new API key: reload what the server refused, keeping the listener's picks (AU-09).
+        // A sign-in: reload what the server refused, keeping the listener's picks (AU-09).
         inspector.invalidate();
         const s = inspector.state();
         if (s.model && (!inspector.ready() || s.error)) inspector.selectModel(s.model);

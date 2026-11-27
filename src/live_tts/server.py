@@ -6,7 +6,7 @@ import asyncio
 import base64
 import concurrent.futures
 import contextlib
-import json
+import contextvars
 import logging
 import threading
 import time
@@ -20,9 +20,11 @@ from fastapi import WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
 from src.audio.postprocessing import StreamingEdgeTrimmer
+from src.auth.core import ModelNotAvailableError
 from src.live_tts.segmenter import LiveTextSegmenter, TextSegment, split_sentences
-from src.tts.external import ExternalProviderError
+from src.tts.external import ExternalProviderError, ExternalTTSBackend, synthesis_cancel
 from src.tts.pipeline import float32_to_int16
+from src.utils.text import InvalidJSONError, parse_json, repair_surrogates_in
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +130,8 @@ def _synthesize_worker(
     audio stream with continuing sequence numbers.
     """
     pieces = [text] if isinstance(text, str) else list(text)
+    # This thread's own context: a Stop also ends a wait for a busy worker.
+    synthesis_cancel.set(cancel_event)
     chunks = None
     sequence = 0
     frame_samples = max(1, int(sample_rate * frame_ms / 1000))
@@ -263,6 +267,8 @@ class LiveTTSSession:
         self._idle_task: asyncio.Task | None = None
         self._status_task: asyncio.Task | None = None
         self._worker_future: asyncio.Future | None = None
+        # The backend worker's own future, which ends with its thread whether or not the event loop still runs.
+        self._worker_job: concurrent.futures.Future | None = None
         self._worker_cancel = threading.Event()
         self._flow_changed = asyncio.Event()
         self._playback: dict[str, PlaybackTracker] = {}
@@ -276,6 +282,9 @@ class LiveTTSSession:
         self._disconnected = False
         self._last_status_payload: tuple[int, int, float] | None = None
         self._last_status_sent_at = 0.0
+        # While the session is open its isolated worker's model counts as in use, so idle eviction (OS_MODEL_TTL)
+        # doesn't unload it during a pause; an in-process model is loaded again by its next synthesis anyway.
+        self._model_hold = contextlib.ExitStack()
 
     def _new_segmenter(self) -> LiveTextSegmenter:
         if self.latency_mode == "natural":
@@ -301,8 +310,26 @@ class LiveTTSSession:
             max_words=max_words,
         )
 
+    def _hold_model(self) -> None:
+        """Count the session's model as in use (an isolated worker's), in place of the one held before."""
+        self._model_hold.close()
+        request_usage = getattr(self.tts_router, "_request_usage", None)
+        get_backend = getattr(self.tts_router, "get_backend", None)
+        if not callable(request_usage) or not callable(get_backend):
+            return
+        try:
+            backend = get_backend(self.model)
+        except (ValueError, ExternalProviderError):
+            return
+        if isinstance(backend, ExternalTTSBackend):
+            self._model_hold.enter_context(request_usage().track(self.model))
+
+    def release_model(self) -> None:
+        self._model_hold.close()
+
     async def resolve_model_limits(self) -> None:
         """Read the model's rate and input limit off the event loop, as session.update does."""
+        await asyncio.to_thread(self._hold_model)
         self.sample_rate = await asyncio.to_thread(self._sample_rate_for, self.model)
         self.max_input_chars = await asyncio.to_thread(self._max_input_chars_for, self.model)
         self._segmenter = self._new_segmenter()
@@ -357,7 +384,11 @@ class LiveTTSSession:
             return False
         try:
             async with self._send_lock:
-                await self.ws.send_json(event)
+                try:
+                    await self.ws.send_json(event)
+                except UnicodeEncodeError:
+                    # Half an emoji echoed from the client: send the event with whole characters.
+                    await self.ws.send_json(repair_surrogates_in(event))
             return True
         except Exception:
             self._disconnected = True
@@ -429,9 +460,9 @@ class LiveTTSSession:
                 await self._send_error("Events must be JSON text frames, not binary", "invalid_event")
                 continue
             try:
-                data = json.loads(raw)
-            except json.JSONDecodeError:
-                await self._send_error("Invalid JSON", "invalid_json")
+                data = parse_json(raw)
+            except InvalidJSONError as exc:
+                await self._send_error(str(exc), "invalid_json")
                 continue
             if not isinstance(data, dict) or not isinstance(data.get("type"), str):
                 await self._send_error(
@@ -444,8 +475,8 @@ class LiveTTSSession:
             await self._handle_event(data)
 
     @property
-    def worker_future(self) -> asyncio.Future | None:
-        return self._worker_future
+    def worker_job(self) -> concurrent.futures.Future | None:
+        return self._worker_job
 
     async def shutdown(self) -> bool:
         """Stop session tasks within a bounded wait.
@@ -484,6 +515,8 @@ class LiveTTSSession:
                 logger.error("Live TTS synthesis task exceeded the shutdown deadline")
                 self._synthesis_task.cancel()
                 await asyncio.gather(self._synthesis_task, return_exceptions=True)
+            except Exception:
+                logger.exception("Live TTS synthesis task failed")
         worker_future = self._worker_future
         if worker_future and not worker_future.done():
             remaining = max(0, deadline - loop.time())
@@ -519,6 +552,12 @@ class LiveTTSSession:
             return
         try:
             await handler(data)
+        except UnicodeEncodeError:  # text holding a lone surrogate: Python's own message names its codec
+            await self._send_error(
+                "The event holds half of a UTF-16 pair (such as half an emoji); send whole characters", "invalid_event"
+            )
+        except ModelNotAvailableError as exc:
+            await self._send_error(str(exc), exc.code)
         except (TypeError, ValueError, ExternalProviderError) as exc:
             await self._send_error(str(exc), "invalid_event")
 
@@ -564,6 +603,10 @@ class LiveTTSSession:
 
         from src.voice_identities import resolve_named_voice
 
+        # Here, on the session's own task, the account is known: a member's model must already be on the server.
+        check_model = getattr(self.tts_router, "check_model", None)
+        if callable(check_model):
+            await asyncio.to_thread(check_model, model.strip())
         try:
             voice, voice_library_ref = await asyncio.to_thread(
                 resolve_named_voice, model.strip(), voice.strip(), voice_library_ref
@@ -625,6 +668,7 @@ class LiveTTSSession:
         self.reference_audio = reference_audio
         self.clone_transcript = clone_transcript
         self.latency_mode = latency_mode
+        await asyncio.to_thread(self._hold_model)
         self.sample_rate = await asyncio.to_thread(self._sample_rate_for, self.model)
         self.max_input_chars = await asyncio.to_thread(self._max_input_chars_for, self.model)
         self._segmenter = self._new_segmenter()
@@ -635,8 +679,13 @@ class LiveTTSSession:
         if not isinstance(text, str) or not text:
             raise ValueError("input_text.append requires non-empty text")
         encoded_length = len(text.encode("utf-8"))
-        if encoded_length > self.settings.tts_live_max_buffer_chars * 4:
-            raise ValueError("One input_text.append event is too large")
+        if encoded_length > self.settings.tts_live_max_buffer_chars * 4 or (
+            len(text) > self.settings.tts_live_max_buffer_chars
+        ):
+            raise ValueError(
+                "One input_text.append event is too large: send at most TTS_LIVE_MAX_BUFFER_CHARS "
+                f"({self.settings.tts_live_max_buffer_chars}) characters at a time"
+            )
         if self._buffered_input_chars + len(text) > self.settings.tts_live_max_buffer_chars:
             await self._send_error(
                 "Live TTS input buffer is full; wait for session.status before retrying",
@@ -820,6 +869,19 @@ class LiveTTSSession:
             return
 
     async def _synthesis_loop(self) -> None:
+        try:
+            await self._speak_segments()
+        except Exception:
+            logger.exception("Live TTS synthesis loop failed")
+            self._closing = True
+            self._worker_cancel.set()
+            self._flow_changed.set()
+            await self._send_error("Live TTS session failed", "internal_error")
+            if not self._disconnected:
+                with contextlib.suppress(Exception):
+                    await self.ws.close(code=1011, reason="Live TTS session failed")
+
+    async def _speak_segments(self) -> None:
         while True:
             item = await self._segment_queue.get()
             if item is None:
@@ -840,25 +902,69 @@ class LiveTTSSession:
                     }
                 )
                 continue
-            # What is spoken is what the dictionary leaves: a segment whose every word it removes has nothing to
-            # say, and the GPU workers and Pocket-TTS refuse an empty text.
-            spoken_pieces = (
-                [piece for piece in self._fit_input_limit(self.pronunciation_dict.apply(segment.text)) if piece.strip()]
-                if segment.text
-                else []
-            )
-            if not spoken_pieces:
-                await self._send(
-                    {
-                        "type": "input_text.skipped",
-                        "source_start": segment.source_start,
-                        "source_end": segment.source_end,
-                        "generation": generation,
-                    }
+            try:
+                # What is spoken is what the dictionary leaves: a segment whose every word it removes has nothing
+                # to say, and the GPU workers and Pocket-TTS refuse an empty text.
+                spoken_pieces = (
+                    [
+                        piece for piece in self._fit_input_limit(self.pronunciation_dict.apply(segment.text))
+                        if piece.strip()
+                    ]
+                    if segment.text
+                    else []
                 )
-                continue
-            await self._synthesize_segment(generation, segment, spoken_pieces)
+                if not spoken_pieces:
+                    await self._send_skipped(generation, segment)
+                    continue
+                await self._synthesize_segment(generation, segment, spoken_pieces)
+            except Exception:
+                logger.exception("Live TTS could not speak a segment")
+                await self._segment_failed(generation, segment)
             await self._send_status()
+
+    async def _send_skipped(self, generation: int, segment: TextSegment) -> None:
+        await self._send(
+            {
+                "type": "input_text.skipped",
+                "source_start": segment.source_start,
+                "source_end": segment.source_end,
+                "generation": generation,
+            }
+        )
+
+    async def _segment_failed(self, generation: int, segment: TextSegment) -> None:
+        """A segment that failed outside the backend (whose errors _synthesize_segment reports itself): the client
+        gets a tts_error and the segment's end (response.done failed, or input_text.skipped before its response
+        started), and the next segment is spoken."""
+        response_id = self._active_response_id
+        self._worker_cancel.set()
+        worker_future = self._worker_future
+        if worker_future is not None:
+            await asyncio.gather(asyncio.shield(worker_future), return_exceptions=True)
+        self._active_response_id = None
+        self._worker_future = None
+        if response_id:
+            self._playback.pop(response_id, None)
+        if generation != self._generation or self._disconnected:
+            return
+        await self._send_error("Live TTS could not speak this text", "tts_error", response_id=response_id)
+        if generation != self._generation:
+            return  # cancelled meanwhile: response.cancelled has ended it
+        if response_id is None:
+            await self._send_skipped(generation, segment)
+            return
+        await self._send(
+            {
+                "type": "response.done",
+                "response": {
+                    "id": response_id,
+                    "status": "failed",
+                    "generation": generation,
+                    "source_start": segment.source_start,
+                    "source_end": segment.source_end,
+                },
+            }
+        )
 
     async def _synthesize_segment(self, generation: int, segment: TextSegment, spoken_pieces: list[str]) -> None:
         response_id = _id("resp")
@@ -882,8 +988,9 @@ class LiveTTSSession:
 
         loop = asyncio.get_running_loop()
         output_queue: asyncio.Queue[tuple[Any, ...]] = asyncio.Queue()
-        self._worker_future = loop.run_in_executor(
-            _live_executor,
+        # With the session's context: the worker's synthesis is checked for the account as a request's is.
+        self._worker_job = _live_executor.submit(
+            contextvars.copy_context().run,
             lambda: _synthesize_worker(
                 loop=loop,
                 output_queue=output_queue,
@@ -902,6 +1009,7 @@ class LiveTTSSession:
                 trim_silence=bool(getattr(self.settings, "tts_trim_silence", True)),
             ),
         )
+        self._worker_future = asyncio.wrap_future(self._worker_job, loop=loop)
 
         status = "completed"
         first_delta = True
@@ -1141,17 +1249,23 @@ async def live_tts_endpoint(
                 await websocket.close(code=1011, reason="Live TTS session failed")
     finally:
         _admission.mark_draining(token)
-        worker_finished = True
-        if session is not None:
-            worker_finished = await session.shutdown()
-        if worker_finished:
-            _admission.release(token)
-        elif session is not None and session.worker_future is not None:
-            # This callback needs the application loop, but failure to run it is
-            # relevant only while that same loop and process are shutting down.
-            session.worker_future.add_done_callback(lambda _future: _admission.release(token))
-        else:
-            _admission.release(token)
+        try:
+            if session is not None:
+                try:
+                    await session.shutdown()
+                except Exception:
+                    logger.exception("Live TTS session shutdown failed")
+        finally:
+            # Also when the handler is cancelled while it waits for the session to stop: the slot is freed now, or
+            # when the backend worker ends.
+            if session is not None:
+                session.release_model()
+            worker = session.worker_job if session is not None else None
+            if worker is None or worker.done():
+                _admission.release(token)
+            else:
+                # Runs in the worker's thread when it ends, also after the event loop has stopped.
+                worker.add_done_callback(lambda _future: _admission.release(token))
 
 
 def reset_live_tts_state_for_tests() -> None:

@@ -3,9 +3,10 @@
  * Composer (WAV renders mixed into one track). #st-sub, a segmented control, switches between the two with
  * router.navigate(…, {focus: 'keep'}); a conversation has its own route, studio/conversations/<id>.
  *
- * Data (GS-12): the first show() loads the conversations, the presets (the turn preset select, ST-10) and the
- * past mixes together; a later show reloads a list that is older than 30 s, or after 'voices:changed' (presets)
- * or 'auth:changed' fired while the view was hidden. Loads use request tokens.
+ * Data (GS-12): the first show() loads the conversations, the presets (the turn preset select, ST-10), the past
+ * mixes and the recordings (the Composer's sources) together; a later show reloads a list that is older than 30 s,
+ * or after 'voices:changed' (presets, recordings) or 'auth:changed' fired while the view was hidden. Loads use
+ * request tokens.
  *
  * Screenshot states (?shot=…): conv-menu, turn-menu, rendering, conflict, reorder-error, add-error, not-found,
  * load-error, presets-error, playing (conversations); tracks, mix-error, mix-result, mix-playing, past-playing,
@@ -15,18 +16,17 @@
 import { actions as bindActions } from '../../core/dom.js';
 import { on as onEvent } from '../../core/store.js';
 import { navigate } from '../../core/router.js';
-import * as api from '../../core/api.js';
 import { ApiError } from '../../core/api.js';
 import * as voices from '../../core/voices.js';
 import { toast } from '../../core/toast.js';
 import { openConnectionSettings } from '../../shell/status-chip.js';
 import { refreshAvailability } from '../../components/ask-ai.js';
-import { createLists, clearBanner, focusElement } from './shared.js';
+import { createLists, clearBanner, focusElement, loadPages } from './shared.js';
 import { createConversations, convPath } from './conversations.js';
 import { createComposer } from './composer.js';
 
 const SUBS = ['conversations', 'composer'];
-const LISTS = ['conversations', 'presets', 'mixes'];
+const LISTS = ['conversations', 'presets', 'mixes', 'recordings'];
 
 export default {
   id: 'studio',
@@ -57,9 +57,10 @@ export function createStudioView(root) {
   const offs = [];
 
   const store = createLists({
-    conversations: async () => (await api.get('/api/conversations?limit=100&offset=0', { accept: 'json' }))?.items || [],
+    conversations: () => loadPages('/api/conversations'),
     presets: async () => (await voices.listPresets()).presets,
-    mixes: async () => (await api.get('/api/composer/renders?limit=50&offset=0', { accept: 'json' }))?.items || [],
+    mixes: () => loadPages('/api/composer/renders'),
+    recordings: () => voices.listRecordings(),
   }, (name) => onListChange(name));
   const { lists } = store;
 
@@ -82,6 +83,8 @@ export function createStudioView(root) {
       conversations.renderPresets();
     } else if (name === 'mixes') {
       composer.renderMixes();
+      composer.renderSources();
+    } else if (name === 'recordings') {
       composer.renderSources();
     }
   }
@@ -179,9 +182,12 @@ export function createStudioView(root) {
 
   // Presets changed elsewhere (Voices, Speak): the turn preset select follows (ST-10).
   offs.push(onEvent('voices:changed', (detail) => {
-    if (detail && detail.what && detail.what !== 'presets') return;
-    if (shown) store.load('presets');
-    else dirty.add('presets');
+    const what = detail && detail.what;
+    for (const name of ['presets', 'recordings']) {
+      if (what && what !== name) continue;
+      if (shown) store.load(name);
+      else dirty.add(name);
+    }
   }));
   offs.push(onEvent('auth:changed', () => {
     if (!shown) for (const name of LISTS) dirty.add(name);

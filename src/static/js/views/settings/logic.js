@@ -48,41 +48,10 @@ export function readingSummary(reading, { desktop = false } = {}) {
   return [FACE_WORDS[r.face] || FACE_WORDS.serif, `${READING_SIZES[step]} px`, MEASURE_WORDS[r.measure] || MEASURE_WORDS.medium, PAPER_WORDS[r.paper] || PAPER_WORDS.auto].join(' · ');
 }
 
-/** What #se-key-status says after Test (or a save). */
-export const KEY_COPY = Object.freeze({
-  accepted: 'Connected. The server accepted the key.',
-  open: "This server doesn't require a key.",
-  refused: "The server didn't accept the key.",
-  needed: 'This server needs an API key.',
-  unsendable: "The key can't be sent: it contains a character such as a curly quote.",
-  offline: "Can't reach the server.",
-  retrying: 'Trying the key again…',
-});
-
-/**
- * PURE: the status line for the answer to GET /api/models.
- * @param {{ok: boolean, error?: object, hasKey: boolean, sendable?: boolean}} outcome
- * @returns {{text: string, tone: ''|'ok'|'error', kind: 'accepted'|'open'|'unsendable'|'locked'|'refused'|'needed'|'offline'|'error'}}
- *   `kind` says which answer it is (the line follows later connection changes by it)
- */
-export function keyCheckMessage({ ok, error = null, hasKey = false, sendable = true } = {}) {
-  if (ok) return hasKey ? { text: KEY_COPY.accepted, tone: 'ok', kind: 'accepted' } : { text: KEY_COPY.open, tone: 'ok', kind: 'open' };
-  const e = error || {};
-  if (hasKey && !sendable) return { text: KEY_COPY.unsendable, tone: 'error', kind: 'unsendable' };
-  if (e.kind === 'locked') {
-    const wait = Number.isFinite(e.retryAfter) && e.retryAfter !== null ? `${e.retryAfter} s` : 'a while';
-    return { text: `Locked out for ${wait} after too many wrong keys.`, tone: 'error', kind: 'locked' };
-  }
-  if (e.kind === 'auth' || e.status === 401) return hasKey ? { text: KEY_COPY.refused, tone: 'error', kind: 'refused' } : { text: KEY_COPY.needed, tone: 'error', kind: 'needed' };
-  if (e.kind === 'network' || e.kind === 'timeout') return { text: KEY_COPY.offline, tone: 'error', kind: 'offline' };
-  const detail = String(e.message || '').trim();
-  return { text: `The server answered with an error${detail ? `: ${detail.replace(/\.$/, '')}` : ''}.`, tone: 'error', kind: 'error' };
-}
-
 /** The connection state in words (the status sheet uses the same words). */
 export const STATE_WORDS = Object.freeze({
-  connecting: 'Connecting…', online: 'Connected', offline: "Can't reach the server", unauthorized: 'API key needed', locked: 'Locked out',
+  connecting: 'Connecting…', online: 'Connected', offline: "Can't reach the server", unauthorized: 'Signed out', locked: 'Locked out',
 });
 
 /** The in-page sections, in order (their h2 ids are se-<name>-title). */
-export const SECTIONS = Object.freeze(['appearance', 'playback', 'connection', 'server', 'assistant', 'history', 'shortcuts', 'developer', 'about']);
+export const SECTIONS = Object.freeze(['appearance', 'playback', 'account', 'users', 'server', 'assistant', 'history', 'shortcuts', 'developer', 'about']);

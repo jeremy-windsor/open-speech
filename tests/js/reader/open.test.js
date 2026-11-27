@@ -4,6 +4,7 @@ import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readerEnv, makeDoc, progressAt, readerRoutes, $, textOf, settle, go, json, load } from './helpers.js';
 import { delay, FakeMutationObserver, FakeResizeObserver } from '../harness/fakes.js';
+import { loadHtml } from '../harness/env.js';
 
 let ctx;
 afterEach(() => ctx?.env.restore());
@@ -104,28 +105,26 @@ describe('views/reader/open', () => {
     assert.equal(docGets().length, 2);
   });
 
-  it('[RE-60] a refused API key says "API key needed" with Open Settings, not a Retry that cannot work', async () => {
+  it('[RE-60] a refused sign-in says "Signed out" with Open Settings, not a Retry that cannot work', async () => {
     let refuse = true;
     const docs = [makeDoc()];
     const base = readerRoutes(docs)['GET /v1/reader/documents/:id'];
-    ctx = await readerEnv({ docs, routes: { 'GET /v1/reader/documents/:id': (req) => (refuse ? json(401, { detail: 'Invalid API key' }) : base(req)) } });
+    ctx = await readerEnv({ docs, routes: { 'GET /v1/reader/documents/:id': (req) => (refuse ? json(401, { error: { message: 'Sign in to continue.', code: 'login_required' } }) : base(req)) } });
     await go(ctx, 'reader/alice', 50);
     const banner = $('rd-open-error');
     assert.equal(banner.hidden, false);
-    assert.equal(textOf(banner.querySelector('.banner__title')), 'API key needed');
-    assert.equal(textOf(banner.querySelector('.banner__msg')), 'This document opens once the server accepts the key.',
+    assert.equal(textOf(banner.querySelector('.banner__title')), 'Signed out');
+    assert.equal(textOf(banner.querySelector('.banner__msg')), 'This document opens once you sign in.',
       'the connection banner says why; this one never repeats it');
     const buttons = Array.from(banner.querySelectorAll('button')).map((b) => [b.getAttribute('data-action'), textOf(b)]);
-    assert.deepEqual(buttons, [['open-settings', 'Open Settings']], 'no Retry: the key is refused locally until it changes');
+    assert.deepEqual(buttons, [['open-settings', 'Open Settings']], 'no Retry: it is refused until you sign in');
     assert.equal(banner.querySelector('details'), null, "the connection banner carries the details");
     assert.equal($('rd-layout').hidden, true);
     ctx.env.click(banner.querySelector('[data-action="open-settings"]'));
     await settle(ctx.env, 50);
     assert.equal(location.hash, '#settings');
-    // With a working key the document opens again on the way back.
+    // Signed in again, the document opens on the way back.
     refuse = false;
-    const auth = await load('core/auth.js');
-    auth.setKey('a-new-key');
     await settle(ctx.env, 50);
     history.back();
     await settle(ctx.env, 100);
@@ -134,21 +133,21 @@ describe('views/reader/open', () => {
     assert.equal(textOf($('rd-doc-title')), "Alice's Adventures in Wonderland");
   });
 
-  it('[RE-60] a lockout after too many wrong keys is also "API key needed" with Open Settings; the countdown stays in the connection banner', async () => {
+  it('[RE-60] a lockout after too many failed sign-ins is also "Signed out" with Open Settings; the countdown stays in the connection banner', async () => {
     ctx = await readerEnv({
-      routes: { 'GET /v1/reader/documents/:id': () => json(429, { error: { message: 'Too many failed API key attempts' } }, { 'Retry-After': '30' }) },
+      routes: { 'GET /v1/reader/documents/:id': () => json(429, { error: { message: 'Too many failed sign-ins or tokens from this address. Try again later.', code: 'auth_locked' } }, { 'Retry-After': '30' }) },
     });
     await go(ctx, 'reader/alice', 50);
     const store = await load('core/store.js');
     assert.equal(store.app.get().connection.state, 'locked', 'the shell shows the lockout and its countdown');
     const banner = $('rd-open-error');
     assert.equal(banner.hidden, false);
-    assert.equal(textOf(banner.querySelector('.banner__title')), 'API key needed');
-    assert.equal(textOf(banner.querySelector('.banner__msg')), 'This document opens once the server accepts the key.');
+    assert.equal(textOf(banner.querySelector('.banner__title')), 'Signed out');
+    assert.equal(textOf(banner.querySelector('.banner__msg')), 'This document opens once you sign in.');
     const buttons = Array.from(banner.querySelectorAll('button')).map((b) => [b.getAttribute('data-action'), textOf(b)]);
     assert.deepEqual(buttons, [['open-settings', 'Open Settings']]);
     assert.equal(banner.querySelector('details'), null);
-    assert.equal(location.hash, '#reader/alice', 'the route stays, so the document opens once the key is accepted');
+    assert.equal(location.hash, '#reader/alice', 'the route stays, so the document opens once the server accepts requests again');
   });
 
   it('[RE-59] the document request does not wait for the engine module: on a cold deep link both load side by side', async () => {
@@ -482,5 +481,15 @@ describe('views/reader/open', () => {
     const player = await load('views/reader/player.js');
     await viewHost.loadPartial(player.PARTIAL);
     assert.equal(partials().filter((n) => n === 'reader-player.html').length, 1);
+  });
+
+  it('a playback module that fails to load after a server upgrade raises the Reload banner', async () => {
+    const doc = loadHtml('src/static/index.html');
+    doc.querySelector('script[src="/static/js/main.js"]').setAttribute('src', '/static/v/old1/js/main.js');
+    ctx = await readerEnv({ document: doc, hash: '#reader/alice', loadEngine: () => Promise.reject(new TypeError('Failed to fetch dynamically imported module')) });
+    await settle(ctx.env, 50);
+    assert.equal(ctx.env.fetch.callsTo('HEAD /static/v/old1/js/main.js').length, 1);
+    assert.equal(document.getElementById('app-conn-banner').getAttribute('data-state'), 'updated');
+    assert.match(document.getElementById('app-conn-banner').textContent, /A new version of Open Speech is available\./);
   });
 });

@@ -25,7 +25,6 @@ export type StreamTranscribeOptions = {
 type ClientOptions = {
   baseUrl?: string;
   apiKey?: string;
-  secure?: boolean;
 };
 
 type RealtimeCallback = (event: any) => void;
@@ -41,10 +40,11 @@ function toWsUrl(baseUrl: string, path: string): string {
 
 // The close codes with which the server refuses a socket: it accepts it and closes it at once,
 // before any event, so the code and reason reach the client (README, "Refused WebSockets").
-// 4001: a missing or wrong API key or ticket; 1008: an Origin not allowed (on /v1/audio/stream
-// also a sample_rate it can't take); 4004: the feature is turned off. A reconnect gets the same
-// answer, so none of them is retried.
-export const REFUSAL_CLOSE_CODES: ReadonlySet<number> = new Set([1008, 4001, 4004]);
+// 4001: not signed in, or a wrong, revoked or expired API token or ticket; 1008: an Origin not allowed (on /v1/audio/stream
+// also a sample_rate it can't take); 4004: the feature is turned off; 1009: an audio frame of more than 10 s, and
+// 4008: nothing sent for OS_STREAM_IDLE_TIMEOUT_S, on /v1/audio/stream. A reconnect gets the same answer, so none
+// of them is retried.
+export const REFUSAL_CLOSE_CODES: ReadonlySet<number> = new Set([1008, 1009, 4001, 4004, 4008]);
 
 // The server refused the socket: it opened it and closed it with `code` and `reason`. The same
 // as the Python client's StreamRefusedError (src/client).
@@ -73,7 +73,7 @@ class TicketError extends Error {
   }
 }
 
-// Browsers cannot set an Authorization header on a WebSocket. With an apiKey the URL carries a
+// Browsers cannot set an Authorization header on a WebSocket. With an apiKey (an API token) the URL carries a
 // one-time ticket from POST /api/auth/ws-ticket instead; a ticket works once, within 60 s, so every
 // connection (reconnects included) needs a new one. Without a key the URL is returned at once.
 function webSocketUrl(client: OpenSpeechClient, path: string, signal?: AbortSignal): string | Promise<string> {
@@ -133,12 +133,10 @@ function f32ToPcm16(input: Float32Array): ArrayBuffer {
 export class OpenSpeechClient {
   baseUrl: string;
   apiKey?: string;
-  secure: boolean;
 
-  constructor({ baseUrl = "https://localhost:8100", apiKey, secure = true }: ClientOptions = {}) {
+  constructor({ baseUrl = "https://localhost:8100", apiKey }: ClientOptions = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.apiKey = apiKey;
-    this.secure = secure;
   }
 
   private headers(contentType?: string): HeadersInit {
@@ -256,7 +254,7 @@ export class OpenSpeechClient {
       } catch (openError) {
         if (signal?.aborted) throw signal.reason;
         if (openError instanceof StreamRefusedError) throw openError;
-        // A refused ticket (a wrong key gives 401) is not transient, and every retry would count
+        // A refused ticket (a wrong token gives 401) is not transient, and every retry would count
         // against the server's failed-auth limit.
         if (openError instanceof TicketError && openError.status < 500) throw openError;
         attempts++;

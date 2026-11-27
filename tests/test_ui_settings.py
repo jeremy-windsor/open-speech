@@ -17,7 +17,7 @@ from tests.ui_coverage import missing
 PARTIAL = ui.PARTIALS_DIR / "settings.html"
 CSS = ui.CSS_ROOT / "views" / "settings.css"
 JS_DIR = ui.JS_ROOT / "views" / "settings"
-SECTIONS = ("appearance", "playback", "connection", "server", "assistant", "history", "shortcuts", "developer", "about")
+SECTIONS = ("appearance", "playback", "account", "users", "server", "assistant", "history", "shortcuts", "developer", "about")
 LOGIC = JS_DIR / "assistant-logic.js"
 
 
@@ -88,25 +88,16 @@ def test_the_table_of_contents_lists_every_section_and_never_routes_away():
     assert {link.get("href") for link in links} == {"#settings"}
 
 
-def test_se01_the_api_key_card_has_its_field_buttons_and_notes():
-    """[SE-01] Connection: a password field (autocomplete off, no spellcheck, no paste blocking) with the
-    visible label "API key", its hint and error slot, Show (aria-pressed), Save, Test, Clear, the role=status
-    result line and the ticket note (WebSocket tickets, not the key, in URLs)."""
-    field = node("se-api-key")
-    assert field.get("type") == "password"
-    assert field.get("autocomplete") == "off" and field.get("spellcheck") == "false"
-    assert not any(attr.startswith("on") for attr in field.attrs), "paste is never blocked"
-    assert field.get("value") is None
-    assert field.get("aria-describedby") == "se-api-key-hint se-api-key-error"
-    assert ui.accessible_name(field, tree()) == "API key"
-    assert ui.visible_text(node("se-api-key-hint")) == "Needed when the server sets OS_API_KEY. Kept in this browser only."
-    assert node("se-api-key-error").has("hidden")
-    assert node("se-key-show").get("aria-pressed") == "false"
-    assert [ui.visible_text(node(i)) for i in ("se-key-save", "se-key-test", "se-key-clear")] == ["Save", "Test", "Clear"]
-    assert node("se-key-status").get("role") == "status"
-    note = ui.visible_text(section("connection"))
-    assert "one-time ticket made from this key. The key itself is never put in a URL." in note
-    assert ui.select(section("connection"), "form") == [], "no <form>: a password manager would offer to save the key"
+def test_no_api_key_field_anywhere_and_the_account_section_holds_api_tokens():
+    """Settings has no API key field (signing in replaces it); Account lists API tokens and shows a new one once,
+    in a read-only field with Copy."""
+    assert ui.by_id(tree(), "se-api-key") is None and ui.by_id(tree(), "se-connection-title") is None
+    assert "OS_API_KEY" not in ui.visible_text(tree())
+    assert ui.accessible_name(node("se-token-name"), tree()) == "Name"
+    value = node("se-token-value")
+    assert value.has("readonly") and value.get("autocomplete") == "off"
+    assert node("se-token-new").has("hidden")
+    assert ui.visible_text(node("se-token-once")) == "Copy it now: it isn't shown again."
 
 
 def test_se06_history_shows_only_working_controls():
@@ -498,7 +489,7 @@ def test_the_ai_connection_area_has_a_labelled_field_for_each_setting_and_never_
     description and a hidden Use .env button for its field; the text fields have a hidden error slot in their
     description. The key is a password field the page never fills (autocomplete new-password, no value), with
     its set/not-set badge and the "Enter the key again for a new server" hint in its description and Clear key.
-    The help near the URL says the server calls this address and names OS_API_KEY. The locked note names .env,
+    The help near the URL says the server calls this address and that only admins can change it. The locked note names .env,
     OS_ASSISTANT_CONNECTION_LOCKED and a restart. The area is no <form> (a password manager would offer to save
     the key); its one live region is its status line."""
     s = section("assistant")
@@ -529,7 +520,7 @@ def test_the_ai_connection_area_has_a_labelled_field_for_each_setting_and_never_
     assert url.get("type") == "url" and url.get("spellcheck") == "false" and url.get("autocapitalize") == "off"
     assert "se-ai-conn-help" in url.get("aria-describedby").split()
     help_text = ui.visible_text(node("se-ai-conn-help"))
-    assert "calls this address" in help_text and "OS_API_KEY" in help_text
+    assert "calls this address" in help_text and "Only admins can change it." in help_text
     locked = ui.visible_text(node("se-ai-conn-locked-note"))
     assert ".env" in locked and "OS_ASSISTANT_CONNECTION_LOCKED" in locked and "restart" in locked
     assert node("se-ai-conn-facts").tag == "dl"
@@ -703,7 +694,7 @@ def test_rows_reflow_by_the_card_width_and_the_status_line_stays_in_the_tree():
     its first message is announced."""
     wide = decls('[data-view="settings"] .se-row', "@container")
     assert wide["grid-template-columns"] == "minmax(0, 1fr) auto"
-    empty = decls('[data-view="settings"] .se-key__status:empty')
+    empty = decls('[data-view="settings"] .se-acct__status:empty')
     assert empty.get("position") == "absolute" and "display" not in empty
     checked = decls('[data-view="settings"] .se-speed__chip[aria-checked="true"]')
     assert checked["background"] == "var(--accent-soft)" and "var(--accent)" in checked["box-shadow"], "a checked chip is not colour alone"

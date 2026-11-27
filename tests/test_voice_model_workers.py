@@ -1215,3 +1215,99 @@ def test_each_worker_model_states_the_gpu_memory_the_registry_gives_it(monkeypat
                            "qwen3/0.6b-base", "qwen3/1.7b-custom-voice", "qwen3/1.7b-voice-design",
                            "qwen3/1.7b-base", "breeze/tts-2"}
     assert stated == {model_id: get_known_model(model_id)["gpu_mb"] for model_id in stated}
+
+
+_WORKERS = [
+    ("providers.chatterbox.app", "chatterbox/regular"),
+    ("providers.fish.app", "fish/s2-pro"),
+    ("providers.qwen3.app", "qwen3/0.6b-custom-voice"),
+    ("providers.breeze.app", "breeze/tts-2"),
+]
+
+
+@pytest.mark.parametrize(("module_name", "model_id"), _WORKERS, ids=[w[0].split(".")[1] for w in _WORKERS])
+def test_a_worker_bounds_what_it_reads(monkeypatch, module_name, model_id):
+    worker = _import_worker(monkeypatch, module_name)
+    client = TestClient(worker.app, raise_server_exceptions=False)
+    big = 8 * 1024 * 1024
+
+    load = client.post("/v1/models/load", content=json.dumps({"model": "x" * big}),
+                       headers={"Content-Type": "application/json"})
+    fields = client.post("/v1/audio/speech", json={"model": model_id, "text": "Hello.", "clone_transcript": "y" * big})
+    transcript = client.post("/v1/audio/speech", json={"model": model_id, "text": "Hello.", "clone_transcript": "y" * 10_000})
+    blank = client.post("/v1/audio/speech", json={"model": model_id, "text": "   "})
+
+    assert load.status_code == 413 and load.json()["detail"]["code"] == "request_too_large"
+    assert len(load.content) < 1000
+    assert fields.status_code == 422 and len(fields.content) < 4000
+    assert blank.status_code == 422
+    assert transcript.status_code != 422, "a transcript the voice library keeps (10,000 characters) passes the check"
+
+
+def test_a_chunked_body_over_the_limit_is_refused_and_one_under_it_is_read():
+    from fastapi import FastAPI
+
+    from providers._common import worker as common
+
+    app = common.create_app("test", max_reference_bytes=3000)
+
+    @app.post("/echo")
+    async def echo(body: dict):
+        return {"size": len(body["data"])}
+
+    client = TestClient(app)
+
+    def chunks(size):
+        yield json.dumps({"data": "z" * size}).encode()
+
+    assert client.post("/echo", content=chunks(100)).json() == {"size": 100}
+    assert client.post("/echo", content=chunks(2 * 1024 * 1024)).status_code == 413
+    assert isinstance(app, FastAPI)
+
+
+def test_reference_audio_over_the_limit_is_refused_before_it_is_decoded(monkeypatch):
+    from providers._common import worker as common
+
+    decoded = []
+    monkeypatch.setattr(common.base64, "b64decode", lambda *args, **kwargs: decoded.append(args) or b"")
+    with pytest.raises(common.WorkerFailure) as refused:
+        common.decode_reference_audio("A" * 1400, max_bytes=1000, missing_message="missing")
+
+    assert refused.value.status_code == 413 and decoded == []
+
+
+async def test_a_refused_body_is_read_before_the_413_so_the_client_sees_it():
+    from providers._common import worker as common
+
+    async def app(_scope, _receive, _send):
+        raise AssertionError("the route must not run")
+
+    limit = common._BodyLimit(app, max_body_bytes=1000)
+    chunks = [{"type": "http.request", "body": b"x" * 600, "more_body": True} for _ in range(4)]
+    chunks.append({"type": "http.request", "body": b"", "more_body": False})
+    received, sent = [], []
+
+    async def receive():
+        message = chunks.pop(0)
+        received.append(message)
+        return message
+
+    async def send(message):
+        sent.append(message)
+
+    for headers in ([(b"content-length", b"2400")], []):
+        chunks[:] = [{"type": "http.request", "body": b"x" * 600, "more_body": True} for _ in range(4)]
+        chunks.append({"type": "http.request", "body": b"", "more_body": False})
+        sent.clear()
+        await limit({"type": "http", "path": "/v1/audio/speech", "headers": headers}, receive, send)
+        assert chunks == [], "the whole body was read"
+        assert sent[0]["status"] == 413
+
+
+def test_a_rejected_field_name_is_not_quoted_back_in_full(monkeypatch):
+    worker = _import_worker(monkeypatch, "providers.qwen3.app")
+    client = TestClient(worker.app, raise_server_exceptions=False)
+
+    response = client.post("/v1/audio/speech", json={"model": "qwen3/0.6b-custom-voice", "text": "hi", "k" * 100_000: 1})
+
+    assert response.status_code == 422 and len(response.content) < 2000

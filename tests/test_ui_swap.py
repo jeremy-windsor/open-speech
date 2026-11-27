@@ -73,11 +73,11 @@ def _view_partials() -> list[str]:
 def test_web_serves_the_new_shell_revalidated_under_the_web_ui_csp(web):
     """[GS-01] /web answers 200 with Cache-Control: no-cache, the web-UI CSP and the module entry point: the
     shell that was /static/next.html, read from disk as src/static/index.html."""
-    from src.middleware import WEB_UI_CSP
+    from src.middleware import web_ui_csp
 
     assert web.headers["content-type"].startswith("text/html")
     assert web.headers["cache-control"] == "no-cache"
-    assert web.headers["content-security-policy"] == WEB_UI_CSP
+    assert web.headers["content-security-policy"] == web_ui_csp("testserver")
     version = re.search(r'<script type="module" src="/static/v/(\w+)/js/main\.js"></script>', web.text).group(1)
     shell = ui.shell_path().read_text(encoding="utf-8")
     assert web.text == shell.replace('"/static/js/', f'"/static/v/{version}/js/'), "scripts under a URL per release"

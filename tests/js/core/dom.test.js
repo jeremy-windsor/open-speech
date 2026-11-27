@@ -189,7 +189,7 @@ describe('core/dom: helpers', () => {
   });
 });
 
-describe('core/dom: setBusy focus and safeUrl (foundation repair)', () => {
+describe('core/dom: setBusy focus and safeUrl', () => {
   it('setBusy gives focus back to a control that had it when it went busy, and restores its earlier disabled state', async () => {
     const dom = await setup({ html: '<main id="main" tabindex="-1"><button type="button" id="save"><span class="btn__label">Save</span></button><button type="button" id="off" disabled>Off</button></main>' });
     const save = document.getElementById('save');

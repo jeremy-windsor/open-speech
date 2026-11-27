@@ -46,6 +46,9 @@ export function readerRoutes(doc = (id) => readerDocument(id)) {
   };
 }
 
+/** The web release the fake server runs: as src/routes/web.py, it answers GET and HEAD under /static/v/ for it only. */
+export const RELEASE = 'abc1234';
+
 /** The routes the shell calls at boot, plus `extra`. The fake fetch takes the first matching pattern, so the
  *  extra routes come first and win over the generic ones. */
 export function serverRoutes(extra = {}) {
@@ -53,6 +56,7 @@ export function serverRoutes(extra = {}) {
     'GET /health': () => json(200, { status: 'ok', version: '0.8.0', models_loaded: 1, revision: 'abc1234' }),
     'GET /api/models': () => json(200, MODELS),
     'GET /static/partials/:name': partialRoute(),
+    'HEAD /static/v/:release/js/main.js': (req) => (req.params.release === RELEASE ? text(200, '') : json(404, { error: { message: 'Not Found' } })),
   };
   const out = { ...extra };
   for (const [pattern, handler] of Object.entries(base)) if (!(pattern in out)) out[pattern] = handler;

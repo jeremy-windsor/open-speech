@@ -6,8 +6,7 @@ These tests read files only. They look for British spellings in:
   placeholder, title, aria-label and alt attributes;
 - the string literals of src/static/js/ (comments are skipped);
 - the prose of README.md, docs/*.md, src/static/README.md, client-js/README.md and CHANGELOG.md (fenced code, code
-  spans, link targets and HTML comments are skipped), which is every tracked Markdown file (outside the internal
-  notes folder review/, if present);
+  spans, link targets and HTML comments are skipped), which is every tracked Markdown file;
 - the server's messages: the string literals of src/**/*.py, except docstrings and log lines.
 
 Not prose, so allowed: names in code (identifiers such as `row.favourite` or
@@ -277,9 +276,8 @@ def test_readme_and_docs_prose_uses_us_spelling():
 
 
 def test_prose_guard_reads_every_tracked_markdown_file():
-    """Every Markdown file git tracks (outside the internal notes folder review/, if present) is a doc
-    a person reads, so the prose test reads it: a new doc can't slip past the guard the way client-js/README.md
-    did.
+    """Every Markdown file git tracks is a doc a person reads, so the prose test reads it: a new doc can't slip
+    past the guard the way client-js/README.md did.
 
     It skips only when there is no checkout (no .git) or no git, and only locally, as
     tests/ui_support.require_node does; a git that fails in a checkout fails the test with its exit code and stderr."""
@@ -298,7 +296,7 @@ def test_prose_guard_reads_every_tracked_markdown_file():
     except subprocess.CalledProcessError as exc:
         stderr = (exc.stderr or b"").decode("utf-8", "replace").strip()
         pytest.fail(f"git ls-files failed in this checkout (exit status {exc.returncode}): {stderr or 'no stderr'}")
-    tracked = {name for name in listed.split("\0") if name and not name.startswith("review/")}
+    tracked = {name for name in listed.split("\0") if name}
     read = {path.relative_to(REPO).as_posix() for path in _doc_files()}
     assert "client-js/README.md" in tracked and "CHANGELOG.md" in tracked
     assert sorted(tracked - read) == [], "tracked Markdown files the prose test doesn't read"

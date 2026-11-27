@@ -445,8 +445,8 @@ export function createReading(root, { getEngine, ensureEngine, autoScroll = () =
   }
 
   /**
-   * The open-failed state: a banner, never only a toast. A refused or locked-out API key
-   * says "API key needed" with Open Settings, since Retry can't succeed until the key changes; anything
+   * The open-failed state: a banner, never only a toast. A refused sign-in or a lockout
+   * says "Signed out" with Open Settings, since Retry can't succeed until you sign in; anything
    * else offers Retry.
    * @param {{title: string, message: string, detailText: string, action?: string}} copy api.explain() output
    */
@@ -466,7 +466,7 @@ export function createReading(root, { getEngine, ensureEngine, autoScroll = () =
     const detail = auth ? '' : copy.detailText || '';
     render(els.error, html`${icon(auth ? 'key' : 'alert', { className: 'ico banner__icon' })}
       <div class="banner__body">
-        <p class="banner__title">${auth ? 'API key needed' : copy.title}</p>
+        <p class="banner__title">${auth ? 'Signed out' : copy.title}</p>
         <p class="banner__msg">${auth ? AUTH_TEXT.document : copy.message}</p>
         ${detail ? html`<details class="banner__details"><summary>Details</summary><pre class="rd-open-error__detail"></pre></details>` : ''}
       </div>

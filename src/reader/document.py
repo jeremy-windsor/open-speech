@@ -14,6 +14,12 @@ PARAGRAPH = "paragraph"
 
 # Longer paragraphs are split at sentences so one block never becomes a huge first part.
 MAX_BLOCK_CHARS = 1000
+# The document title, the author and each chapter title are cut to this many characters.
+MAX_TITLE_CHARS = 200
+# Control characters other than white space (NUL, ESC, C1 controls): never spoken, and SQLite's LENGTH() stops at a NUL.
+_CONTROL_CHARACTERS = dict.fromkeys(
+    code for code in range(0xA0) if unicodedata.category(chr(code)) == "Cc" and not chr(code).isspace()
+)
 
 # A letter or digit: a word character that is not "_".
 _SPEAKABLE = re.compile(r"[^\W_]", re.UNICODE)
@@ -45,9 +51,26 @@ class Document:
     def char_count(self) -> int:
         return sum(len(block.text) for chapter in self.chapters for block in chapter.blocks)
 
+    @property
+    def stored_chars(self) -> int:
+        """Every character stored: the text, the title, the author, and each chapter title that isn't the start of
+        its own first block (a chapter with no heading is named after its first words)."""
+        titles = sum(
+            len(chapter.title) for chapter in self.chapters
+            if not (chapter.blocks and chapter.blocks[0].text.startswith(chapter.title))
+        )
+        return self.char_count + len(self.title) + len(self.author or "") + titles
+
+
+class DocumentTooLongError(ValueError):
+    """A document past READER_MAX_DOCUMENT_CHARS, found while it is still being read."""
+
+    def __init__(self, limit: int, message: str | None = None) -> None:
+        super().__init__(message or f"Document is longer than the limit of {limit:,} characters")
+
 
 def normalize_space(text: str) -> str:
-    return re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s+", " ", text.translate(_CONTROL_CHARACTERS)).strip()
 
 
 def is_speakable(text: str) -> bool:
@@ -116,7 +139,8 @@ def finalize(document: Document, fallback_title: str) -> Document:
             for piece in _split_long(normalize_space(block.text))
         ]
         if blocks:
-            chapters.append(Chapter(normalize_space(chapter.title) or blocks[0].text[:80], blocks))
+            chapter_title = normalize_space(chapter.title)[:MAX_TITLE_CHARS] or blocks[0].text[:80]
+            chapters.append(Chapter(chapter_title, blocks))
     if not chapters:
         raise ValueError("No readable text found")
     title = normalize_space(document.title or "")
@@ -124,8 +148,8 @@ def finalize(document: Document, fallback_title: str) -> Document:
         first = chapters[0].blocks[0]
         title = first.text[:80] if first.kind == HEADING else fallback_title
     return Document(
-        title=title[:200] or "Untitled",
+        title=title[:MAX_TITLE_CHARS] or "Untitled",
         source_type=document.source_type,
         chapters=chapters,
-        author=normalize_space(document.author or "") or None,
+        author=normalize_space(document.author or "")[:MAX_TITLE_CHARS] or None,
     )

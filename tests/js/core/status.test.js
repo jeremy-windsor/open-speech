@@ -30,7 +30,7 @@ describe('core/status.chipModel (pure)', () => {
     const c = status.chipModel;
     assert.equal(c(base({ recording: { owner: 'transcribe', startedAt: 5 }, connection: { state: 'offline' } })).row, 'recording');
     assert.equal(c(base({ connection: { state: 'offline' }, jobs: [{ key: 'k', label: 'Loading Kokoro…', startedAt: 1 }] })).label, 'Offline');
-    assert.deepEqual([c(base({ connection: { state: 'unauthorized' } })).label, c(base({ connection: { state: 'unauthorized' } })).tone], ['API key needed', 'warn']);
+    assert.deepEqual([c(base({ connection: { state: 'unauthorized' } })).label, c(base({ connection: { state: 'unauthorized' } })).tone], ['Signed out', 'warn']);
     assert.deepEqual([c(base({ connection: { state: 'locked' } })).label, c(base({ connection: { state: 'locked' } })).tone], ['Locked out', 'error']);
     const job = c(base({ jobs: [{ key: 'a', label: 'Loading Kokoro…', startedAt: 100 }, { key: 'b', label: 'Downloading Piper…', startedAt: 200 }] }));
     assert.deepEqual([job.tone, job.label, job.elapsedFrom], ['busy', 'Loading Kokoro… +1', 100]);
@@ -57,6 +57,29 @@ describe('core/status.chipModel (pure)', () => {
     status.setRecording(null);
     assert.equal(app.get().recording, null);
     assert.equal(document.body.getAttribute('class'), null, 'no body.is-live');
+  });
+
+  it('a capture whose owner sends nothing reads "Mic paused" with no timer; once it sends again the timer leaves out the pause; another owner cannot pause it', async () => {
+    const { status, app } = await setup();
+    status.setRecording({ owner: 'talk', startedAt: Date.now() });
+    env.clock.tick(10000);
+    status.setRecordingPaused('transcribe', true);
+    assert.equal(status.chipModel(app.get()).row, 'recording', 'not the owner: nothing changes');
+    status.setRecordingPaused('talk', true);
+    const paused = status.chipModel(app.get());
+    assert.deepEqual([paused.row, paused.tone, paused.label, paused.elapsedFrom, paused.ariaLabel],
+      ['mic-paused', 'paused', 'Mic paused', 0, 'Status: mic paused. Open status.']);
+    assert.equal(status.chipModel(base({ recording: { owner: 'talk', startedAt: 5, paused: true }, connection: { state: 'offline' } })).row, 'mic-paused', 'first in the table, as Recording is');
+    env.clock.tick(30000);
+    status.setRecordingPaused('talk', true);
+    status.setRecordingPaused('talk', false);
+    const again = status.chipModel(app.get());
+    assert.deepEqual([again.row, again.tone, again.label], ['recording', 'rec', 'Recording']);
+    assert.equal(Date.now() - again.elapsedFrom, 10000, 'the 30 s paused are not counted');
+    assert.deepEqual(Object.keys(app.get().recording).sort(), ['owner', 'startedAt']);
+    status.setRecording(null);
+    status.setRecordingPaused('talk', true);
+    assert.equal(app.get().recording, null, 'no capture: nothing to pause');
   });
 
   it('[REV-10] labels and accessible names never carry a ticking counter; time comes from elapsedFrom', async () => {
@@ -230,10 +253,54 @@ describe('core/status polling', () => {
   });
 
   it('a lockout answer (429) on /health, e.g. from a proxy, keeps the state "locked", not "offline"', async () => {
-    const { status, app } = await setup({ 'GET /health': () => json(429, { error: { message: 'Too many failed API key attempts. Try again later.' } }, { 'Retry-After': '42' }) });
+    const { status, app } = await setup({ 'GET /health': () => json(429, { error: { message: 'Too many failed sign-ins or tokens from this address. Try again later.', code: 'auth_locked' } }, { 'Retry-After': '42' }) });
     assert.equal(await status.refreshHealth(), null);
     assert.equal(app.get().connection.state, 'locked');
     assert.equal(app.get().connection.retryInMs, 42000);
+  });
+
+  it('when a lockout’s countdown reaches 0 the status is checked again: "Locked out" clears without waiting a minute', async () => {
+    let locked = true;
+    const lockout = () => json(429, { error: { message: 'Too many failed sign-ins or tokens from this address. Try again later.', code: 'auth_locked' } }, { 'Retry-After': '20' });
+    const { status, app } = await setup({ 'GET /api/models': () => (locked ? lockout() : json(200, MODELS)) });
+    status.start();
+    await env.flush();
+    assert.equal(app.get().connection.state, 'locked');
+    const before = env.fetch.callsTo('GET /api/models').length;
+    locked = false;   // the server's lockout ends after its 20 s
+    await env.clock.tickAsync(19000);
+    assert.equal(env.fetch.callsTo('GET /api/models').length, before, 'nothing asks before the countdown ends');
+    await env.clock.tickAsync(1000);
+    await env.flush();
+    assert.equal(env.fetch.callsTo('GET /api/models').length, before + 1, 'one request as the countdown reaches 0');
+    assert.equal(app.get().connection.state, 'online');
+    status.stop();
+  });
+
+  it('a server upgrade while the page is open: /health reports another version or revision, and app.connection.updated is set', async () => {
+    let health = { status: 'ok', version: '0.19.0', models_loaded: 0, revision: 'abc123' };
+    const { status, app } = await setup({ 'GET /health': () => json(200, health) });
+    await status.refreshHealth();
+    assert.equal(app.get().connection.updated, false, 'the release the page loaded with');
+    await status.refreshHealth();
+    assert.equal(app.get().connection.updated, false);
+    health = { ...health, version: '0.19.0', revision: 'def456' };
+    await status.refreshHealth();
+    assert.equal(app.get().connection.updated, true);
+  });
+
+  it("a page whose scripts came from another release than /health's web release is out of date from the first answer", async () => {
+    const page = '<script type="module" src="/static/v/abc123/js/main.js"></script>';
+    // No build revision (the default compose build): the release is the hash of the static files.
+    let health = { status: 'ok', version: '0.19.0', models_loaded: 0, revision: 'unknown', assets: 'abc123' };
+    const { status, app } = await setup({ 'GET /health': () => json(200, health) }, { html: page + SHELL });
+    assert.equal(status.pageRelease(), 'abc123');
+    await status.refreshHealth();
+    assert.equal(app.get().connection.updated, false, 'the same build');
+    status.__resetForTests();
+    health = { ...health, assets: 'fff999' };
+    await status.refreshHealth();
+    assert.equal(app.get().connection.updated, true, 'other static files, seen at the first answer');
   });
 
   it('a /health timeout (5 s) counts as offline', async () => {

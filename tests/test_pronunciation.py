@@ -145,12 +145,40 @@ def test_dict_fingerprint_changes_exactly_when_what_is_spoken_can(tmp_path):
     p.write_text(json.dumps({"SQL": "sequel"}), encoding="utf-8")
     assert PronunciationDictionary(str(p)).fingerprint() not in ("", first)
 
-    # Entries of one length apply in the file's order, so that order is part of it.
+    # One pass, the leftmost word first: the order of entries in the file doesn't change what is spoken.
     ab_first, bc_first = PronunciationDictionary(), PronunciationDictionary()
     ab_first._entries = {"ab": "x", "bc": "y"}
     bc_first._entries = {"bc": "y", "ab": "x"}
-    assert ab_first.apply("abc") != bc_first.apply("abc")
-    assert ab_first.fingerprint() != bc_first.fingerprint()
+    assert ab_first.apply("ab bc") == bc_first.apply("ab bc") == "x y"
+
+
+def test_an_entry_matches_whole_words_only_and_its_output_is_not_rewritten():
+    d = PronunciationDictionary()
+    d._entries = {"AI": "A I", "SQL": "sequel", "que": "kay", "C++": "C plus plus"}
+    assert d.apply("EMAIL the AI team") == "EMAIL the A I team"  # not inside EMAIL
+    assert d.apply("SQL queries in C++.") == "sequel queries in C plus plus."  # "sequel" keeps its "que"
+    assert d.apply("que") == "kay"
+
+
+@pytest.mark.parametrize(("content", "suffix"), [
+    ('["SQL", "sequel"]', ".json"),
+    ('- SQL\n- sequel\n', ".yaml"),
+], ids=["json-list", "yaml-list"])
+def test_a_dictionary_file_that_is_not_a_mapping_is_not_used(tmp_path, caplog, content, suffix):
+    p = tmp_path / f"dict{suffix}"
+    p.write_text(content, encoding="utf-8")
+    d = PronunciationDictionary(str(p))
+    assert d.entries == {} and d.apply("SQL") == "SQL"
+    assert "not a mapping" in caplog.text
+
+
+def test_empty_words_and_values_that_are_not_text_are_left_out(tmp_path, caplog):
+    p = tmp_path / "dict.json"
+    p.write_text(json.dumps({"": "uh", "AWS": {"say": "A W S"}, "SQL": "sequel"}), encoding="utf-8")
+    d = PronunciationDictionary(str(p))
+    assert d.entries == {"SQL": "sequel"}
+    assert d.apply("hello SQL") == "hello sequel"
+    assert "empty word" in caplog.text and "'AWS'" in caplog.text
 
 
 def test_reader_and_conversations_read_the_server_dictionary_when_they_speak(tmp_path, monkeypatch):
@@ -288,3 +316,36 @@ def test_ssml_strips_unknown_tags():
 def test_ssml_whitespace_collapse():
     out = parse_ssml("<speak> a   b </speak>")
     assert out == "a b"
+
+
+@pytest.mark.parametrize(("name", "content"), [
+    ("broken.json", "{bad json"),
+    ("empty.json", ""),
+    ("odd.yaml", "? [a, b]" + chr(10) + ": c" + chr(10)),
+    ("tab.yaml", "a:" + chr(10) + chr(9) + "- b" + chr(10)),
+], ids=["json-syntax", "json-empty", "yaml-non-text-key", "yaml-syntax"])
+def test_a_dictionary_file_that_cannot_be_read_is_not_used(tmp_path, caplog, name, content):
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        dictionary = PronunciationDictionary(str(path))
+
+    assert dictionary.entries == {} and dictionary.apply("AI and NO") == "AI and NO"
+    assert "not used" in caplog.text
+
+
+def test_a_key_with_symbols_at_its_ends_matches_anywhere_and_one_with_letters_whole_words(tmp_path):
+    path = tmp_path / "dict.json"
+    path.write_text(json.dumps({"&": " and ", "AI": "A I"}), encoding="utf-8")
+    dictionary = PronunciationDictionary(str(path))
+
+    assert dictionary.apply("R&D EMAIL AI") == "R and D EMAIL A I"
+
+
+def test_a_dictionary_path_that_cannot_be_opened_is_not_used(tmp_path, caplog):
+    folder = tmp_path / "dict.json"
+    folder.mkdir()
+    with caplog.at_level(logging.WARNING):
+        dictionary = PronunciationDictionary(str(folder))
+    assert dictionary.entries == {} and "not used" in caplog.text

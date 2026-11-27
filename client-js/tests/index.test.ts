@@ -128,9 +128,11 @@ async function drain(events: AsyncIterableIterator<unknown>): Promise<unknown[]>
 // The server's refusals (README, "Refused WebSockets"): it accepts the socket, then closes it at
 // once with one of these codes and the reason, before any event.
 const REFUSALS: Array<[number, string]> = [
-  [4001, "Invalid or missing API key"],
+  [4001, "Sign in to continue"],
   [1008, "Origin not allowed. List it in OS_WS_ALLOWED_ORIGINS to allow it."],
   [4004, "Realtime API is disabled"],
+  [1009, "Audio frame too large"],
+  [4008, "Stream idle timeout"],
 ];
 
 function refusedError(code: number, reason: string) {
@@ -278,11 +280,11 @@ describe("streamTranscribe reconnects", () => {
 // and is never retried; other closes keep their behaviour.
 describe("refused WebSockets (close 4001, 1008 or 4004)", () => {
   test("StreamRefusedError is exported, is an Error, and carries the code and reason", () => {
-    const error = new sdk.StreamRefusedError(4001, "Invalid or missing API key");
+    const error = new sdk.StreamRefusedError(4001, "Sign in to continue");
     assert.ok(error instanceof Error);
     assert.deepEqual(
       { name: error.name, code: error.code, reason: error.reason, message: error.message },
-      refusedError(4001, "Invalid or missing API key"),
+      refusedError(4001, "Sign in to continue"),
     );
     assert.equal(new sdk.StreamRefusedError(4004, "").message, "The server refused the stream: close code 4004");
   });
@@ -315,9 +317,9 @@ describe("refused WebSockets (close 4001, 1008 or 4004)", () => {
     const client = new OpenSpeechClient({ baseUrl: "http://example.test" });
     const done = within(drain(client.streamTranscribe({} as MediaStream, 2)));
     await waitFor(() => FakeWebSocket.instances.length === 1);
-    FakeWebSocket.instances[0].closedByServer(4001, "Invalid or missing API key");
+    FakeWebSocket.instances[0].closedByServer(4001, "Sign in to continue");
 
-    await assert.rejects(done, refusedError(4001, "Invalid or missing API key"));
+    await assert.rejects(done, refusedError(4001, "Sign in to continue"));
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(FakeWebSocket.instances.length, 1);
     assert.equal(FakeAudioContext.instances.length, 0);
@@ -360,9 +362,9 @@ describe("refused WebSockets (close 4001, 1008 or 4004)", () => {
 
   test("RealtimeSession rejects ready with StreamRefusedError on a refusal close before it opens", async () => {
     const session = new OpenSpeechClient({ baseUrl: "http://example.test" }).realtimeSession();
-    FakeWebSocket.instances[0].closedByServer(4001, "Invalid or missing API key");
-    await assert.rejects(within(session.ready), refusedError(4001, "Invalid or missing API key"));
-    await assert.rejects(within(session.closed), refusedError(4001, "Invalid or missing API key"));
+    FakeWebSocket.instances[0].closedByServer(4001, "Sign in to continue");
+    await assert.rejects(within(session.ready), refusedError(4001, "Sign in to continue"));
+    await assert.rejects(within(session.closed), refusedError(4001, "Sign in to continue"));
   });
 
   test("RealtimeSession keeps its other closes: closed resolves, and sends say the session is closed", async () => {

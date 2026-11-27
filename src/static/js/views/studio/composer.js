@@ -1,13 +1,13 @@
 /**
  * Studio Composer (inventory CO-01…CO-05, defect REV-04).
  *
- * - Tracks (`ol#st-tracks`): each has a source select listing only WAV files the Composer can read (REV-04):
- *   conversation renders (each conversation's render_output_path, by name) and previous mixes, plus "Other
- *   server path…", which reveals a path field. Offset is a stepper (0.1 s), volume a range (0.1–2.0), Mute
- *   and Solo are toggle chips. One empty track exists from the start (CO-01). Every edit updates the track
+ * - Tracks (`ol#st-tracks`): each has a source select listing only the user's own WAV audio the Composer can
+ *   read (REV-04): conversation renders (by name), previous mixes and recordings. A track names its source by
+ *   kind and id ({kind, id}), never by a server path. Offset is a stepper (0.1 s), volume a range (0.1–2.0),
+ *   Mute and Solo are toggle chips. One empty track exists from the start (CO-01). Every edit updates the track
  *   model at once (CO-02).
- * - Render mix POSTs /api/composer/render; a refused path (403) or a missing source (400) shows on the
- *   track's field when the message names it, else in the mix banner. The result plays on the shared element
+ * - Render mix POSTs /api/composer/render; a source that is gone (404) or can't be mixed (400) shows on the
+ *   track's select when the message names the track, else in the mix banner. The result plays on the shared element
  *   and downloads as composer-mix-<ts>.<format that was rendered> (CO-03, CO-04), fetched with the key.
  * - A mix that ends while the Composer is not on screen (the Conversations section, another view) is told by a
  *   toast with Open; its banner stays for the return.
@@ -30,7 +30,7 @@ import { bindRange } from '../../components/range.js';
 import {
   idPart, seg, errorCopy, bannerActions, showBanner, clearBanner, fillDetails, loadingMarkup, loadErrorMarkup,
   focusElement, hideKeepingFocus, renderKeepingFocus, menuButtonMarkup, menuMarkup, bindMenus, setPlayButton,
-  playerKey, bindTransport, transportMarkup, startPress,
+  playerKey, bindTransport, transportMarkup, startPress, partialMarkup,
 } from './shared.js';
 import { SAMPLE_RATE, renderFormat } from './conversations.js';
 
@@ -38,7 +38,6 @@ export const OFFSET_STEP = 0.1;
 export const OFFSET_MAX = 2 * 60 * 60;   // src/composer.py MAX_RENDER_SECONDS
 export const VOLUME_MIN = 0.1;
 export const VOLUME_MAX = 2;
-const OTHER = 'other';
 
 /* ───────────────────────────── pure helpers ───────────────────────────── */
 
@@ -48,23 +47,35 @@ export function isWav(path) {
 }
 
 /**
- * PURE: the source options: conversation renders and previous mixes that are WAV files.
+ * PURE: the source options: conversation renders and previous mixes that are WAV files, and recordings. Each
+ * is a ref, `<kind>:<id>`.
  * @param {object[]} conversations GET /api/conversations items
  * @param {object[]} mixes GET /api/composer/renders items
- * @returns {{conversations: {path: string, label: string}[], mixes: {path: string, label: string}[]}}
+ * @param {object[]} [recordings] GET /api/voices/library items
+ * @returns {{conversations: {ref: string, label: string}[], mixes: {ref: string, label: string}[],
+ *   recordings: {ref: string, label: string}[]}}
  */
-export function wavSources(conversations, mixes) {
+export function wavSources(conversations, mixes, recordings = []) {
   return {
     conversations: (conversations || []).filter((c) => isWav(c.render_output_path))
-      .map((c) => ({ path: String(c.render_output_path), label: c.name || 'Untitled conversation' })),
+      .map((c) => ({ ref: `conversation:${c.id}`, label: c.name || 'Untitled conversation' })),
     mixes: (mixes || []).filter((m) => isWav(m.render_output_path))
-      .map((m) => ({ path: String(m.render_output_path), label: m.name || 'Untitled mix' })),
+      .map((m) => ({ ref: `composition:${m.id}`, label: m.name || 'Untitled mix' })),
+    recordings: (recordings || []).filter((r) => r && r.name)
+      .map((r) => ({ ref: `recording:${r.name}`, label: r.label || r.name })),
   };
+}
+
+/** PURE: a ref's {kind, id} (the server's ComposerSource), or null for none. */
+export function sourceOf(ref) {
+  const text = String(ref || '');
+  const at = text.indexOf(':');
+  return at > 0 && at < text.length - 1 ? { kind: text.slice(0, at), id: text.slice(at + 1) } : null;
 }
 
 /** A new, empty track (CO-01). */
 export function newTrack(key) {
-  return { key, source_path: '', other: false, offset_s: 0, volume: 1, muted: false, solo: false };
+  return { key, source: '', offset_s: 0, volume: 1, muted: false, solo: false };
 }
 
 /** The tracks the server mixes: the unmuted ones, or only the soloed ones when any is soloed. */
@@ -94,7 +105,7 @@ export const volumeSpoken = (v) => `${clampVolume(v).toFixed(1)} times`;
 /** The POST /api/composer/render track (the server's ComposerTrack). */
 export function trackPayload(track) {
   return {
-    source_path: String(track.source_path || '').trim(),
+    source: sourceOf(track.source),
     offset_s: clampOffset(track.offset_s),
     volume: clampVolume(track.volume),
     muted: !!track.muted,
@@ -104,19 +115,17 @@ export function trackPayload(track) {
 }
 
 /**
- * PURE: the index of the track a server message names ("Track 2: …", or a track's own source path), else -1.
+ * PURE: the index of the track a server message names ("Track 2: …"), else -1. The server counts the tracks
+ * it mixes (the unmuted ones, or the soloed ones), so the number is one of those.
  * @param {string} message
  * @param {object[]} tracks
  */
 export function trackNamedIn(message, tracks) {
-  const text = String(message || '');
-  const m = /\btrack\s+(\d+)\b/i.exec(text);
-  if (m) {
-    const index = Number(m[1]) - 1;
-    if (index >= 0 && index < (tracks || []).length) return index;
-  }
-  const byPath = (tracks || []).findIndex((t) => t.source_path && text.includes(String(t.source_path).trim()));
-  return byPath;
+  const m = /\btrack\s+(\d+)\b/i.exec(String(message || ''));
+  if (!m) return -1;
+  const active = activeTracks(tracks);
+  const track = active[Number(m[1]) - 1];
+  return track ? (tracks || []).indexOf(track) : -1;
 }
 
 /** composer-mix-<ts>.<format> (CO-04). */
@@ -129,15 +138,18 @@ export function mixFileName(format, now = Date.now()) {
  * that loaded once keeps its items through a failed refresh, so only a list that never loaded counts.
  * @param {{status: string, at: number}} conversations
  * @param {{status: string, at: number}} mixes
+ * @param {{status: string, at: number}} [recordings]
  */
-export function sourcesError(conversations, mixes) {
+export function sourcesError(conversations, mixes, recordings) {
   const failed = (list) => !!list && list.status === 'error' && !list.at;
-  const convs = failed(conversations);
-  const past = failed(mixes);
-  if (convs && past) return 'Conversation renders and previous mixes didn’t load, so they aren’t listed.';
-  if (convs) return 'Conversation renders didn’t load, so they aren’t listed.';
-  if (past) return 'Previous mixes didn’t load, so they aren’t listed.';
-  return '';
+  const names = [
+    failed(conversations) ? 'Conversation renders' : '', failed(mixes) ? 'previous mixes' : '',
+    failed(recordings) ? 'recordings' : '',
+  ].filter(Boolean);
+  if (!names.length) return '';
+  const joined = names.length === 1 ? names[0] : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`;
+  const text = joined.charAt(0).toUpperCase() + joined.slice(1);
+  return `${text} didn’t load, so they aren’t listed.`;
 }
 
 /* ───────────────────────────── markup ───────────────────────────── */
@@ -145,23 +157,21 @@ export function sourcesError(conversations, mixes) {
 /**
  * @param {object} track
  * @param {number} n
- * @param {{conversations: object[], mixes: object[], known: boolean, errorId: string}} sources known: both lists
- *   loaded (the "render as WAV" hint is true only then); errorId: the sources error to describe the select with
+ * @param {{conversations: object[], mixes: object[], recordings: object[], known: boolean, errorId: string}} sources
+ *   known: every list loaded (the "render as WAV" hint is true only then); errorId: the sources error to describe
+ *   the select with
  * @param {object} errors
  */
 function trackMarkup(track, n, sources, errors) {
   const k = track.key;
   const base = `st-track-${k}`;
-  const known = [...sources.conversations, ...sources.mixes].some((s) => s.path === track.source_path);
-  const value = track.other || (track.source_path && !known) ? OTHER : (track.source_path ? `p:${track.source_path}` : '');
-  const other = value === OTHER;
+  const value = track.source || '';
   const err = errors[k] || null;
-  const srcError = err && err.field === 'src' ? err.message : '';
-  const pathError = err && err.field === 'path' ? err.message : '';
-  // The hint shows only when both lists loaded and nothing can be listed (the intro says the Composer reads WAV
+  const srcError = err ? err.message : '';
+  // The hint shows only when every list loaded and nothing can be listed (the intro says the Composer reads WAV
   // renders); a list that didn't load is said by the sources error above the tracks instead.
-  const none = sources.known && !sources.conversations.length && !sources.mixes.length;
-  const opt = (s) => html`<option value="p:${s.path}"${value === `p:${s.path}` ? html` selected` : ''}>${s.label}</option>`;
+  const none = sources.known && !sources.conversations.length && !sources.mixes.length && !sources.recordings.length;
+  const opt = (s) => html`<option value="${s.ref}"${value === s.ref ? html` selected` : ''}>${s.label}</option>`;
   const describedBy = [none ? `${base}-src-hint` : '', sources.errorId, srcError ? `${base}-src-error` : ''].filter(Boolean).join(' ');
   return html`<li class="st-track" id="${base}" data-key="${k}">
     <div class="st-track__head">
@@ -175,16 +185,10 @@ function trackMarkup(track, n, sources, errors) {
           <option value=""${value === '' ? html` selected` : ''}>Choose a WAV file</option>
           ${sources.conversations.length ? html`<optgroup label="Conversation renders">${sources.conversations.map(opt)}</optgroup>` : ''}
           ${sources.mixes.length ? html`<optgroup label="Previous mixes">${sources.mixes.map(opt)}</optgroup>` : ''}
-          <option value="${OTHER}"${other ? html` selected` : ''}>Other server path…</option>
+          ${sources.recordings.length ? html`<optgroup label="Recordings">${sources.recordings.map(opt)}</optgroup>` : ''}
         </select>
-        ${none ? html`<p class="field__hint" id="${base}-src-hint">Render a conversation as WAV to list it here.</p>` : ''}
+        ${none ? html`<p class="field__hint" id="${base}-src-hint">Render a conversation as WAV, or save a recording, to list it here.</p>` : ''}
         <p class="field__error" id="${base}-src-error"${srcError ? '' : html` hidden`}>${icon('alert', { className: 'ico ico--sm' })}<span>${srcError}</span></p>
-      </div>
-      <div class="field st-track__path" id="${base}-path-field"${other ? '' : html` hidden`}>
-        <label class="field__label" for="${base}-path">Server path<span class="visually-hidden"> for track ${n}</span></label>
-        <input class="input mono st-path" id="${base}-path" type="text" data-key="${k}" data-field="path" autocomplete="off" spellcheck="false" placeholder="data/voices/example.wav" value="${other ? track.source_path : ''}" aria-describedby="${base}-path-hint${pathError ? html` ${base}-path-error` : ''}"${pathError ? html` aria-invalid="true"` : ''}>
-        <p class="field__hint" id="${base}-path-hint">A WAV file inside the server’s data folder.</p>
-        <p class="field__error" id="${base}-path-error"${pathError ? '' : html` hidden`}>${icon('alert', { className: 'ico ico--sm' })}<span>${pathError}</span></p>
       </div>
       <div class="st-track__controls">
         <div class="field st-track__offset">
@@ -246,7 +250,7 @@ export function mixesMarkup(list, playingId = '', transportId = '') {
   if (list.status === 'error' && !list.at) return loadErrorMarkup(list.error, { what: 'mixes', list: 'mixes', level: 3 });
   const items = list.items || [];
   if (!items.length) return html`<p class="st-mixes__empty">No mixes yet.</p>`;
-  return html`<ul class="rows st-mix-list" aria-labelledby="st-mixes-title">${items.map((m) => mixRowMarkup(m, playingId, transportId))}</ul>`;
+  return html`<ul class="rows st-mix-list" aria-labelledby="st-mixes-title">${items.map((m) => mixRowMarkup(m, playingId, transportId))}</ul>${partialMarkup(list, 'mixes')}`;
 }
 
 /* ───────────────────────────── the panel ───────────────────────────── */
@@ -280,7 +284,7 @@ export function createComposer(panel, ctx) {
   let keySeq = 0;
   const state = {
     tracks: [newTrack((keySeq += 1))],
-    errors: {},          // track key -> {field: 'src'|'path', message}
+    errors: {},          // track key -> {field: 'src', message}
     mixing: null,        // {startedAt, format}
     lastMix: null,       // {id, name, format, durationMs, url}
     origin: { id: '', from: '' },   // the mix played last and where from ('result' | 'row'): its transport sits there
@@ -301,8 +305,9 @@ export function createComposer(panel, ctx) {
     const checked = el.format ? el.format.querySelector('input[name="st-mix-format"]:checked') : null;
     return checked ? checked.value : 'wav';
   };
-  const sources = () => wavSources(ctx.lists.conversations.items, ctx.lists.mixes.items);
-  const sourcesKnown = () => !!(ctx.lists.conversations.at && ctx.lists.mixes.at);
+  const recordingsList = () => ctx.lists.recordings || { status: 'idle', items: [], at: 0 };
+  const sources = () => wavSources(ctx.lists.conversations.items, ctx.lists.mixes.items, recordingsList().items);
+  const sourcesKnown = () => !!(ctx.lists.conversations.at && ctx.lists.mixes.at && recordingsList().at);
   const setText = (node, text) => { if (node && node.textContent !== text) node.textContent = text; };
   /** Whether the Composer is what the user sees now: the view and its Composer section. */
   const onScreen = () => !!(ctx.isShown() && (typeof ctx.isCurrentSub !== 'function' || ctx.isCurrentSub()));
@@ -326,7 +331,7 @@ export function createComposer(panel, ctx) {
    */
   function renderSourcesError() {
     if (!el.sourcesError) return '';
-    const text = sourcesError(ctx.lists.conversations, ctx.lists.mixes);
+    const text = sourcesError(ctx.lists.conversations, ctx.lists.mixes, recordingsList());
     if (text && (text !== sourcesErrorText || el.sourcesError.hidden)) {
       render(el.sourcesError, html`${icon('alert', { className: 'ico ico--sm' })}<span>${text}</span><button type="button" class="btn btn--ghost btn--sm" data-action="retry-sources"><span class="btn__label">Retry</span></button>`);
     }
@@ -354,7 +359,7 @@ export function createComposer(panel, ctx) {
     if (message) state.errors[key] = { field, message };
     else delete state.errors[key];
     const base = `st-track-${key}`;
-    for (const which of ['src', 'path']) {
+    for (const which of ['src']) {
       const control = q(`${base}-${which}`);
       const errorEl = q(`${base}-${which}-error`);
       const text = message && field === which ? message : '';
@@ -428,9 +433,6 @@ export function createComposer(panel, ctx) {
       track.offset_s = clampOffset(target.value);
     } else if (field === 'volume') {
       track.volume = clampVolume(target.value);
-    } else if (field === 'path') {
-      track.source_path = String(target.value || '');
-      if (state.errors[track.key]) setFieldError(track.key, '', '');
     }
   }
 
@@ -441,17 +443,7 @@ export function createComposer(panel, ctx) {
     if (!track) return;
     const field = target.getAttribute('data-field');
     if (field === 'source') {
-      const value = target.value;
-      const pathField = q(`st-track-${track.key}-path-field`);
-      const pathInput = q(`st-track-${track.key}-path`);
-      if (value === OTHER) {
-        track.other = true;
-        track.source_path = pathInput ? String(pathInput.value || '') : '';
-      } else {
-        track.other = false;
-        track.source_path = value.startsWith('p:') ? value.slice(2) : '';
-      }
-      if (pathField) pathField.hidden = !track.other;
+      track.source = String(target.value || '');
       setFieldError(track.key, '', '');
     } else if (field === 'offset') {
       track.offset_s = clampOffset(target.value);
@@ -516,10 +508,9 @@ export function createComposer(panel, ctx) {
     }
     let first = null;
     for (const track of active) {
-      if (String(track.source_path || '').trim()) continue;
-      if (track.other) setFieldError(track.key, 'path', 'Enter a server path.');
-      else setFieldError(track.key, 'src', 'Choose a source for this track.');
-      if (!first) first = q(`st-track-${track.key}-${track.other ? 'path' : 'src'}`);
+      if (sourceOf(track.source)) continue;
+      setFieldError(track.key, 'src', 'Choose a source for this track.');
+      if (!first) first = q(`st-track-${track.key}-src`);
     }
     if (first) {
       focusElement(first);
@@ -551,24 +542,18 @@ export function createComposer(panel, ctx) {
   }
 
   /**
-   * A 403 or 400 names a track (or its path): the error goes on that track's field, else in the banner. The
-   * banner stays for the user's return; when the Composer isn't on screen a persistent error toast says it too,
-   * with Open.
+   * A 400 or 404 that names a track: the error goes on that track's select, else in the banner. The banner stays
+   * for the user's return; when the Composer isn't on screen a persistent error toast says it too, with Open.
    */
   function showMixError(error) {
     const copy = errorCopy(error, "Couldn't render the mix");
     const status = error ? error.status : 0;
-    let index = status === 400 || status === 403 ? trackNamedIn(error.message, state.tracks) : -1;
-    if (index < 0 && status === 403) {
-      // The only track with a typed path is the one the server refused.
-      const typed = activeTracks(state.tracks).filter((t) => t.other);
-      if (typed.length === 1) index = indexOf(typed[0].key);
-    }
+    const index = status === 400 || status === 404 ? trackNamedIn(error.message, state.tracks) : -1;
     const here = onScreen();
     if (index >= 0) {
       const track = state.tracks[index];
-      const field = track.other ? 'path' : 'src';
-      const message = status === 403 ? 'The server doesn’t allow this path. Use a WAV file inside its data folder.' : copy.message;
+      const field = 'src';
+      const message = status === 404 ? 'This source is gone. Choose another one.' : copy.message;
       setFieldError(track.key, field, message);
       showBanner(el.banner, { title: copy.title, message: `Check track ${index + 1}.`, detail: copy.detail });
       const target = () => q(`st-track-${track.key}-${field}`);
@@ -780,8 +765,8 @@ export function createComposer(panel, ctx) {
       const ext = renderFormat(mix.render_output_path) || 'wav';
       return downloadMix(button, `/api/composer/render/${seg(id)}/audio`, `composer-${id}.${ext}`);
     },
-    'retry-sources': () => Promise.all(['conversations', 'mixes']
-      .filter((name) => ctx.lists[name].status === 'error')
+    'retry-sources': () => Promise.all(['conversations', 'mixes', 'recordings']
+      .filter((name) => ctx.lists[name] && ctx.lists[name].status === 'error')
       .map((name) => ctx.load(name))),
   };
 
@@ -791,13 +776,15 @@ export function createComposer(panel, ctx) {
   // The selects are rebuilt only when what they can list (or why they can't) changes.
   const signature = () => {
     const src = sources();
-    return JSON.stringify([src.conversations, src.mixes, sourcesKnown(), sourcesError(ctx.lists.conversations, ctx.lists.mixes)]);
+    return JSON.stringify([src.conversations, src.mixes, src.recordings, sourcesKnown(),
+      sourcesError(ctx.lists.conversations, ctx.lists.mixes, recordingsList())]);
   };
   let sourcesSig = signature();
 
   return {
     actions,
-    /** The source lists changed (conversations or mixes loaded or failed): the selects follow when they must. */
+    /** The source lists changed (conversations, mixes or recordings loaded or failed): the selects follow when they
+     * must. */
     renderSources() {
       const sig = signature();
       if (sig === sourcesSig) return;
@@ -818,18 +805,15 @@ export function createComposer(panel, ctx) {
       if (shot === 'tracks') {
         const first = src.conversations[0] || src.mixes[0];
         state.tracks = [
-          { ...newTrack((keySeq += 1)), source_path: first ? first.path : '' },
-          { ...newTrack((keySeq += 1)), source_path: (src.mixes[0] || src.conversations[0] || {}).path || '', offset_s: 1.5, volume: 0.7, muted: true },
-          { ...newTrack((keySeq += 1)), other: true, source_path: 'data/voices/intro.wav', solo: false },
+          { ...newTrack((keySeq += 1)), source: first ? first.ref : '' },
+          { ...newTrack((keySeq += 1)), source: (src.mixes[0] || src.conversations[0] || {}).ref || '', offset_s: 1.5, volume: 0.7, muted: true },
+          { ...newTrack((keySeq += 1)), source: (src.recordings[0] || {}).ref || '', solo: false },
         ];
         renderTracks();
       } else if (shot === 'mix-error') {
         const track = state.tracks[0];
         if (track) {
-          track.other = true;
-          track.source_path = '/etc/music.wav';
-          renderTracks();
-          setFieldError(track.key, 'path', 'The server doesn’t allow this path. Use a WAV file inside its data folder.');
+          setFieldError(track.key, 'src', 'This source is gone. Choose another one.');
           showBanner(el.banner, { title: "Couldn't render the mix", message: 'Check track 1.' });
         }
       } else if (shot === 'mix-result' || shot === 'mix-playing') {

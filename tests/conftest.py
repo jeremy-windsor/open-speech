@@ -5,6 +5,7 @@ import ipaddress
 import os
 import socket
 import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -115,6 +116,8 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "allow_network: an authorized integration test that may reach hosts other than this machine"
     )
+    config.addinivalue_line("markers", "real_auth: the test's clients sign in for real (no test admin)")
+    config.addinivalue_line("markers", "headerless_is_anonymous: a request without credentials is from nobody")
 
 
 @pytest.fixture(autouse=True)
@@ -204,6 +207,101 @@ def _reset_security_state():
         middleware.reset_security_state_for_tests()
 
 
+# The Live Reader has one slot for the whole process. A session's backend worker frees it when the worker ends, which
+# can be a moment after the test's socket closed: wait for that here, so the next test's Live Reader isn't refused as
+# busy. A test that leaves the slot held for good fails here.
+LIVE_READER_DRAIN_S = 15.0
+
+
+def live_reader_slot_drained(timeout_s: float) -> bool:
+    """Wait up to ``timeout_s`` for the Live Reader slot to be free; False (and the slot cleared) when it isn't."""
+    server = sys.modules.get("src.live_tts.server")
+    if server is None:
+        return True
+    deadline = time.monotonic() + timeout_s
+    while server.live_session_active() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if server.live_session_active():
+        server.reset_live_tts_state_for_tests()
+        return False
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _live_reader_slot_drains():
+    yield
+    if not live_reader_slot_drained(LIVE_READER_DRAIN_S):
+        pytest.fail(f"The Live Reader slot was still held {LIVE_READER_DRAIN_S:.0f} s after the test ended.")
+
+
+# Signing in is always required. Every test client is an admin unless the test is marked real_auth (the account tests
+# sign in for real): TestClient sends this token, which only the stand-in below accepts, and a request with no
+# Authorization header, session cookie or ticket (httpx or a real uvicorn in a test) counts as it too, unless the
+# test is marked headerless_is_anonymous. `Authorization: ""` is a request from nobody. The token is made up here, is no API token any auth.db holds, and the
+# stand-in exists only while a test runs.
+TEST_ADMIN_TOKEN = "os_test-admin-" + __import__("secrets").token_urlsafe(16)
+TEST_AUTH_HEADER = {"Authorization": f"Bearer {TEST_ADMIN_TOKEN}"}
+
+
+@pytest.fixture(autouse=True)
+def _signed_in_as_test_admin(request, monkeypatch):
+    if request.node.get_closest_marker("real_auth") is not None:
+        yield
+        return
+    from starlette.testclient import TestClient
+
+    import src.middleware as mw
+    from src.auth import core as accounts
+    from src.auth.core import Identity
+
+    admin = Identity(user_id=0, username="test-admin", role="admin", via="token")
+    headerless_admin = request.node.get_closest_marker("headerless_is_anonymous") is None
+    real_identity = mw._account_identity
+
+    def identity(conn):
+        header = conn.headers.get("authorization")
+        if header == TEST_AUTH_HEADER["Authorization"]:
+            return admin, False, False
+        if (headerless_admin and header is None and accounts.SESSION_COOKIE not in conn.cookies
+                and "ticket" not in conn.query_params):
+            return admin, False, False
+        return real_identity(conn)
+
+    monkeypatch.setattr(mw, "_account_identity", identity)
+    real_for_user = accounts.identity_for_user
+    # A ticket issued to the test admin names it by its id, which no auth.db holds.
+    monkeypatch.setattr(accounts, "identity_for_user",
+                        lambda store, user_id, via: admin if user_id == 0 else real_for_user(store, user_id, via))
+    real_init = TestClient.__init__
+
+    def init(self, *args, headers=None, **kwargs):
+        headers = dict(headers or {})
+        if not any(name.lower() == "authorization" for name in headers):
+            headers.update(TEST_AUTH_HEADER)
+        real_init(self, *args, headers=headers, **kwargs)
+
+    monkeypatch.setattr(TestClient, "__init__", init)
+    yield
+
+
+# Every account's data is its own (src/auth/ownership.py). A store called straight from a test, outside any request,
+# works for the stand-in admin (user id 0), as that admin's requests do.
+TEST_OWNER = 0
+
+
+@pytest.fixture(autouse=True)
+def _owned_by_test_admin():
+    from src.auth import ownership
+
+    token = ownership._acting.set(TEST_OWNER)
+    ownership._retired.clear()   # each test's auth.db gives out its ids again
+    try:
+        yield
+    finally:
+        ownership._acting.reset(token)
+        ownership._retired.clear()
+
+
 @pytest.fixture
 def create_symlink():
     def create(link, target, *, target_is_directory=False):
@@ -221,12 +319,14 @@ def pytest_sessionfinish(session, exitstatus):
     # Windows cannot remove SQLite files while connections still own them.
     # Close import-time stores before TemporaryDirectory's exit finalizer runs.
     storage = sys.modules.get("src.storage")
-    if storage is not None and storage._conn is not None:
-        storage._conn.close()
-        storage._conn = None
+    if storage is not None:
+        storage.close()
     reader_store = sys.modules.get("src.reader.store")
     if reader_store is not None:
         reader_store.close()
+    auth_store = sys.modules.get("src.auth.store")
+    if auth_store is not None:
+        auth_store.close_all()
     main = sys.modules.get("src.main")
     if main is not None and main.batch_store._conn is not None:
         main.batch_store._conn.close()

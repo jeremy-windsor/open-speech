@@ -15,13 +15,19 @@ MAX_INPUT_SAMPLE_RATE = 192000
 # Whisper decodes the whole input into one 16 kHz float32 array, and a few KB of FLAC
 # silence can declare 100 hours at a legal rate. Four hours is about 1 GB decoded.
 MAX_INPUT_AUDIO_SECONDS = 4 * 60 * 60
-CONVERTED_BYTES_PER_SECOND = 16000 * 2  # convert_to_wav's 16 kHz mono 16-bit PCM
+CONVERTED_SAMPLE_RATE = 16000
+CONVERTED_BYTES_PER_SECOND = CONVERTED_SAMPLE_RATE * 2  # convert_to_wav's 16 kHz mono 16-bit PCM
+# The demuxers an upload may be read with (FFmpeg names). Others, such as concat scripts and playlists,
+# open further files named inside the upload.
+ALLOWED_INPUT_FORMATS = "wav,w64,mp3,ogg,flac,mov,matroska,aac,ac3,eac3,mpegts,aiff,caf,asf,amr"
+_AV_OPEN_OPTIONS = {"format_whitelist": ALLOWED_INPUT_FORMATS, "protocol_whitelist": "file"}
 
 
 class UnsupportedAudioError(ValueError):
     """Audio the server refuses to decode; the message is safe to show the client."""
 
 
+INVALID_AUDIO_MESSAGE = "Invalid or unsupported audio file"
 # A 0-byte upload's message (src/services/stt.py), and the same for audio that decodes to no samples.
 EMPTY_AUDIO_MESSAGE = "Empty audio file"
 
@@ -51,16 +57,17 @@ def _too_long(max_seconds: float) -> UnsupportedAudioError:
 def check_input_sample_rate(audio_bytes: bytes) -> None:
     """Reject audio whose declared sample rate is outside 8-192 kHz, before decoding it.
 
-    Only the container header is read. Input PyAV cannot open is left for the decoder
-    to accept or reject, as before.
+    Only the container header is read. Input PyAV cannot open is left for convert_to_wav to refuse.
     """
     try:
         import av
     except ImportError:
         return
     try:
-        # The same open options as faster-whisper's decoder, so it cannot read past us.
-        with av.open(io.BytesIO(audio_bytes), mode="r", metadata_errors="ignore") as container:
+        # The same allow-list as convert_to_wav, so no other file is opened.
+        with av.open(
+            io.BytesIO(audio_bytes), mode="r", metadata_errors="ignore", options=_AV_OPEN_OPTIONS
+        ) as container:
             rates = [stream.codec_context.sample_rate for stream in container.streams.audio]
     except Exception:
         return
@@ -68,45 +75,55 @@ def check_input_sample_rate(audio_bytes: bytes) -> None:
         _check_rate(rate)
 
 
-def check_decoded_length(audio_bytes: bytes, max_seconds: float) -> None:
-    """Decode the first audio stream without keeping it, rejecting it past max_seconds.
+def _decode_with_pyav(audio_bytes: bytes, max_seconds: float) -> bytes:
+    """Decode the first audio stream in-process to 16 kHz mono 16-bit WAV, for when ffmpeg can't run.
 
-    Headers can omit or misstate the length and the rate, so samples are counted frame
-    by frame. Frames are read as faster-whisper's decode_audio reads them (invalid ones
-    skipped); input it cannot open or decode is left for it to reject. A stream that
-    decodes to the end with no samples raises EmptyAudioError.
+    Headers can omit or misstate the length and the rate, so samples are counted frame by frame. Frames are read
+    as faster-whisper's decode_audio reads them (invalid ones skipped).
     """
     try:
         import av
     except ImportError:
-        return
+        raise RuntimeError("ffmpeg not found. Install ffmpeg to transcribe uploads.") from None
     try:
-        container = av.open(io.BytesIO(audio_bytes), mode="r", metadata_errors="ignore")
+        container = av.open(io.BytesIO(audio_bytes), mode="r", metadata_errors="ignore", options=_AV_OPEN_OPTIONS)
     except Exception:
-        return
-    with container:
+        raise UnsupportedAudioError(INVALID_AUDIO_MESSAGE) from None
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=CONVERTED_SAMPLE_RATE)
+    buf = io.BytesIO()
+    seconds = 0.0
+    with container, wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(CONVERTED_SAMPLE_RATE)
         if not container.streams.audio:
-            return
+            raise UnsupportedAudioError(INVALID_AUDIO_MESSAGE)
         frames = container.decode(audio=0)
-        seconds = 0.0
-        samples = 0
         while True:
             try:
                 frame = next(frames)
             except StopIteration:
-                if not samples:
-                    raise EmptyAudioError() from None
-                return
+                frame = None
             except av.error.InvalidDataError:
                 continue
             except Exception:
-                return
-            _check_rate(frame.sample_rate)
-            samples += frame.samples
-            if frame.sample_rate:
-                seconds += frame.samples / frame.sample_rate
-            if seconds > max_seconds:
-                raise _too_long(max_seconds)
+                raise UnsupportedAudioError(INVALID_AUDIO_MESSAGE) from None
+            if frame is not None:
+                _check_rate(frame.sample_rate)
+                if frame.sample_rate:
+                    seconds += frame.samples / frame.sample_rate
+                if seconds > max_seconds:
+                    raise _too_long(max_seconds)
+            try:
+                for out in resampler.resample(frame):  # None flushes the resampler
+                    wav_file.writeframes(out.to_ndarray().tobytes())
+            except Exception:
+                raise UnsupportedAudioError(INVALID_AUDIO_MESSAGE) from None
+            if frame is None:
+                break
+        if not wav_file.getnframes():
+            raise EmptyAudioError()
+    return buf.getvalue()
 
 
 def _wav_seconds(wav_bytes: bytes) -> float:
@@ -117,10 +134,10 @@ def _wav_seconds(wav_bytes: bytes) -> float:
 
 
 def convert_to_wav(audio_bytes: bytes, suffix: str = ".ogg", max_seconds: float | None = None) -> bytes:
-    """Convert audio bytes to 16kHz mono WAV using ffmpeg.
+    """Convert an upload to 16 kHz mono 16-bit WAV, the only form a model is given.
 
-    If ffmpeg is not available, returns the original bytes and lets
-    the backend handle format detection.
+    ffmpeg converts it, reading only ALLOWED_INPUT_FORMATS; input it refuses raises UnsupportedAudioError. When
+    ffmpeg is not installed or runs out of time, PyAV decodes it in-process with the same formats.
 
     Either way, audio longer than max_seconds (by default MAX_INPUT_AUDIO_SECONDS)
     raises UnsupportedAudioError.
@@ -140,9 +157,12 @@ def convert_to_wav(audio_bytes: bytes, suffix: str = ".ogg", max_seconds: float 
         try:
             subprocess.run(
                 [
-                    "ffmpeg", "-y",
+                    "ffmpeg", "-y", "-nostdin",
+                    "-format_whitelist", ALLOWED_INPUT_FORMATS,
+                    "-protocol_whitelist", "file",
                     "-i", str(infile),
-                    "-ar", "16000",
+                    "-vn",
+                    "-ar", str(CONVERTED_SAMPLE_RATE),
                     "-ac", "1",
                     "-t", f"{stop_at:.3f}",
                     "-fs", str(max_output_bytes),
@@ -154,11 +174,12 @@ def convert_to_wav(audio_bytes: bytes, suffix: str = ".ogg", max_seconds: float 
                 timeout=30,
             )
             converted = outfile.read_bytes()
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
-            # ffmpeg not available, failed or too slow; return original. The backend
-            # decodes all of it, so count its length first.
-            check_decoded_length(audio_bytes, max_seconds)
-            return audio_bytes
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode < 0:  # killed by a signal (out of memory, say): the server's failure
+                raise RuntimeError(f"ffmpeg was stopped by signal {-exc.returncode}") from None
+            raise UnsupportedAudioError(INVALID_AUDIO_MESSAGE) from None
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            return _decode_with_pyav(audio_bytes, max_seconds)
     try:
         seconds = _wav_seconds(converted)
     except (EOFError, wave.Error, ZeroDivisionError):

@@ -84,7 +84,7 @@ describe('views/reader/library', () => {
   it('[RL-02] a refused API key offers Open Settings instead of Try again', async () => {
     ctx = await readerEnv({ routes: { 'GET /v1/reader/documents': () => json(401, { detail: 'Invalid API key' }) } });
     const empty = $('rd-empty');
-    assert.equal(textOf(empty.querySelector('.empty__title')), 'API key needed');
+    assert.equal(textOf(empty.querySelector('.empty__title')), 'Signed out');
     assert.equal(empty.querySelector('details'), null, "the refusal is the connection banner's to give");
     assert.equal($('rd-add').hidden, true);
     ctx.env.click(empty.querySelector('[data-action="open-settings"]'));

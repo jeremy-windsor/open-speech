@@ -475,7 +475,7 @@ describe('settings/assistant-connection: the area', () => {
     }
     assert.ok(describedBy('se-ai-conn-key').includes('se-ai-conn-key-state'), 'set or not set is read with the key field');
     assert.match(textOf($('se-ai-conn-help')), /calls this address/);
-    assert.match(textOf($('se-ai-conn-help')), /OS_API_KEY/);
+    assert.match(textOf($('se-ai-conn-help')), /Only admins can change it/);
     assert.equal(shown('se-ai-conn-dirty'), false);
     assert.equal($('se-ai-conn-save').getAttribute('aria-disabled'), 'true', 'nothing to save yet');
     assert.equal($('se-ai-conn-revert').getAttribute('aria-disabled'), 'false', 'something is saved');

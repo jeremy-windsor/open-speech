@@ -55,13 +55,14 @@ STT_COMPUTE_TYPE=float16
 TTS_DEVICE=cuda
 ```
 
-Batch job uploads and the batch job database go next to `OS_STUDIO_DB_PATH`. Every other setting is in
-[Configuration](CONFIGURATION.md).
+Batch job uploads, the batch job database and the accounts (`auth.db`) go next to `OS_STUDIO_DB_PATH`. Every other
+setting is in [Configuration](CONFIGURATION.md).
 
 `uv run --env-file` reads `.env` by rules of its own ([Writing values in .env](CONFIGURATION.md#writing-values-in-env)):
-single-quote a value that holds a `$`, a double quote, a blank or a backslash, as in `OS_API_KEY='Xk9$mP2q'` or
-`OS_ASSISTANT_EXTRA_BODY='{"top_k": 20}'`, and write an apostrophe as `\'`, as in `OS_API_KEY=Xk9\'mP2q`. Otherwise
-uv cuts the value, or stops reading `.env` at that line and leaves every setting below it unset.
+single-quote a value that holds a `$`, a double quote, a blank or a backslash, as in
+`OS_ASSISTANT_API_KEY='Xk9$mP2q'` or `OS_ASSISTANT_EXTRA_BODY='{"top_k": 20}'`, and write an apostrophe as `\'`, as
+in `OS_ASSISTANT_API_KEY=Xk9\'mP2q`. Otherwise uv cuts the value, or stops reading `.env` at that line and leaves
+every setting below it unset.
 
 Then start the server:
 
@@ -70,7 +71,8 @@ uv run --frozen --env-file .env python -m src.main
 # A CUDA install: uv run --no-sync --env-file .env python -m src.main
 ```
 
-It listens on `http://localhost:8100` (web UI at `/web`). To keep HTTPS, remove `OS_SSL_ENABLED=false`
+It listens on `http://localhost:8100` (web UI at `/web`); sign in as `admin` with the password `admin` and choose a
+new one ([First run](../README.md#first-run)). Over plain HTTP, signing in works on `localhost` only. To keep HTTPS, remove `OS_SSL_ENABLED=false`
 and set both `OS_SSL_CERTFILE` and `OS_SSL_KEYFILE` to a writable cert/key path; Open Speech generates a
 self-signed pair there if neither file exists yet. If only one of the two files exists, startup stops
 instead of overwriting it. Generating the pair runs the `openssl` program, which must then be on `PATH` (Linux and
@@ -105,7 +107,7 @@ Put Node.js and ffmpeg on `PATH` to exercise browser behavior and real audio enc
 Node.js 22.18 or newer also runs the client-js checks in `tests/test_client_sdk.py`, which load
 `client-js/src/index.ts` without a build step; older versions skip them.
 Six Kokoro unit tests require the optional
-Torch runtime. Windows skips the four symlink tests only when the account lacks symbolic-link privilege; Linux
+Torch runtime. Windows skips the three symlink tests only when the account lacks symbolic-link privilege; Linux
 still exercises them.
 The JavaScript SDK's own tests (`client-js/tests/index.test.ts`) use the Node.js test runner: the
 suite runs them through `tests/test_client_sdk.py`, and `node --test client-js/tests/index.test.ts`
@@ -124,8 +126,8 @@ python scripts/smoke_openai_api.py --url https://localhost:8100 --insecure
 
 It checks `/health` and `/v1/models`, synthesizes a Kokoro WAV through `/v1/audio/speech`, transcribes
 it back, checks the `text`, `srt`, `vtt`, and `verbose_json` formats, and tries the OpenAI model names
-`tts-1` and `whisper-1`. `--insecure` accepts the self-signed certificate. If `OS_API_KEY` is set in
-your shell, the script sends it. The first run can take minutes while model weights download; exit
+`tts-1` and `whisper-1`. `--insecure` accepts the self-signed certificate. It sends the API token in
+`OPEN_SPEECH_TOKEN` ([API tokens](SECURITY.md#api-tokens)), so set that in your shell first. The first run can take minutes while model weights download; exit
 code `0` means every check passed.
 
 ## Building images

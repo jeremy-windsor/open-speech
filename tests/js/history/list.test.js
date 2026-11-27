@@ -505,10 +505,10 @@ describe('states', () => {
     assert.equal(t.$('hi-more').hidden, false, 'Load more can be tried again');
   });
 
-  it('[HI-10] an API-key refusal says "API key needed" with Open Settings', async () => {
+  it('[HI-10] an API-key refusal says "Signed out" with Open Settings', async () => {
     t = await historyEnv({ server: mixed(), routes: { 'GET /api/history': () => json(401, { error: { message: 'Invalid API key' } }) } });
     const banner = t.$('hi-banner');
-    assert.equal(banner.querySelector('.banner__title').textContent, 'API key needed');
+    assert.equal(banner.querySelector('.banner__title').textContent, 'Signed out');
     assert.ok([...banner.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Open Settings'));
   });
 

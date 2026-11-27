@@ -12,12 +12,11 @@ from wyoming.error import Error
 from wyoming.event import Event
 
 from src.audio.postprocessing import process_tts_chunks
-from src.audio.resample import StreamingResampler, resample
-from src.cache.tts_cache import PCM_SAMPLE_RATE, get_shared_tts_cache
+from src.audio.resample import StreamingResampler
 from src.config import settings
 from src.pronunciation.dictionary import PronunciationDictionary
 from src.services.tts import run_on_provider, validate_tts_input_limit
-from src.tts.pipeline import encode_pcm, float32_to_int16
+from src.tts.pipeline import float32_to_int16
 from src.utils.redact import redact_paths
 
 if TYPE_CHECKING:
@@ -33,8 +32,6 @@ WYOMING_CHANNELS = 1
 # Used only when a backend cannot report its native rate.
 DEFAULT_TTS_SAMPLE_RATE = 24000
 
-# The same instance as /v1/audio/speech: one lock orders every write and eviction.
-_tts_cache = get_shared_tts_cache(settings.tts_cache_dir, settings.tts_cache_max_mb, settings.tts_cache_enabled)
 _pronunciation_dict = PronunciationDictionary(settings.tts_pronunciation_dict or None)
 
 
@@ -52,11 +49,6 @@ def _sample_rate_for_model(tts_router: TTSRouter, model_id: str) -> int:
         except Exception:
             logger.warning("Could not determine sample rate for %s", model_id, exc_info=True)
     return DEFAULT_TTS_SAMPLE_RATE
-
-
-def _encode_cache_pcm(chunks: list[np.ndarray], source_rate: int) -> bytes:
-    """Encode audio as cache PCM, resampled the way /v1/audio/speech does before caching."""
-    return encode_pcm(resample(np.concatenate(chunks), source_rate, PCM_SAMPLE_RATE))
 
 
 def _to_wyoming_pcm(chunks: list[np.ndarray], source_rate: int) -> list[bytes]:
@@ -79,39 +71,23 @@ def _to_wyoming_pcm(chunks: list[np.ndarray], source_rate: int) -> list[bytes]:
     return [float32_to_int16(piece).tobytes() for piece in pieces if piece.size]
 
 
-def _prepare(text: str, voice_id: str, model_id: str, tts_router: TTSRouter) -> tuple[str, dict, list[bytes] | None]:
-    """Return the spoken text, its cache key, and the cached utterance as Wyoming PCM, if any.
+def _prepare(text: str, model_id: str, tts_router: TTSRouter) -> str:
+    """Return the text to speak after the pronunciation dictionary, checked against the model's limit.
 
-    Blocking (dictionary, cache files): runs in a worker thread.
+    Blocking (dictionary, a worker's manifest): runs in a worker thread. Wyoming has no sign-in, so nothing it says is
+    kept: nothing is saved and the speech cache is not used.
     """
     text = _pronunciation_dict.apply(text)
     if not text.strip():
-        # Nothing is left to say, as when the dictionary removes every word: an utterance with no audio, since the
-        # models refuse an empty text.
-        return text, {}, []
+        return text
     limit_error = validate_tts_input_limit(tts_router=tts_router, model_id=model_id, text=text)
     if limit_error:
         raise InputTooLongError(limit_error)
-
-    # /v1/audio/speech shares these entries, so they follow its key and 24 kHz PCM format.
-    cache_key = {
-        "text": text,
-        "voice": voice_id,
-        "speed": 1.0,
-        "fmt": "pcm",
-        "model": model_id,
-        "trim": settings.tts_trim_silence,
-        "normalize": settings.tts_normalize_output,
-    }
-    cached_pcm = _tts_cache.get(**cache_key) if settings.tts_cache_enabled else None
-    if cached_pcm:
-        pcm = np.frombuffer(cached_pcm, dtype=np.int16)
-        return text, cache_key, _to_wyoming_pcm([pcm.astype(np.float32) / 32767.0], PCM_SAMPLE_RATE)
-    return text, cache_key, None
+    return text
 
 
-def _synthesize(text: str, voice_id: str, model_id: str, tts_router: TTSRouter, cache_key: dict) -> list[bytes]:
-    """Synthesize the utterance as Wyoming PCM pieces and cache it; runs on the provider's thread."""
+def _synthesize(text: str, voice_id: str, model_id: str, tts_router: TTSRouter) -> list[bytes]:
+    """Synthesize the utterance as Wyoming PCM pieces; runs on the provider's thread."""
     source_rate = _sample_rate_for_model(tts_router, model_id)
     chunks = list(
         process_tts_chunks(
@@ -120,8 +96,6 @@ def _synthesize(text: str, voice_id: str, model_id: str, tts_router: TTSRouter, 
             normalize=settings.tts_normalize_output,
         )
     )
-    if settings.tts_cache_enabled and chunks:
-        _tts_cache.set(**cache_key, audio=_encode_cache_pcm(chunks, source_rate))
     return _to_wyoming_pcm(chunks, source_rate)
 
 
@@ -147,15 +121,14 @@ async def handle_synthesize(
         # The unauthenticated port gets the limit /v1/audio/speech enforces.
         if len(text) > settings.tts_max_input_length:
             raise InputTooLongError(f"Input too long. Max: {settings.tts_max_input_length} characters")
-        spoken, cache_key, pcm_pieces = await asyncio.to_thread(
-            _prepare, text, voice_id, model_id, tts_router
-        )
-        if pcm_pieces is None:
+        spoken = await asyncio.to_thread(_prepare, text, model_id, tts_router)
+        # Nothing is left to say (the dictionary removed every word): an utterance with no audio, since the models
+        # refuse an empty text.
+        pcm_pieces: list[bytes] = []
+        if spoken.strip():
             # Waits for the provider's synthesis lock on the provider's own thread, so a queue
             # behind a busy provider holds no thread of the shared default executor.
-            pcm_pieces = await run_on_provider(
-                tts_router, model_id, _synthesize, spoken, voice_id, model_id, tts_router, cache_key
-            )
+            pcm_pieces = await run_on_provider(tts_router, model_id, _synthesize, spoken, voice_id, model_id, tts_router)
     except InputTooLongError as exc:
         await write_event(Error(text=str(exc), code="input_too_long").event())
         return False

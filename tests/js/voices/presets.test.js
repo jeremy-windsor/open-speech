@@ -4,7 +4,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { assertAccessibleNames, accessibleName } from '../harness/a11y.js';
-import { voicesEnv, presets, json, load } from './helpers.js';
+import { voicesEnv, presets, namedVoices, json, load } from './helpers.js';
 
 let ctx;
 afterEach(() => ctx?.env.restore());
@@ -40,6 +40,49 @@ describe('views/voices presets', () => {
     assert.deepEqual(ctx.$$('#vo-voices-list .vo-card__nopresets').map(text), ['No presets use it yet.', 'No presets use it yet.']);
     assert.equal(ctx.$('#vo-voices-list .vo-group'), null, 'no group of presets without a named voice');
     assert.ok(document.getElementById('vo-named-n1-new'));
+  });
+
+  it('[SE-05] a shared preset (imported for every account) says so and offers only Use in Speak and Default in Speak', async () => {
+    const data = presets();
+    data.profiles[1] = { ...data.profiles[1], shared: true };
+    ctx = await voicesEnv({ sub: 'presets', routes: { 'GET /api/profiles': () => json(200, data) } });
+    assert.equal(text(row('p2').querySelector('.vo-preset__badge')), 'Shared');
+    assert.ok(document.getElementById('vo-preset-p2-use') && toggle('p2'));
+    for (const id of ['vo-preset-p2-edit', 'vo-preset-p2-rename', 'vo-preset-p2-more']) {
+      assert.equal(document.getElementById(id), null, `${id}: nobody changes a shared preset`);
+    }
+    assert.ok(document.getElementById('vo-preset-p1-rename'), 'an own preset keeps its actions');
+  });
+
+  it('[SE-05] an admin gets a menu on a shared preset and a shared named voice with Delete only, which says it goes for every account', async () => {
+    let data = presets();
+    data.profiles[1] = { ...data.profiles[1], shared: true };
+    const named = namedVoices();
+    named.voices[1] = { ...named.voices[1], shared: true };
+    ctx = await voicesEnv({ sub: 'presets', routes: {
+      'GET /api/profiles': () => json(200, data), 'GET /api/voices/identities': () => json(200, named),
+    } });
+    assert.equal(document.getElementById('vo-preset-p2-more'), null, 'no menu until the account is known to be an admin');
+    ctx.app.set({ account: { checked: true, user: { id: 1, username: 'boss', role: 'admin' }, mustChange: false } });
+    await ctx.settle();
+    for (const key of ['preset-p2', 'named-n2']) {
+      const items = [...document.getElementById(`vo-${key}-menu`).querySelectorAll('[role="menuitem"]')];
+      assert.deepEqual(items.map((item) => item.getAttribute('data-menu-action')), ['delete'], key);
+      assert.equal(document.getElementById(`vo-${key}-rename`), null, `${key}: nobody renames a shared one`);
+    }
+    assert.equal(document.getElementById('vo-preset-p2-edit'), null);
+    await ctx.menu('vo-named-n2-more', 'delete');
+    assert.match(ctx.confirmText().message, /^It is shared: it goes for every account\. Every version of Alex is removed\./);
+    await ctx.answerConfirm(false);
+    await ctx.menu('vo-preset-p2-more', 'delete');
+    assert.equal(ctx.confirmText().message, 'It is shared: it goes for every account. Named voices and recordings it uses are kept.');
+    data = { ...data, profiles: data.profiles.filter((p) => p.id !== 'p2') };
+    await ctx.answerConfirm(true);
+    assert.equal(ctx.calls('DELETE /api/profiles/:id')[0].path, '/api/profiles/p2');
+    assert.equal(row('p2'), null);
+    ctx.app.set({ account: { checked: true, user: { id: 2, username: 'mia', role: 'member' }, mustChange: false } });
+    await ctx.settle();
+    assert.equal(document.getElementById('vo-named-n2-more'), null, 'a member gets none');
   });
 
   it('[SE-05] Use in Speak hands the preset to Speak with the apply-preset intent', async () => {

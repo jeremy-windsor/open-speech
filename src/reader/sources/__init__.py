@@ -21,11 +21,29 @@ def _stem(filename: str) -> str:
     return PurePosixPath(filename.replace("\\", "/")).stem.replace("_", " ").strip() or "Untitled"
 
 
+def _utf16_without_bom(data: bytes) -> str | None:
+    """The codec of UTF-16 text with no byte-order mark, told by its zero bytes: Latin-script UTF-16 has one in every
+    other byte, on the same side, which no 8-bit text or UTF-8 has. Such bytes are also valid UTF-8, with a NUL after
+    every letter."""
+    sample = data[:4096]
+    if len(sample) < 4 or len(sample) % 2:
+        return None
+    even, odd = sample[0::2].count(0), sample[1::2].count(0)
+    half = len(sample) // 2
+    if odd >= half * 0.4 and even <= half * 0.05:
+        return "utf-16-le"
+    if even >= half * 0.4 and odd <= half * 0.05:
+        return "utf-16-be"
+    return None
+
+
 def _decode(data: bytes, declared: str | None = None) -> str:
-    # UTF-16 only with a byte-order mark: without one, almost any even-length
-    # Windows-1252 text "decodes" as UTF-16 into CJK characters.
+    # UTF-16 with a byte-order mark, or with the zero bytes of Latin-script UTF-16: without either, almost any
+    # even-length Windows-1252 text "decodes" as UTF-16 into CJK characters.
     if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         return data.decode("utf-16")
+    if codec := _utf16_without_bom(data):
+        return data.decode(codec, errors="replace")  # a stray last byte or a lone half is no reason to refuse
     if declared and declared != "utf-8":
         # A page's BOM or charset holds for all of it, as in a browser.
         return decode_declared(data, declared)
@@ -38,14 +56,16 @@ def _decode(data: bytes, declared: str | None = None) -> str:
     return data.decode("latin-1")
 
 
-def parse_upload(filename: str, data: bytes, *, title: str | None = None, max_uncompressed: int) -> Document:
+def parse_upload(
+    filename: str, data: bytes, *, title: str | None = None, max_uncompressed: int, max_chars: int | None = None
+) -> Document:
     """Parse an uploaded file by its extension."""
     suffix = PurePosixPath(filename.lower().replace("\\", "/")).suffix
     if suffix not in SUPPORTED_EXTENSIONS:
         allowed = ", ".join(sorted(SUPPORTED_EXTENSIONS))
         raise ValueError(f"Unsupported file type {suffix or '(none)'}; use one of {allowed}")
     if suffix == ".epub":
-        document = parse_epub(data, max_uncompressed=max_uncompressed)
+        document = parse_epub(data, max_uncompressed=max_uncompressed, max_chars=max_chars)
     elif suffix in {".html", ".htm", ".xhtml"}:
         document = parse_html(_decode(data, declared_encoding(data)))
     else:

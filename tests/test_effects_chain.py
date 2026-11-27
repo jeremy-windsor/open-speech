@@ -137,3 +137,12 @@ def test_apply_chain_empty_returns_unchanged_audio():
     samples = np.random.randn(1000).astype(np.float32) * 0.1
     out = apply_chain(samples, 24000, [])
     assert np.allclose(out, samples)
+
+
+def test_an_unknown_effect_is_refused_and_case_does_not_matter():
+    from src.effects.chain import effect_parameter_error
+
+    assert "Unknown effect 'echo'" in effect_parameter_error([{"type": "echo"}])
+    assert effect_parameter_error([{"type": "PITCH", "semitones": 2}]) is None
+    assert "must be a number" in effect_parameter_error([{"type": "Pitch", "semitones": 99}])
+    assert "must be an object" in effect_parameter_error(["pitch"])

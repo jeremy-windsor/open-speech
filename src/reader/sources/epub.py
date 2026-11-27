@@ -9,7 +9,14 @@ import zlib
 from urllib.parse import unquote
 from xml.etree import ElementTree
 
-from src.reader.document import HEADING, Block, Chapter, Document, normalize_space
+from src.reader.document import (
+    HEADING,
+    Block,
+    Chapter,
+    Document,
+    DocumentTooLongError,
+    normalize_space,
+)
 from src.reader.sources.html import ParsedPage, declared_encoding, decode_declared, parse_page
 
 _CONTAINER_NS = "{urn:oasis:names:tc:opendocument:xmlns:container}"
@@ -39,12 +46,21 @@ class _Members:
     def __contains__(self, name: str) -> bool:
         return name in self._infos
 
-    def read(self, name: str) -> bytes:
+    def sizes(self, name: str) -> tuple[int, int]:
+        """A member's declared and packed sizes; zipfile unpacks no more than the declared size."""
+        info = self._infos.get(name)
+        return (info.file_size, info.compress_size) if info else (0, 0)
+
+    def read(self, name: str, limit: int | None = None) -> bytes:
+        """A member's bytes; with ``limit``, at most ``limit + 1`` of them are unpacked."""
         info = self._infos.get(name)
         if info is None:
             raise ValueError(f"EPUB is missing {name}")
         try:
-            return self._zf.read(info)
+            if limit is None:
+                return self._zf.read(info)
+            with self._zf.open(info) as member:
+                return member.read(limit + 1)
         except (zipfile.BadZipFile, NotImplementedError, RuntimeError, zlib.error, EOFError) as exc:
             raise ValueError(f"EPUB file {name} is corrupt or uses unsupported compression") from exc
 
@@ -188,7 +204,18 @@ def _titled(label: str, blocks: list[Block]) -> Chapter:
     return Chapter(label, blocks)
 
 
-def parse_epub(data: bytes, *, max_uncompressed: int) -> Document:
+# The XHTML read for each character a document may hold: markup and multi-byte characters included.
+TEXT_BYTES_PER_CHAR = 16
+# Past a megabyte, the content files read may unpack to at most this many times their packed size, all together:
+# real XHTML packs a few to a few tens of times smaller, and files of nothing but markup cost parsing time and hold
+# no text.
+MAX_CONTENT_RATIO = 100
+CONTENT_RATIO_FLOOR = 1024 * 1024
+
+
+def parse_epub(data: bytes, *, max_uncompressed: int, max_chars: int | None = None) -> Document:
+    """Read an EPUB. With ``max_chars``, reading stops with DocumentTooLongError as soon as the text read passes it,
+    or the content files read pass TEXT_BYTES_PER_CHAR bytes for each of its characters."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:
@@ -240,6 +267,7 @@ def parse_epub(data: bytes, *, max_uncompressed: int) -> Document:
 
         files: list[tuple[str, ParsedPage]] = []
         read_paths: set[str] = set()
+        read_bytes = read_chars = declared = packed = 0
         for itemref in spine.iter(f"{_OPF_NS}itemref"):
             if itemref.get("linear") == "no":
                 continue
@@ -254,10 +282,24 @@ def parse_epub(data: bytes, *, max_uncompressed: int) -> Document:
             read_paths.add(path)
             if path in encrypted:
                 raise ValueError("This EPUB is DRM-protected and cannot be read")
-            raw = members.read(path)
+            file_size, compress_size = members.sizes(path)
+            declared, packed = declared + file_size, packed + compress_size
+            if declared > CONTENT_RATIO_FLOOR and declared > MAX_CONTENT_RATIO * max(packed, 1):
+                raise ValueError(f"The EPUB's chapters unpack to more than {MAX_CONTENT_RATIO} times their packed size")
+            budget = None if max_chars is None else max_chars * TEXT_BYTES_PER_CHAR - read_bytes
+            raw = members.read(path, budget)
+            read_bytes += len(raw)
+            if budget is not None and len(raw) > budget:
+                raise DocumentTooLongError(
+                    max_chars, f"The EPUB's chapters are larger than a document of {max_chars:,} characters can be"
+                )
             # Content documents are XML in UTF-8 or UTF-16 (EPUB 3); older books name other encodings.
             markup = decode_declared(raw, declared_encoding(raw, xml=True) or "utf-8")
-            files.append((path, parse_page(markup)))
+            page = parse_page(markup)
+            read_chars += sum(len(block.text) for block, _level in page.blocks)
+            if max_chars is not None and read_chars > max_chars:
+                raise DocumentTooLongError(max_chars)
+            files.append((path, page))
 
         chapters = _chapters_from_toc(files, toc)
         if not chapters:

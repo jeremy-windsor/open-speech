@@ -1,4 +1,4 @@
-// Copy as code: curl, Python and JavaScript for the current request, never with the key.
+// Copy as code: curl, Python and JavaScript for the current request, with an API token read from the environment.
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { toCurl, toPython, toJs, shellQuote, pyLiteral } from '../../../src/static/js/views/speak/code.js';
@@ -26,14 +26,14 @@ describe('views/speak/code (pure)', () => {
     assert.equal(shellQuote("a'b"), "'a'\\''b'");
   });
 
-  it('with a key set, every variant reads it from the environment and never embeds it', () => {
+  it('with a token, every variant reads it from the environment and never embeds it', () => {
     const curl = toCurl(req, { origin: 'https://speech.lan', hasKey: true });
     const py = toPython(req, { origin: 'https://speech.lan', hasKey: true });
     const js = toJs(req, { origin: 'https://speech.lan', hasKey: true });
-    assert.ok(curl.includes('-H "Authorization: Bearer $OPEN_SPEECH_API_KEY"'));
-    assert.ok(py.includes('os.environ["OPEN_SPEECH_API_KEY"]'));
+    assert.ok(curl.includes('-H "Authorization: Bearer $OPEN_SPEECH_TOKEN"'));
+    assert.ok(py.includes('os.environ["OPEN_SPEECH_TOKEN"]'));
     assert.ok(py.startsWith('import os'));
-    assert.ok(js.includes('process.env.OPEN_SPEECH_API_KEY'));
+    assert.ok(js.includes('process.env.OPEN_SPEECH_TOKEN'));
     for (const code of [curl, py, js]) assert.ok(!code.includes(SECRET));
   });
 
@@ -52,14 +52,14 @@ describe('views/speak/code (pure)', () => {
 });
 
 describe('views/speak copy as code (view)', () => {
-  it('the More menu copies the current setup as curl, Python or JavaScript, without the key', async () => {
+  it('the More menu copies the current setup as curl, Python or JavaScript, with the token from the environment', async () => {
     t = await mountSpeak({
       seed: { 'open-speech-api-key': SECRET },
       beforeShow: async () => { (await load('core/auth.js')).init(); },
     });
     await ready(t);
     type(t, 'Copy me.');
-    for (const [act, needle] of [['curl', '$OPEN_SPEECH_API_KEY'], ['python', 'os.environ'], ['js', 'process.env']]) {
+    for (const [act, needle] of [['curl', '$OPEN_SPEECH_TOKEN'], ['python', 'os.environ'], ['js', 'process.env']]) {
       t.env.click(t.$('sp-more'));
       await settle(t.env);
       t.env.click(t.$('sp-more-menu').querySelector(`[data-more="${act}"]`));

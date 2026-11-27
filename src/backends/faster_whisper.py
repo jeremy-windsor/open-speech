@@ -15,9 +15,11 @@ import wave
 from pathlib import Path
 from typing import Any, Iterator
 
+from src.backends.base import ModelFetchRunningError
 from src.config import hf_hub_cache_dir, settings
 from src.formatters import _fmt_time_srt, _fmt_time_vtt
 from src.models import LoadedModelInfo
+from src.utils.hf_cache import hub_repo_complete
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +131,9 @@ class FasterWhisperBackend:
         # built from them or its cache is deleted.
         self._fetches: dict[str, concurrent.futures.Future] = {}
         self._fetched_paths: dict[str, str] = {}
+        # Under _lock: models whose cache folder is being deleted; a fetch of one waits for _deleted.
+        self._deleting: set[str] = set()
+        self._deleted = threading.Condition(self._lock)
 
     def load_model(self, model_id: str, _model_path: str | None = None) -> None:
         """Load a faster-whisper model into memory, downloading its files first if needed."""
@@ -187,6 +192,8 @@ class FasterWhisperBackend:
             done.set_result(model_id)  # WhisperModel reads a local directory as is
             return done
         with self._lock:
+            while model_id in self._deleting:  # its files are going: fetch them anew once they have
+                self._deleted.wait()
             future = self._fetches.get(model_id)
             if future is not None:
                 return future
@@ -314,6 +321,8 @@ class FasterWhisperBackend:
                 if not p.is_dir() or p.name.startswith("."):
                     continue
                 if p.name.startswith("models--"):
+                    if not hub_repo_complete(p):
+                        continue
                     # Convert models--Org--Name -> Org/Name
                     parts = p.name.split("--", 2)
                     if len(parts) == 3:
@@ -333,8 +342,8 @@ class FasterWhisperBackend:
         else:
             # Default HF cache: directories named models--Org--Name
             for p in cache_dir.iterdir():
-                if not p.is_dir() or not p.name.startswith("models--"):
-                    continue
+                if not p.is_dir() or not p.name.startswith("models--") or not hub_repo_complete(p):
+                    continue  # a download that stopped half-way is not a downloaded model
                 parts = p.name.split("--", 2)
                 if len(parts) != 3:
                     continue
@@ -389,15 +398,26 @@ class FasterWhisperBackend:
         return None
 
     def delete_cached_model(self, model_id: str) -> bool:
-        """Delete a model from the cache. Returns True if found and deleted."""
+        """Delete a model from the cache. Returns True if found and deleted. Refused with ModelFetchRunningError
+        while a fetch of it runs, as it would write the files back."""
         with self._lock:
+            if model_id in self._fetches:
+                raise ModelFetchRunningError(
+                    f"{model_id}'s files are being downloaded; delete them once the download has finished."
+                )
             self._fetched_paths.pop(model_id, None)
-        p = self._find_cache_path(model_id)
-        if p and p.exists():
-            shutil.rmtree(p)
-            logger.info("Deleted cached model %s from %s", model_id, p)
-            return True
-        return False
+            self._deleting.add(model_id)  # no fetch of it starts while the files go; status reads go on
+        try:
+            p = self._find_cache_path(model_id)
+            if p and p.exists():
+                shutil.rmtree(p)
+                logger.info("Deleted cached model %s from %s", model_id, p)
+                return True
+            return False
+        finally:
+            with self._lock:
+                self._deleting.discard(model_id)
+                self._deleted.notify_all()
 
     def is_model_cached(self, model_id: str) -> bool:
         """Check if a model exists in the cache."""

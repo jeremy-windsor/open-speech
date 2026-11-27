@@ -52,6 +52,7 @@ from src.config import (
     ASSISTANT_REASONING_EFFORTS,
     ASSISTANT_THINKING_MODES,
 )
+from src.utils.text import InvalidJSONError, has_lone_surrogate, parse_json
 
 logger = logging.getLogger(__name__)
 
@@ -173,17 +174,6 @@ class EffectiveSettings:
 
 
 # ── Validation ───────────────────────────────────────────────────────────────
-
-
-def has_lone_surrogate(text: str) -> bool:
-    """Whether ``text`` holds a UTF-16 surrogate code point: half of a pair, such as half an emoji (the JSON escape
-    ``"\\ud83d"``, which a JavaScript ``slice`` can leave). UTF-8 can't encode one (RFC 3629, section 3), so such text
-    can be neither stored nor sent to the AI server."""
-    try:
-        text.encode("utf-8")
-    except UnicodeEncodeError:
-        return True
-    return False
 
 
 def lone_surrogate_message(where: str) -> str:
@@ -534,8 +524,8 @@ class _Store:
     @staticmethod
     def _parse(path: Path) -> dict[str, dict[str, Any]]:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            data = parse_json(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, InvalidJSONError) as exc:
             logger.warning("Ignoring the unreadable AI preset file %s (%s); using the built-in presets", path, exc)
             return {}
         entries = data.get("presets") if isinstance(data, dict) else None

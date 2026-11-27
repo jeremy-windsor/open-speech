@@ -72,15 +72,16 @@ both read as written, while `$$` works under Compose only). It is sent only to t
 and only with the certificate check it was set with: turning **Check TLS certificate** off for an https server
 needs the key again in the same save.
 
-On a network other people use, set `OS_API_KEY`, because anyone who can use the API can change the
-connection and the presets. `OS_ASSISTANT_CONNECTION_LOCKED=true` keeps the connection in `.env` only.
+Only an admin changes the connection, the saved assistants and the presets. Every account, members too, picks one
+of the saved assistants as its own (in Talk, or `POST /api/assistant/assistants/{id}/activate`) and sees only each
+one's name, host and model. `OS_ASSISTANT_CONNECTION_LOCKED=true` keeps the connection in `.env` only, for everyone.
 
-To check it from a shell instead (add `-H "Authorization: Bearer $OS_API_KEY"` when the server has a key):
+To check it from a shell instead, with an admin's API token ([API tokens](SECURITY.md#api-tokens)):
 
 ```bash
-curl -sk https://localhost:8100/api/assistant
+curl -sk -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" https://localhost:8100/api/assistant
 curl -sk -X POST https://localhost:8100/api/assistant/connection/check \
-  -H "Content-Type: application/json" -d '{}'
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" -H "Content-Type: application/json" -d '{}'
 ```
 
 The first says `"enabled": true` and the AI server's host. The second lists the server's models.
@@ -164,7 +165,7 @@ Talk over the reply to stop it and ask something else; "mm-hmm" lets it go on. U
 uv run --frozen python examples/voice_chat.py --preset short-answers
 uv run --frozen python examples/voice_chat.py --voice "af_bella(2)+af_sky(1)"
 uv run --frozen python examples/voice_chat.py --no-interrupt      # speakers, no headphones
-uv run --frozen python examples/voice_chat.py --api-key "$OS_API_KEY"
+uv run --frozen python examples/voice_chat.py --token "$OPEN_SPEECH_TOKEN"
 uv run --frozen python examples/voice_chat.py --list-devices
 uv run --frozen python examples/voice_chat.py --device 2 --output-device 4
 ```
@@ -195,6 +196,7 @@ The same from a shell, here a typed question answered aloud in `af_heart`:
 
 ```bash
 curl -sk -X POST https://localhost:8100/api/assistant/ask \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"input": {"kind": "text", "text": "Why is the sky blue?"}, "output": {"speech": {"voice": "af_heart", "format": "wav"}}}'
 ```
@@ -211,6 +213,7 @@ preset:
 
 ```bash
 curl -sk -X POST https://localhost:8100/api/assistant/ask \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"preset": "voice", "input": {"kind": "document", "document_id": "ID", "block": 4, "sentence": 1}, "question": "Explain this to me."}'
 ```
@@ -226,6 +229,7 @@ id. Then start a job with the `book` preset, or your own:
 
 ```bash
 curl -sk -X POST https://localhost:8100/v1/reader/documents/DOCUMENT_ID/assistant \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"preset": "book", "overrides": {"user_template": "Retell this for a ten-year-old:\n\n{text}"}, "title": "For kids"}'
 ```
@@ -233,7 +237,7 @@ curl -sk -X POST https://localhost:8100/v1/reader/documents/DOCUMENT_ID/assistan
 It answers `202` with the job's `id`. Follow it:
 
 ```bash
-curl -sk https://localhost:8100/v1/reader/assistant-jobs/JOB_ID
+curl -sk -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" https://localhost:8100/v1/reader/assistant-jobs/JOB_ID
 ```
 
 Each chapter shows `pieces_done` of `pieces`, and its `text` once it's done. When the job is `done`,
@@ -280,8 +284,8 @@ Fail:
   shorter answers in the prompt.
 - Talk says "The AI assistant is off", or Ask AI doesn't appear: no URL is set or saved.
 - The script prints "The server's AI assistant is off": no URL is set or saved, or TTS is off.
-- The script stops with `[refused] close code 4001: Invalid or missing API key`: the server has `OS_API_KEY` set
-  and the key is missing or wrong (pass `--api-key`). `close code 4004` means the server has
+- The script stops with `[refused] close code 4001: Sign in to continue`: the API token is missing, wrong,
+  revoked or expired (pass `--token`). `close code 4004` means the server has
   `OS_REALTIME_ENABLED=false`.
 
 ## Settings, presets and the three layers
@@ -529,9 +533,8 @@ More about a turn:
   `error` event.
 - **The conversation** sends the last `history_turns` exchanges (the answers only, never the thinking),
   plus any unanswered question. It lasts as long as the connection: a reconnect starts fresh.
-- **Voices.** Kokoro voices and blends work as they are, and named voices (`voice:<id>`) are resolved. A
-  named voice that doesn't resolve refuses `session.update`; one whose version is a reference recording
-  (a cloned voice) can't be used here.
+- **Voices.** Kokoro voices and blends work as they are, and named voices (`voice:<id>`) are resolved, cloned
+  ones included. A named voice that doesn't resolve refuses `session.update`.
 - **Waiting is busy.** The time the AI takes doesn't count toward `OS_REALTIME_IDLE_TIMEOUT_S`. A client
   that only types sends nothing between questions; an empty `{"type": "session.update", "session": {}}`
   changes nothing and keeps the session open, as Talk does after 30 seconds of sending nothing.
@@ -547,8 +550,8 @@ thinking (dimmed) and the reply, on one `[ai]` line that grows a sentence at a t
 some of it was spoken (a `response.done` with status `incomplete`) adds `[cut off: CODE]`, such as
 `[cut off: assistant_reply_cut_off]` for the token limit. **Use headphones:** the script has no echo cancellation, so through
 speakers the microphone hears the reply and the reply interrupts itself. Without headphones, add
-`--no-interrupt`, which sends `interrupt_response: false`. `--api-key` defaults to the shell's
-`OS_API_KEY`, and `--list-devices`, `--device` and `--output-device` choose the audio devices.
+`--no-interrupt`, which sends `interrupt_response: false`. `--token` (an API token) defaults to the shell's
+`OPEN_SPEECH_TOKEN`, and `--list-devices`, `--device` and `--output-device` choose the audio devices.
 
 ## Book jobs
 
@@ -557,6 +560,7 @@ file, or pasted text; there is no import from a URL), then start a job on the do
 
 ```bash
 curl -sk -X POST https://localhost:8100/v1/reader/documents/DOCUMENT_ID/assistant \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"preset": "book", "overrides": {"user_template": "Summarize this part of \"{chapter}\":\n\n{text}"}, "chapters": [0, 2], "title": "Summary"}'
 ```
@@ -602,6 +606,7 @@ uses it ([Sections](WEB-APP.md#sections)).
 
 ```bash
 curl -sk -X POST https://localhost:8100/api/assistant/ask \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"input": {"kind": "text", "text": "Why is the sky blue?"}, "output": {"speech": {"voice": "af_heart"}}}'
 ```
@@ -700,26 +705,33 @@ The web UI's Settings has an **AI assistant** section:
 
 ## Saved assistants
 
-An assistant is a saved connection with a name, such as one for each AI server you use; one of them is in
-use. Each saves only the fields you give it, and the rest follow `.env`, as `sources` shows. With none saved,
-the `.env` connection is used. They are kept in `assistant-connection.json` (version 2:
-`{"version": 2, "active": id, "assistants": [{id, name, ...fields}]}`); a version 1 file, from a single saved
+An assistant is a saved connection with a name, such as one for each AI server you use. Admins save them, and
+they are the same for every account; each account uses the one it picked, or the server's default until it picks
+one (the first one saved; an admin's pick changes it). Each saves only the fields you give it, and the rest follow
+`.env`, as `sources` shows. With none saved, the `.env` connection is used. They are kept in
+`assistant-connection.json` (version 2: `{"version": 2, "active": id, "assistants": [{id, name, ...fields}]}`, where
+`active` is the default), and each account's pick in `assistant-choices.json`; a version 1 file, from a single saved
 connection, reads as one assistant in use, named after its model, else its server's host, else "Assistant",
-and is written as version 2 on the next save.
+and is written as version 2 on the next save. Assistants a member saved for itself in a build that kept them per
+account (`assistant-connections/<user id>.json`) stay in that file, unused; an admin adds them again to make them
+usable, and the first admin's file becomes `assistant-connection.json` when there is none.
 
 - **`GET /api/assistant/assistants`** answers `{active, locked, env, assistants}`: `active` is the id of the
-  one in use (`null` with none), `env` is the connection view of `.env` alone (what a new assistant starts
-  from), and each assistant is its `id`, `name`, `active` and its connection view (as
-  `GET /api/assistant/connection` below).
-- **`POST /api/assistant/assistants`** takes `name` (1 to 60 characters, unique ignoring case) and any of the
-  connection fields, and answers `201` with the new assistant. The first one saved is put in use.
-- **`PUT /api/assistant/assistants/{id}`** takes `name` and the connection fields, with the rules of the
-  `PUT` below.
-- **`DELETE /api/assistant/assistants/{id}`** answers `204`. Deleting the one in use puts the first one left
-  in use; with none left, `.env` alone. Presets that named it use the one in use.
-- **`POST /api/assistant/assistants/{id}/activate`** puts it in use and answers it.
-- **`POST /api/assistant/assistants/{id}/check`** is the check below, for that assistant: the body's fields
-  over its own.
+  caller's one in use (`null` with none), `env` is the connection view of `.env` alone (what a new assistant
+  starts from), and each assistant is its `id`, `name`, `active` and its connection view (as
+  `GET /api/assistant/connection` below). A member gets only `enabled`, `locked`, `host` and `model` of `env`
+  and of each assistant.
+- **`POST /api/assistant/assistants`** (admins) takes `name` (1 to 60 characters, unique ignoring case) and any
+  of the connection fields, and answers `201` with the new assistant. The first one saved is the default.
+- **`PUT /api/assistant/assistants/{id}`** (admins) takes `name` and the connection fields, with the rules of
+  the `PUT` below.
+- **`DELETE /api/assistant/assistants/{id}`** (admins) answers `204`. Deleting the default makes the first one
+  left the default, and an account that had picked it uses the default; with none left, `.env` alone. Presets
+  that named it use the one in use.
+- **`POST /api/assistant/assistants/{id}/activate`** puts it in use for the caller and answers it. An admin's
+  pick is also the default.
+- **`POST /api/assistant/assistants/{id}/check`** (admins) is the check below, for that assistant: the body's
+  fields over its own.
 
 An unknown id gets `404` `assistant_not_found`, a name already taken `409` `assistant_exists`, and a 51st
 assistant `409` `too_many_assistants`. Each assistant has its own client, built when first used. A change to
@@ -731,7 +743,9 @@ While locked, the list is empty and every change answers `403` `connection_locke
 
 ## The connection
 
-The connection in use is the active assistant's. `GET /api/assistant/connection` answers `{enabled, locked, url, model, api_key_set, api_key_tls_checked,
+The connection in use is the caller's active assistant's. The `PUT`, `DELETE` and check below are an admin's; a
+member's `GET` answers only `{enabled, locked, host, model}`. `GET /api/assistant/connection` answers `{enabled,
+locked, url, model, api_key_set, api_key_tls_checked,
 verify_tls, template_kwargs, max_tokens_field, extra_body, stream, sources}`; `sources` maps each of the eight
 fields to `env`, `saved` or `default`. The key itself is never in an answer, a log, a preset or a job.
 `api_key_tls_checked` is read-only: `true` or `false` says whether the key in use was set with the certificate
@@ -758,7 +772,8 @@ check on (for the `.env` key, the value of `OS_ASSISTANT_VERIFY_TLS`), and it is
   with `param` `url`.
 - **The key stays with its server.** A key is sent only to the origin (scheme, host and port, with 80 and
   443 filled in) of the URL it was saved for, and `OS_ASSISTANT_API_KEY` only to `OS_ASSISTANT_URL`'s
-  origin. A `PUT` that moves the URL to another origin without `api_key` clears the saved key
+  origin, never through a proxy from the environment (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` are not used;
+  `SSL_CERT_FILE` and `SSL_CERT_DIR` still name the certificates the check trusts). A `PUT` that moves the URL to another origin without `api_key` clears the saved key
   (`api_key_set: false`); a change of path, such as `/v1` to `/api/v1`, keeps it. A check of another origin
   sends no key unless its body has `api_key`.
 - **The key stays with its certificate check.** Whether the certificate check was on when a key was saved
@@ -797,12 +812,13 @@ saved value.
 
 - **Your words and your books go to the AI server.** With a server on your network they stay there; a
   cloud API's URL sends them out.
-- **Anyone who can use the API can change the presets and the connection**, and `/check` makes the server
-  call any http or https address its network can reach (answering only the status and model ids). Set
-  `OS_API_KEY` when others can reach the server, or `OS_ASSISTANT_CONNECTION_LOCKED=true` to keep the
-  connection in `.env`.
-- **The saved keys** are kept in plain text in `assistant-connection.json` next to `OS_STUDIO_DB_PATH` (the
-  `./data` volume under Compose), and are never returned or logged.
+- **Only admins change the connection, the assistants and the presets**, and `/check` makes the server call any
+  http or https address its network can reach (answering only the status and model ids). A member only picks one of
+  the saved assistants: no route a member can call takes an address, and a member never sees a URL, key or extra
+  body, the `.env` ones included. `OS_ASSISTANT_CONNECTION_LOCKED=true` keeps the connection in `.env` for admins
+  too.
+- **The saved keys** are kept in plain text in `assistant-connection.json` next to `OS_STUDIO_DB_PATH` (the `./data`
+  volume under Compose), and are never returned or logged.
 - **What is kept.** A voice conversation lasts as long as its connection. Ask AI keeps nothing on the server
   unless you save the answer, except for a long input: it runs as a book job, a long text or transcript is
   kept in the Reader as a document, and the answers are saved as a new one, both of which you can delete.

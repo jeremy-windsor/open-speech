@@ -43,8 +43,7 @@ SILERO_ONNX_SHA256 = "2623a2953f6ff3d2c1e61740c6cdb7168133479b267dfef114a4a3cc5b
 SILERO_CACHE_DIR = Path.home() / ".cache" / "silero-vad"
 # The whole download must finish in this time; one stalled read fails it too.
 SILERO_DOWNLOAD_TIMEOUT_S = 60.0
-# After a failed download, a blocking load (load_vad_model_blocking) fails at once for this long instead of
-# waiting out another download.
+# After a failed download, a load fails at once for this long instead of waiting out another download.
 SILERO_RETRY_AFTER_S = 300.0
 
 # VAD expects 16kHz mono audio
@@ -287,7 +286,8 @@ def _download_model(model_path: Path) -> None:
 async def _ensure_model_file(model_path: Path) -> None:
     """Download the model file unless a valid copy is cached.
 
-    A failed download is not cached: the next session to ask tries again.
+    Within SILERO_RETRY_AFTER_S of a failed download it raises at once, naming that failure, as
+    load_vad_model_blocking does: offline, each voice command or stream would otherwise wait out the download again.
     """
     global _download_attempts, _download_error
     if _model_file_matches(model_path):
@@ -298,6 +298,12 @@ async def _ensure_model_file(model_path: Path) -> None:
             return  # another session just downloaded it
         if _download_attempts != attempts_seen and _download_error is not None:
             raise RuntimeError(f"Silero VAD model download failed: {_download_error}") from _download_error
+        failure = _last_failure
+        if failure is not None and time.monotonic() - failure[0] < SILERO_RETRY_AFTER_S:
+            raise RuntimeError(
+                f"Silero VAD model download failed {time.monotonic() - failure[0]:.0f} s ago "
+                f"(tried again after {SILERO_RETRY_AFTER_S:g} s): {failure[1]}"
+            ) from failure[1]
         if model_path.exists():
             logger.warning(
                 "Cached Silero VAD model at %s does not match %s metadata; re-downloading",

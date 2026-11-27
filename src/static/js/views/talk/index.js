@@ -3,7 +3,7 @@
  * a voice. The engine is session.js (GA /v1/realtime), the pure parts logic.js.
  *
  * The view follows the view-host contract (shell/view-host.js): init() binds the partial once; show() never waits (it renders at once and
- * loads GET /api/assistant, then the presets, in the background; again after 30 s or a new API key); hide()
+ * loads GET /api/assistant, then the presets, in the background; again after 30 s or a sign-in); hide()
  * leaves a conversation running (the mini-player shows it, and brings you back).
  *
  * - Off: when GET /api/assistant says the assistant is off, only the off state shows, with a way to Settings ›
@@ -453,8 +453,8 @@ export function createTalkView(root, deps = {}) {
     let message = api.explain(error).message || 'Something went wrong.';
     let action = { label: 'Retry', action: 'load-retry' };
     if (error && (error.kind === 'auth' || error.kind === 'locked')) {
-      title = 'API key needed';
-      message = "Enter the server's API key in Settings › Connection. Talk loads once the key is accepted.";
+      title = 'Signed out';
+      message = 'Sign in to continue. Talk loads once you have.';
       action = { label: 'Open Settings', action: 'open-settings' };
     } else if (error && error.status === 404) {
       title = "This server doesn't have the AI assistant";

@@ -15,6 +15,9 @@ import { app } from './store.js';
 
 let active = null;      // the current session's entry: {session, handle, released}
 let resumable = null;   // a displaced 'long' session: {session, handle, released}
+// A 'live' session under a clip its own owner plays (Talk's Play on an answer): kept running, its sound paused,
+// and current again when the clip ends. {entry, wasPlaying}
+let beside = null;
 let msOwner = null;     // the entry whose handlers and metadata are on the lock screen (active or resumable)
 let sharedEl = null;
 let primeToken = 0;
@@ -251,7 +254,15 @@ function release(entry, reason = 'released') {
   if (entry.released) return;
   entry.released = true;
   if (typeof entry.onRelease === 'function') safely(() => entry.onRelease(reason));
-  if (active === entry) {
+  if (beside && beside.entry === entry) beside = null;
+  if (active === entry && beside) {
+    // The clip played beside its owner's live session ended: that session is current again, its sound back on.
+    const { entry: live, wasPlaying } = beside;
+    beside = null;
+    active = live;
+    installMediaSession(live);
+    if (wasPlaying) safely(() => live.session.controls.play());
+  } else if (active === entry) {
     active = null;
     clearMediaSession();
     // The displaced Reader is offered again, paused, on the lock screen and in the mini-player.
@@ -308,7 +319,22 @@ export function claim(session) {
   } else {
     entry = makeEntry(session);
   }
-  if (active && !active.released) displace(active);
+  if (active && !active.released) {
+    const { session: current } = active;
+    if (session.kind === 'clip' && current.kind === 'live' && session.owner && session.owner === current.owner) {
+      // The owner plays a clip beside its own live session (Talk's Play on an answer): it goes on, its sound paused.
+      let wasPlaying = false;
+      try { wasPlaying = !!current.getState().playing; } catch { /* a session that can't say */ }
+      safely(() => current.controls.pause && current.controls.pause());
+      beside = { entry: active, wasPlaying };
+    } else {
+      // Another player: the clip goes, and the live session under it is stopped too (not made current again).
+      const under = beside;
+      beside = null;
+      displace(active);
+      if (under && !under.entry.released) displace(under.entry);
+    }
+  }
   active = entry;
   if (session.ephemeral) clearMediaSession();
   else {
@@ -566,7 +592,11 @@ export function pauseAll() {
  */
 export function otherPlayerStarted() {
   const entry = active && !active.released ? active : null;
+  // A live session under the clip is stopped too, not made current again.
+  const under = beside;
+  beside = null;
   if (entry) displace(entry);
+  if (under && !under.entry.released) displace(under.entry);
   if (entry && active === entry) {
     // The displaced Reader: displace() kept it in `resumable`, and it is no longer the current session.
     active = null;
@@ -607,6 +637,7 @@ export function miniPlayerState(state, { immersive = false } = {}) {
 export function __resetForTests() {
   active = null;
   resumable = null;
+  beside = null;
   msOwner = null;
   sharedEl = null;
   primeToken = 0;

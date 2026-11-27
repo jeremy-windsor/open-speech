@@ -19,13 +19,23 @@ _NUMERIC_PARAMETERS = {
 }
 
 
+def _effect_type(fx: dict) -> str:
+    """An effect's type as apply_chain reads it: case doesn't matter ("PITCH" is pitch)."""
+    fx_type = fx.get("type")
+    return fx_type.strip().lower() if isinstance(fx_type, str) else ""
+
+
 def effect_parameter_error(effects: list[dict] | None) -> str | None:
-    """Explain the first effect parameter apply_chain cannot use, or return None."""
+    """Explain the first effect apply_chain cannot use (an unknown type, or a parameter out of range), or return None."""
     for fx in effects or []:
-        fx_type = fx.get("type")
+        if not isinstance(fx, dict):
+            return "Each effect must be an object with a type"
+        fx_type = _effect_type(fx)
+        if fx_type not in SUPPORTED_EFFECTS:
+            return f"Unknown effect {fx.get('type')!r}; use one of {', '.join(sorted(SUPPORTED_EFFECTS))}"
         if fx_type == "reverb" and not isinstance(fx.get("room", "small"), str):
             return "reverb room must be a string"
-        ranges = _NUMERIC_PARAMETERS.get(fx_type, {}) if isinstance(fx_type, str) else {}
+        ranges = _NUMERIC_PARAMETERS.get(fx_type, {})
         for name, (low, high) in ranges.items():
             if name not in fx:
                 continue
@@ -39,7 +49,7 @@ def effect_parameter_error(effects: list[dict] | None) -> str | None:
 def apply_chain(samples: np.ndarray, sample_rate: int, effects: list[dict] | None) -> np.ndarray:
     """Apply ordered list of effects. Each dict: {type: str, ...params}"""
     for fx in (effects or []):
-        fx_type = fx.get("type")
+        fx_type = _effect_type(fx)
         if fx_type == "normalize":
             samples = _normalize(samples, fx.get("target_lufs", -16))
         elif fx_type == "pitch":

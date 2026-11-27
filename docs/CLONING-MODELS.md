@@ -11,6 +11,10 @@ worker's manifest). Breeze TTS 2 also designs a voice from a description, as Qwe
 The in-process models (Kokoro, Piper, Pocket-TTS), `qwen3/0.6b-custom-voice` and `qwen3/1.7b-custom-voice` have
 voices of their own and don't clone.
 
+- [The models](#the-models), [Giving it a voice](#giving-it-a-voice) ([a recording](#a-recording),
+  [a named voice](#a-named-voice-with-a-version-for-the-model), [designing a voice](#designing-a-voice))
+- [What the voice pickers show](#what-the-voice-pickers-show), [Starting the workers](#starting-the-workers)
+
 ## The models
 
 | Model | Languages | Reference recording | Transcript | Live Reader | Text per request |
@@ -61,6 +65,7 @@ Through the API, store the recording once, with its transcript:
 
 ```bash
 curl -k -X POST https://localhost:8100/api/voices/library \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -F 'name=narrator' \
   -F 'transcript=These are the exact words spoken in the reference clip.' \
   -F 'audio=@reference.wav;type=audio/wav'
@@ -70,6 +75,7 @@ Then name it in `voice_library_ref`. Its stored transcript goes with it as `clon
 
 ```bash
 curl -k https://localhost:8100/v1/audio/speech \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{"model": "fish/s2-pro", "voice": "reference", "voice_library_ref": "narrator",
        "input": "This is a cloning test.", "response_format": "wav"}' \

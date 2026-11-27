@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import shutil
 import stat
@@ -20,10 +19,13 @@ from starlette.types import Receive, Scope, Send
 
 from src import assistant
 from src.assistant import presets as assistant_presets
-from src.reader.assistant_jobs import TITLE_MAX_CHARS, AssistantJobs, ChaptersError, set_runner
+from src.middleware import request_identity
+from src.reader.assistant_jobs import AssistantJobs, ChaptersError, set_runner
+from src.reader.document import MAX_TITLE_CHARS, DocumentTooLongError
 from src.reader.renderer import ReaderVoiceError
 from src.reader.sources import parse_pasted, parse_upload
 from src.services.tts import _read_upload_limited
+from src.utils.text import InvalidJSONError, parse_json
 
 MB = 1024 * 1024
 # The fields of a book job's body (POST /v1/reader/documents/{id}/assistant).
@@ -98,7 +100,8 @@ async def _read_body_limited(request: Request, limit: int, limit_mb: int) -> byt
     return b"".join(chunks)
 
 
-def create_router(*, get_settings: Callable, get_store: Callable, get_renderer: Callable, get_signer: Callable) -> APIRouter:
+def create_router(*, get_settings: Callable, get_store: Callable, get_renderer: Callable, get_signer: Callable,
+                  check_tts_model: Callable[[str], None] = lambda _model: None) -> APIRouter:
     router = APIRouter()
     # Book jobs, one at a time; the task that runs them starts with the first one. POST /api/assistant/ask queues
     # its long inputs on the same runner, so they share the one slot and these job routes.
@@ -106,10 +109,11 @@ def create_router(*, get_settings: Callable, get_store: Callable, get_renderer: 
     set_runner(jobs)
 
     def _check_size(document, settings) -> None:
-        if document.char_count > settings.reader_max_document_chars:
+        # Everything stored counts: the text, and the title, author and chapter titles shown beside it.
+        if document.stored_chars > settings.reader_max_document_chars:
             raise HTTPException(
                 status_code=413,
-                detail=f"Document has {document.char_count:,} characters; the limit is {settings.reader_max_document_chars:,}",
+                detail=f"Document has {document.stored_chars:,} characters; the limit is {settings.reader_max_document_chars:,}",
             )
 
     @router.post("/v1/reader/documents")
@@ -121,8 +125,8 @@ def create_router(*, get_settings: Callable, get_store: Callable, get_renderer: 
             if content_type.startswith("application/json"):
                 raw = await _read_body_limited(request, max_bytes + MB, settings.reader_max_upload_mb)
                 try:
-                    body = json.loads(raw)
-                except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                    body = parse_json(raw)
+                except InvalidJSONError as exc:
                     raise HTTPException(status_code=400, detail="Request body is not valid JSON") from exc
                 if not isinstance(body, dict) or body.get("type") != "text":
                     raise HTTPException(status_code=422, detail='JSON imports need {"type": "text", "text": "..."}')
@@ -154,10 +158,19 @@ def create_router(*, get_settings: Callable, get_store: Callable, get_renderer: 
                     data,
                     title=title if isinstance(title, str) and title.strip() else None,
                     max_uncompressed=max_bytes * 8,
+                    max_chars=settings.reader_max_document_chars,
                 )
             else:
                 raise HTTPException(status_code=415, detail="Send a file as multipart/form-data or text as JSON")
-        except ValueError as exc:
+        except DocumentTooLongError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except UnicodeEncodeError as exc:  # a lone surrogate, which can't be stored
+            raise HTTPException(
+                status_code=422, detail="The text has half of a UTF-16 pair (such as half an emoji); send whole characters"
+            ) from exc
+        except UnicodeDecodeError as exc:
+            raise HTTPException(status_code=422, detail="The file's text isn't in an encoding the Reader can read") from exc
+        except ValueError as exc:  # the parsers' own refusals, written for the client
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         _check_size(document, settings)
         store = get_store()
@@ -206,6 +219,8 @@ def create_router(*, get_settings: Callable, get_store: Callable, get_renderer: 
     def render(document_id: str, payload: RenderPayload):
         if not get_settings().tts_enabled:  # refused before any part is queued
             raise HTTPException(status_code=404, detail="TTS is disabled")
+        # Parts render in the renderer's own thread: a member's model is checked here, in the request.
+        check_tts_model(payload.model)
         try:
             parts = get_renderer().request(document_id, payload.from_block, payload.model, payload.voice)
         except ReaderVoiceError as exc:
@@ -249,8 +264,8 @@ def create_router(*, get_settings: Callable, get_store: Callable, get_renderer: 
             return _invalid("preset", "preset must be an AI preset id")
         title = payload.get("title")
         if title is not None:
-            if not isinstance(title, str) or len(title) > TITLE_MAX_CHARS:
-                return _invalid("title", f"title must be text of up to {TITLE_MAX_CHARS} characters")
+            if not isinstance(title, str) or len(title) > MAX_TITLE_CHARS:
+                return _invalid("title", f"title must be text of up to {MAX_TITLE_CHARS} characters")
             try:
                 title.encode("utf-8")  # a lone surrogate can't be stored
             except UnicodeEncodeError:
@@ -313,15 +328,19 @@ def create_router(*, get_settings: Callable, get_store: Callable, get_renderer: 
             raise HTTPException(status_code=404, detail="Document not found")
         return {"parts": planned}
 
-    # Exempt from API-key auth in the middleware; the signed link is the credential.
+    # Exempt from sign-in in the middleware; the signed link is the credential. It names the account the part
+    # belongs to: a part of another account's document, or a link opened by another signed-in account, is a 404.
     @router.get("/v1/reader/media/{name}")
-    def media(name: str, exp: int, sig: Annotated[str, Query(pattern=r"^[0-9a-f]{32}$")]):
+    def media(request: Request, name: str, exp: int, u: int, sig: Annotated[str, Query(pattern=r"^[0-9a-f]{32}$")]):
         part_id = name.removesuffix(".mp3")
-        if not get_signer().verify(part_id, exp, sig):
+        if not get_signer().verify(part_id, u, exp, sig):
             raise HTTPException(status_code=403, detail="Audio link is invalid or has expired")
+        identity = request_identity(request)
+        if identity is not None and identity.user_id != u:
+            raise HTTPException(status_code=404, detail="Audio part not found")
         store = get_store()
         # Touched first: the renderer never prunes a part played in the last few minutes.
-        part = store.get_part(part_id) if store.touch_part(part_id) else None
+        part = store.get_part(part_id, owner=u) if store.touch_part(part_id) else None
         if part is not None and not Path(part["path"]).is_file():
             # Forget it so the next render request makes the part again.
             store.forget_part(part_id)

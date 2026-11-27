@@ -217,6 +217,7 @@
     .meter__bar.is-on, .miniplayer__fill { background: Highlight; }
     .pill__dot, .rec-dot { background: CanvasText; forced-color-adjust: none; }
     .pill--busy .pill__dot { background: Canvas; box-shadow: inset 0 0 0 2px CanvasText; }
+    .pill--paused .pill__dot { background: linear-gradient(90deg, CanvasText 0 35%, Canvas 35% 65%, CanvasText 65%); }
 
     /* Focus last: a focused control always shows the Highlight outline, over any selected-state ring. */
     :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }

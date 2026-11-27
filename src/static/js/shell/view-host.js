@@ -2,7 +2,8 @@
  * The view host: loads each view on its first visit (its partial, then its module, then
  * init(root)), shows one view section at a time, and on every route change, in this order:
  *   1. loads the view if needed. Past 150 ms the previous view is hidden and the new section shows a quiet
- *      "Loading…" line; a failure shows an error state with Retry
+ *      "Loading…" line; a failure shows an error state with Retry, or with Reload when the server runs another
+ *      release than this page's (its files are no longer served under this page's /static/v/<version>/)
  *   2. calls hide() on the previous view and hides its section
  *   3. unhides the new section and calls show(route, nav)
  *   4. sets document.title, aria-current (through the store's route) and immersive mode
@@ -27,6 +28,7 @@
 import { render, raw, html } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { app, emit, dropIntentsExcept } from '../core/store.js';
+import { pageRelease, markUpdated } from '../core/status.js';
 
 /** The view modules, imported on first use (never in main.js's static closure). */
 export const VIEW_MODULES = Object.freeze({
@@ -106,6 +108,33 @@ function importView(id) {
 function titleOf(id) {
   const entry = views.get(id);
   return (entry && entry.def.title) || id.charAt(0).toUpperCase() + id.slice(1);
+}
+
+/**
+ * After a module failed to load (a view, or one a view imports lazily): whether the server now runs another release
+ * than this page's. Known from /health, else the server's answer for this page's own main.js (a release's files are
+ * served only under its own URL). When it does, the banner offers Reload (app.connection.updated).
+ * @returns {Promise<boolean>}
+ */
+export async function checkRelease() {
+  if (app.get().connection.updated) return true;
+  const release = pageRelease();
+  if (!release) return false;
+  try {
+    const res = await fetch(`/static/v/${encodeURIComponent(release)}/js/main.js`, { method: 'HEAD', cache: 'no-store' });
+    if (res.status !== 404) return false;
+  } catch {
+    return false;
+  }
+  markUpdated();
+  return true;
+}
+
+function renderUpdated(section, id) {
+  render(section, html`<header class="view-head"><h1 class="view-head__title" data-view-heading tabindex="-1">${titleOf(id)}</h1></header>
+    <div class="empty empty--error view-error">${icon('refresh', { className: 'ico empty__icon' })}<h2 class="empty__title">Open Speech was updated</h2><p class="empty__text">Reload the page to open this section with the new version.</p><button type="button" class="btn btn--primary" data-view-reload><span class="btn__label">Reload</span></button></div>`);
+  const reload = section.querySelector('[data-view-reload]');
+  if (reload) reload.addEventListener('click', () => location.reload(), { once: true });
 }
 
 function renderError(section, id) {
@@ -215,7 +244,11 @@ export async function show(route, prev = null, { focus = 'heading' } = {}) {
       entry = await ensureLoaded(id);
     } catch (error) {
       if (globalThis.console) globalThis.console.error(error);
-      if (seq === showSeq && section) renderError(section, id);
+      const updated = await checkRelease();
+      if (seq === showSeq && section) {
+        if (updated) renderUpdated(section, id);
+        else renderError(section, id);
+      }
     } finally {
       if (slow) clearTimeout(slow);
     }

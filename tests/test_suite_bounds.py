@@ -69,6 +69,23 @@ def test_a_stuck_test_dumps_its_traceback(pytestconfig):
     assert 0 < float(pytestconfig.getini("faulthandler_timeout")) <= 300
 
 
+def test_each_test_waits_for_the_live_reader_slot_a_finishing_worker_still_holds(request):
+    """The slot is process-wide: a worker still ending after one test's socket closed used to make the next test's
+    Live Reader answer session_busy."""
+    from src.live_tts import server
+    from tests import conftest
+
+    assert "_live_reader_slot_drains" in request.fixturenames
+    token, _ = server._admission.acquire(1)
+    server._admission.mark_draining(token)
+    threading.Timer(0.3, server._admission.release, args=(token,)).start()
+    assert conftest.live_reader_slot_drained(10) is True
+    assert not server.live_session_active()
+    token, _ = server._admission.acquire(1)
+    assert conftest.live_reader_slot_drained(0.1) is False, "a slot held for good is reported"
+    assert not server.live_session_active(), "and cleared, so the next test isn't refused too"
+
+
 # Nothing stopped a test from reaching the network. Once, an unstubbed
 # KokoroBackend.download_model got an answer from the Hugging Face hub. tests/conftest.py now keeps the hub offline
 # and refuses name lookups and connections to any host but this machine.

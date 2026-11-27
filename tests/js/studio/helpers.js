@@ -80,6 +80,7 @@ export function studioServer(seed = {}) {
     convs: new Map(),
     mixes: [],
     presets: seed.presets || presets(),
+    recordings: seed.recordings || [],
     renderDurationMs: 4200,
     mixDurationMs: 9000,
   };
@@ -131,6 +132,19 @@ export function studioServer(seed = {}) {
       changed(c);
       return json(201, { ...turn });
     },
+    'POST /api/conversations/:id/turns/:tid/move': (req) => {
+      const c = state.convs.get(req.params.id);
+      if (!c) return ENVELOPE(404, 'Conversation not found');
+      const index = c.turns.findIndex((t) => t.id === req.params.tid);
+      if (index < 0) return ENVELOPE(404, 'Turn not found');
+      const position = req.json.position;
+      if (!(position >= 0 && position < c.turns.length)) return ENVELOPE(400, `position must be at most ${c.turns.length - 1}`);
+      const [turn] = c.turns.splice(index, 1);
+      c.turns.splice(position, 0, turn);
+      c.turns.forEach((t, i) => { t.turn_index = i; });
+      changed(c);
+      return json(200, { ...c, turns: c.turns.map((t) => ({ ...t })) });
+    },
     'DELETE /api/conversations/:id/turns/:tid': (req) => {
       const c = state.convs.get(req.params.id);
       const index = c ? c.turns.findIndex((t) => t.id === req.params.tid) : -1;
@@ -159,6 +173,7 @@ export function studioServer(seed = {}) {
       if (!state.convs.delete(req.params.id)) return ENVELOPE(404, 'Conversation not found');
       return json(204);
     },
+    'GET /api/voices/library': () => json(200, state.recordings.map((r) => ({ ...r }))),
     'GET /api/composer/renders': () => json(200, { items: state.mixes.map((m) => ({ ...m })), total: state.mixes.length, limit: 50, offset: 0 }),
     'POST /api/composer/render': (req) => {
       const body = req.json;

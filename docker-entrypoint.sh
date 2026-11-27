@@ -25,6 +25,9 @@ if ! su -s /bin/sh openspeech -c 'test -w /home/openspeech/data' 2>/dev/null; th
 fi
 mkdir -p /home/openspeech/data/providers
 _fix_owner /home/openspeech/data/providers
+# The two-step sign-in key goes to openspeech with mode 600, through a descriptor that never follows a link
+# (src/auth/keyfix.py).
+/opt/venv/bin/python -m src.auth.keyfix || true
 
 # Use explicit venv python — su -p doesn't reliably preserve PATH on all systems
-exec su -p -s /bin/sh openspeech -c 'export HOME=/home/openspeech XDG_CACHE_HOME=/home/openspeech/.cache HF_HOME=/home/openspeech/.cache/huggingface STT_MODEL_DIR=/home/openspeech/.cache/huggingface/hub PATH=/opt/venv/bin:$PATH; exec /opt/venv/bin/python -m src.main'
+exec su -p -s /bin/sh openspeech -c 'export HOME=/home/openspeech XDG_CACHE_HOME=/home/openspeech/.cache HF_HOME=/home/openspeech/.cache/huggingface STT_MODEL_DIR="${STT_MODEL_DIR:-/home/openspeech/.cache/huggingface/hub}" PATH=/opt/venv/bin:$PATH; exec /opt/venv/bin/python -m src.main'

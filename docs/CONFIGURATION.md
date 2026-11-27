@@ -34,23 +34,23 @@ Each program that reads `.env` has rules of its own:
 
 - **Docker Compose** expands a `$` in a value that isn't single-quoted: `$NAME` and `${NAME}` become that
   variable, blank when it is unset (Compose then warns `The "NAME" variable is not set`). So
-  `OS_API_KEY=$ecretKey123` reaches the server empty, which turns authentication off, and `OS_API_KEY=Xk9$mP2q`
-  arrives as `Xk9`; `OS_ASSISTANT_API_KEY` and `HF_TOKEN` are cut the same way. Under Compose alone, `$$` also
-  writes a `$` (`OS_API_KEY=Xk9$$mP2q`).
+  `OS_ASSISTANT_API_KEY=$ecretKey123` reaches the server empty and `OS_ASSISTANT_API_KEY=Xk9$mP2q` arrives as
+  `Xk9`; `HF_TOKEN` is cut the same way. Under Compose alone, `$$` also writes a `$`
+  (`OS_ASSISTANT_API_KEY=Xk9$$mP2q`).
 - **`uv run --env-file`** (a source install) expands a `$` outside single quotes too, and `$$` is no escape there:
   `Xk9$$mP2q` arrives as `Xk9`. It drops each double quote, so `{"top_k":20}` arrives as `{top_k:20}`, which is
   not JSON. A blank or a backslash in a value that isn't quoted makes it stop reading `.env` at that line, with only
   a warning: that setting and every one below it stay unset. An apostrophe (`'`) in a value that isn't quoted
   starts a quote that runs to the next apostrophe, even lines below. One apostrophe makes uv stop reading `.env`
-  at that line, so `OS_API_KEY=Xk9'mP2q` leaves the key and `OS_AUTH_REQUIRED` below it unset, with
-  authentication off; two are dropped (`it's-Bob's` arrives as `its-Bobs`).
+  at that line, so `OS_ASSISTANT_API_KEY=Xk9'mP2q` leaves the key and every setting below it unset; two are
+  dropped (`it's-Bob's` arrives as `its-Bobs`).
 - **`docker run --env-file`** expands nothing and keeps a `$$` and the quotes as written.
 
-So single-quote a value that holds a `$`, a double quote, a blank or a backslash, as in `OS_API_KEY='Xk9$mP2q'`,
-`OS_ASSISTANT_EXTRA_BODY='{"top_k": 20}'` or `TTS_PRONUNCIATION_DICT='C:\Users\me\dict.yaml'`: Compose and uv both
-read it as written. `docker run --env-file` would keep the quotes, so one `.env` can't give such a value to it and
-to the other two. Single quotes can't hold an apostrophe: for uv, write it as `\'` (`OS_API_KEY=Xk9\'mP2q`) or
-export the value in the shell. Compose reads `Xk9'mP2q` as written but keeps the backslash of `\'`, so a `.env`
+So single-quote a value that holds a `$`, a double quote, a blank or a backslash, as in
+`OS_ASSISTANT_API_KEY='Xk9$mP2q'`, `OS_ASSISTANT_EXTRA_BODY='{"top_k": 20}'` or
+`TTS_PRONUNCIATION_DICT='C:\Users\me\dict.yaml'`: Compose and uv both read it as written. `docker run --env-file` would keep
+the quotes, so one `.env` can't give such a value to it and to the other two. Single quotes can't hold an
+apostrophe: for uv, write it as `\'` (`OS_ASSISTANT_API_KEY=Xk9\'mP2q`) or export the value in the shell. Compose reads `Xk9'mP2q` as written but keeps the backslash of `\'`, so a `.env`
 that both read needs a key without an apostrophe. A key of letters, digits, `-` and `_` avoids all of this:
 `python -c "import secrets; print(secrets.token_urlsafe(32))"` prints one.
 
@@ -65,7 +65,8 @@ Legacy names in `.env`, such as `STT_API_KEY`, `STT_CORS_ORIGINS`, `STT_DEFAULT_
 work under the Compose files and log a deprecation warning. The Compose files ignore `OS_HOST`, `OS_PORT`,
 `OS_WYOMING_PORT`, `STT_HOST` and `STT_PORT` in `.env`: the container listens on `0.0.0.0:8100` and Wyoming on
 `10400`, matching `ports:`. To publish other host ports, change the host side of `ports:`, for example
-`"9000:8100"`.
+`"9000:8100"`. `OS_WYOMING_HOST` in `.env` is the host address Wyoming's port is published on (default
+`127.0.0.1`).
 
 Name the Compose files and profiles once in `.env`, and every `docker compose` command (`up`, `down`, `logs`)
 uses them. Separate the files with `:` on Linux and macOS and with `;` on Windows:
@@ -88,13 +89,13 @@ docker compose up -d
 It defaults to `STT_DEVICE=cpu`, `STT_COMPUTE_TYPE=int8`, and `TTS_DEVICE=cpu`. The base Compose launch also
 selects the [Parakeet](MODELS.md#parakeet) STT model (English only; int8 on a CPU, fp16 with the GPU override; set
 `STT_MODEL` in `.env` to a Whisper model for other languages, and `STT_TRANSLATE_MODEL` for translations), enables
-Wyoming on `0.0.0.0`, caps the models loaded besides the pinned defaults at two (`OS_MAX_LOADED_MODELS=2`), and uses
-a 2,000 ms streaming STT chunk window. These are Compose launch defaults, not the source defaults listed under
-[Settings](#settings).
+Wyoming on this host's `127.0.0.1`, caps the models loaded besides the pinned defaults at two
+(`OS_MAX_LOADED_MODELS=2`), and uses a 2,000 ms streaming STT chunk window. These are Compose launch defaults, not
+the source defaults listed under [Settings](#settings).
 
-`docker-compose.cpu.yml` extends the base file with the same CPU image, ports, and volumes, but changes four
+`docker-compose.cpu.yml` extends the base file with the same CPU image, ports, and volumes, but changes three
 settings: `STT_MODEL=nvidia/parakeet-tdt-0.6b-v2` (the base file's model, set again), Wyoming off
-(`OS_WYOMING_ENABLED=false`, host `127.0.0.1`), and no cap on loaded models (`OS_MAX_LOADED_MODELS=0`):
+(`OS_WYOMING_ENABLED=false`), and no cap on loaded models (`OS_MAX_LOADED_MODELS=0`):
 
 ```bash
 docker compose -f docker-compose.cpu.yml up -d
@@ -173,9 +174,10 @@ The image also sets `TTS_MODEL=kokoro` and `TTS_VOICE=af_heart`, the source defa
 ignores their legacy names (`STT_DEFAULT_MODEL`, `TTS_DEFAULT_MODEL`, `TTS_DEFAULT_VOICE`, `STT_MAX_LOADED_MODELS`);
 use the new names there.
 
-The container entrypoint always sets `HF_HOME=/home/openspeech/.cache/huggingface` and
-`STT_MODEL_DIR=/home/openspeech/.cache/huggingface/hub`, so values you pass for those two are replaced. Wyoming
-listens on port `10400`; add `-p 10400:10400` to `docker run` if you use it.
+The container entrypoint always sets `HF_HOME=/home/openspeech/.cache/huggingface`, so a value you pass for it is
+replaced; an unset or empty `STT_MODEL_DIR` becomes `/home/openspeech/.cache/huggingface/hub`. Wyoming
+listens on port `10400`; add `-p 127.0.0.1:10400:10400` to `docker run` if you use it (`-p 10400:10400` publishes
+it on every interface, with no authentication).
 
 ### Volumes
 
@@ -252,11 +254,13 @@ The server's own settings, with their source defaults.
 |---|---|---|
 | `OS_PORT` | `8100` | HTTP bind port |
 | `OS_HOST` | `0.0.0.0` | HTTP bind host |
-| `OS_API_KEY` | `""` | Bearer API key; empty disables auth |
-| `OS_AUTH_REQUIRED` | `false` | Fail startup if `OS_API_KEY` is empty |
-| `OS_AUTH_FAILURE_LIMIT` | `10` | Wrong API keys or WebSocket tickets per client address within 60 s before a 60 s lockout (`429`, even with the right key); `0` = off. Applies only when `OS_API_KEY` is set |
+| `OS_AUTH_FAILURE_LIMIT` | `10` | Failed sign-ins for one name from one address within 60 s before that name is refused there for 60 s (`429`, even with the right password); ten times as many from one address, any names, wrong API tokens or WebSocket tickets, refuse the address ([Accounts](SECURITY.md#accounts)); `0` = off |
+| `OS_AUTH_DB_PATH` | `""` | The accounts database (mode `0600`); empty = `auth.db` next to `OS_STUDIO_DB_PATH` |
+| `OS_AUTH_KEY_PATH` | `""` | The key that encrypts the authenticator apps' secrets (mode `0600`, made once); empty = `auth.key` next to the accounts database |
+| `OS_SESSION_IDLE_DAYS` | `30` | A sign-in unused this many days ends |
+| `OS_SESSION_MAX_DAYS` | `90` | A sign-in ends this many days after it began, used or not |
 | `OS_ALLOWED_HOSTS` | `""` | Host names served besides IP addresses, dotless names, `*.localhost`, `*.local`, `*.lan`, `*.home.arpa`, `*.internal`, and the server's own names; comma-separated, `*.example.com` wildcards, `*` turns the check off |
-| `OS_CORS_ORIGINS` | `""` | Empty = same-origin only, with no CORS headers; listed origins (comma-separated) get CORS headers with credentials and may send writes; `*` sends CORS headers without credentials and lets every origin through the cross-site write guard (set `OS_API_KEY` first) |
+| `OS_CORS_ORIGINS` | `""` | Empty = same-origin only, with no CORS headers; listed origins (comma-separated) get CORS headers with credentials and may send writes; `*` sends CORS headers without credentials and lets every origin through the cross-site write guard; the session cookie never counts for another origin |
 | `OS_WS_ALLOWED_ORIGINS` | `""` | Browser origins allowed on WebSockets besides this server's own; `*` = any. Clients that send no `Origin` are always allowed |
 | `OS_SECURITY_HEADERS` | `true` | Send the nosniff, frame, referrer, opener, and permissions headers, plus a strict CSP on the web UI; `false` allows iframe embedding |
 | `OS_API_DOCS` | `false` | Serve Swagger UI at `/docs` and ReDoc at `/redoc` (they load scripts from a CDN); `/openapi.json` is always served |
@@ -270,20 +274,20 @@ The server's own settings, with their source defaults.
 | `OS_SSL_CERTFILE` | `""` | TLS cert path; empty uses a generated cert in `/var/lib/open-speech/certs`. Set together with `OS_SSL_KEYFILE` |
 | `OS_SSL_KEYFILE` | `""` | TLS key path; empty uses the generated key. Set together with `OS_SSL_CERTFILE` |
 | `OS_TLS_EXTRA_SANS` | `""` | Extra comma-separated DNS/IP names for generated self-signed certs |
-| `OS_VOICE_LIBRARY_PATH` | `/home/openspeech/data/voices` | Stored voice reference directory |
-| `OS_VOICE_LIBRARY_MAX_COUNT` | `100` | Max stored voice refs; `0` = unlimited |
+| `OS_VOICE_LIBRARY_PATH` | `/home/openspeech/data/voices` | Stored voice reference directory, a folder per account in `users/`, and `shared/` for recordings from before accounts that shared presets name |
+| `OS_VOICE_LIBRARY_MAX_COUNT` | `100` | Max stored voice refs per account; `0` = unlimited |
 | `OS_VOICE_LIBRARY_MAX_SECONDS` | `60` | Max reference duration; `0` = unlimited |
 | `OS_STUDIO_DB_PATH` | `/home/openspeech/data/studio.db` | SQLite DB for studio metadata; batch jobs and their queued uploads go in the same directory |
 | `OS_HISTORY_ENABLED` | `true` | Log requests that send `X-History: true` |
-| `OS_HISTORY_MAX_ENTRIES` | `1000` | Max retained history rows; `0` = unlimited |
+| `OS_HISTORY_MAX_ENTRIES` | `1000` | Max retained history rows per account; `0` = unlimited |
 | `OS_EFFECTS_ENABLED` | `true` | Apply `effects` on speech requests and on Studio presets, turns, and tracks |
 | `OS_CONVERSATIONS_DIR` | `/home/openspeech/data/conversations` | Conversation storage directory |
 | `OS_COMPOSER_DIR` | `/home/openspeech/data/composer` | Composer storage directory |
 | `OS_BATCH_WORKERS` | `2` | Batch jobs that run at once; only one batch file is transcribed at a time |
-| `OS_BATCH_MAX_PENDING` | `10` | Max queued + running batch jobs; more get `429` |
+| `OS_BATCH_MAX_PENDING` | `10` | Max queued + running batch jobs per account; more get `429` |
 | `OS_BATCH_MAX_TOTAL_MB` | `500` | Max aggregate upload size per batch request |
 | `OS_WYOMING_ENABLED` | `false` | Enable Wyoming TCP server (Docker image and base Compose: `true`) |
-| `OS_WYOMING_HOST` | `127.0.0.1` | Wyoming bind host (Docker image and base Compose: `0.0.0.0`) |
+| `OS_WYOMING_HOST` | `127.0.0.1` | Wyoming bind host (Docker image: `0.0.0.0` inside the container); under Compose, the host address its port is published on (base Compose: `127.0.0.1`) |
 | `OS_WYOMING_PORT` | `10400` | Wyoming port |
 | `OS_WYOMING_IDLE_TIMEOUT_S` | `120` | Close a Wyoming connection whose next event takes longer than this many seconds to arrive, or that stops reading replies this long; `0` = never |
 | `OS_WYOMING_MAX_CONNECTIONS` | `32` | Max open Wyoming connections; at the cap a new connection replaces the one idle longest, and is refused only while all are mid-request; `0` = unlimited |
@@ -322,6 +326,7 @@ The server's own settings, with their source defaults.
 | `OS_GPU_MAX_BIG_MODELS` | `auto` | Big models (2 GiB or more of GPU memory) loaded at once besides the pinned defaults: `auto` takes it from the card (under 11 GiB: 1, under 22 GiB: 2, else no cap), a number sets it, `0` = no cap |
 | `OS_STREAM_CHUNK_MS` | `100` | Streaming chunk window; values below 32 act as 32 |
 | `OS_STREAM_ENDPOINTING_MS` | `300` | Silence (ms) that ends an utterance; default for the `/v1/audio/stream` `endpointing` query param |
+| `OS_STREAM_IDLE_TIMEOUT_S` | `120` | Close a `/v1/audio/stream` socket that sends nothing (audio or a message) for this many seconds, with `4008`; `0` = never |
 | `OS_STREAM_MAX_CONNECTIONS` | `10` | Max concurrent `/v1/audio/stream` sessions, and separately max `/v1/realtime` sessions |
 
 ### Speech-to-text settings
@@ -331,7 +336,7 @@ The server's own settings, with their source defaults.
 | `STT_MODEL` | `Systran/faster-whisper-base` | STT model used when a request omits `model` or sends an OpenAI name such as `whisper-1`; loaded on first use, then pinned (`OS_PIN_DEFAULT_MODELS`). The Docker images and Compose set `nvidia/parakeet-tdt-0.6b-v2` ([Parakeet](MODELS.md#parakeet), English only) |
 | `STT_DEVICE` | `cpu` | STT inference device |
 | `STT_COMPUTE_TYPE` | `int8` | Compute precision of Whisper models; Parakeet runs fp16 on a GPU and int8 on a CPU |
-| `STT_MODEL_DIR` | `None` | Optional local model directory; unset or empty uses the Hugging Face cache. The Docker image always sets it to `/home/openspeech/.cache/huggingface/hub` |
+| `STT_MODEL_DIR` | `None` | Optional local model directory; unset or empty uses the Hugging Face cache. In the Docker image, unset or empty means `/home/openspeech/.cache/huggingface/hub` |
 | `STT_PRELOAD_MODELS` | `""` | Comma-separated models to load at startup. They load one after another in the background once the server has started, so it answers meanwhile; a request for a model still loading waits for that load instead of starting another. The log says when each starts, finishes or fails (a first Parakeet load on a GPU: about 7 minutes) |
 | `STT_TRANSLATE_MODEL` | `""` | Model `/v1/audio/translations` uses for `whisper-1` or no model; empty uses `STT_MODEL`. Parakeet, large-v3-turbo and English-only models can't translate (`400 translation_unsupported`): set `Systran/faster-whisper-medium` or `-large-v3` ([details](API.md#post-v1audiotranslations)). Nothing is downloaded until it is set |
 | `STT_PARAKEET_GPU_MEM_LIMIT_MB` | `2304` | Most GPU memory Parakeet's ONNX Runtime memory pool may take, in MB; `0` = no cap. Past the card's memory, Windows pages the other loaded models out instead of failing, and their next request is seconds slower ([Parakeet](MODELS.md#parakeet)) |
@@ -351,6 +356,7 @@ The server's own settings, with their source defaults.
 | `TTS_MODEL` | `kokoro` | TTS model used when `/v1/audio/speech` omits `model` or sends `tts-1`, `tts-1-hd`, or `gpt-4o-mini-tts`, for OpenAI realtime names, and for Wyoming; also the web UI reading default. Loaded at startup (`TTS_PRELOAD_DEFAULT`) and pinned (`OS_PIN_DEFAULT_MODELS`) |
 | `TTS_VOICE` | `af_heart` | Voice used when `/v1/audio/speech` omits `voice` and the model came from `TTS_MODEL`; must be valid for `TTS_MODEL` |
 | `TTS_DEVICE` | `None` | TTS device override; falls back to STT device. Base Compose sets `cpu`; GPU override sets `cuda` |
+| `TTS_MAX_QUEUED` | `16` | Speech requests (`/v1/audio/speech`) one model's provider holds at once, running and waiting; more get `429 tts_queue_full` with `Retry-After`; `0` = no limit |
 | `TTS_MAX_INPUT_LENGTH` | `4096` | Max input characters for speech, clone, the text of a realtime `response.create`, Wyoming, conversation turns, and Ask AI's spoken reply (an AI reply on `/v1/realtime` is spoken in segments, whatever its length); reported by `/api/tts/capabilities` |
 | `TTS_DEFAULT_FORMAT` | `mp3` | Output format used when `/v1/audio/speech` omits `response_format` |
 | `TTS_SPEED` | `1.0` | Speed used when `/v1/audio/speech` or a Live Reader `session.update` omits `speed`, on a model with speed control; a fixed-speed model (Pocket-TTS, Chatterbox, Qwen3) speaks at 1.0 instead of refusing the request |
@@ -358,19 +364,19 @@ The server's own settings, with their source defaults.
 | `TTS_PRELOAD_DEFAULT` | `true` | Load `TTS_MODEL` in the background at startup when its provider is installed, downloading its weights on first start; while an isolated worker is still offline, retry every 15 s, up to 20 times. Separate from `TTS_PRELOAD_MODELS` |
 | `TTS_EXTERNAL_PROVIDERS` | `""` | JSON map of isolated provider IDs to private worker URLs; a URL with an invalid port is rejected at startup. `docker-compose.voice-models.yml` sets it to each worker's network alias, such as `http://qwen3.voice-workers.internal.:8200`; a bare single-label name that no running container holds is looked up on your network's DNS |
 | `TTS_VOICES_CONFIG` | `""` | YAML voice preset path; an entry without a name or voice, or with a value `POST /api/profiles` would refuse, is skipped with a warning that names the field, and is imported once the file is fixed |
-| `TTS_CACHE_ENABLED` | `false` | Enable the on-disk cache, which `/v1/audio/speech` and Wyoming share |
+| `TTS_CACHE_ENABLED` | `false` | Enable the on-disk cache for `/v1/audio/speech`, an entry per account (Wyoming never uses it) |
 | `TTS_CACHE_MAX_MB` | `500` | Cache size budget |
 | `TTS_CACHE_DIR` | `/var/lib/open-speech/cache` | Cache directory |
 | `TTS_TRIM_SILENCE` | `true` | Trim generated silence |
-| `TTS_NORMALIZE_OUTPUT` | `true` | Normalize output loudness; streams and Live Reader are never normalized |
-| `TTS_PRONUNCIATION_DICT` | `""` | Pronunciation dictionary path: YAML for `.yaml` or `.yml`, JSON otherwise, mapping text as written to the text to speak (`AWS: A W S`); applies to speech, clone, Live Reader, Reader, realtime replies, Wyoming, and conversations. Every key and value is read as the text written (`NO`, `12:30`, `0.50`, `true`), and an empty value (`""`, or `um:` in YAML) removes the word; a JSON `null` value leaves its entry out, with a warning |
+| `TTS_NORMALIZE_OUTPUT` | `true` | Normalize output loudness, raising quiet audio at most 10×; streams and Live Reader are never normalized |
+| `TTS_PRONUNCIATION_DICT` | `""` | Pronunciation dictionary path: YAML for `.yaml` or `.yml`, JSON otherwise, mapping text as written to the text to speak (`AWS: A W S`); applies to speech, clone, Live Reader, Reader, realtime replies, Wyoming, and conversations. Every key and value is read as the text written (`NO`, `12:30`, `0.50`, `true`), and an empty value (`""`, or `um:` in YAML) removes the word; a JSON `null` value leaves its entry out, with a warning. An entry whose ends are letters or digits matches whole words only (`AI` not in `EMAIL`; a symbol such as `&` matches anywhere), the longest first, and a replacement is never rewritten by another entry; a file that can't be read is not used, with a warning |
 | `TTS_LIVE_ENABLED` | `true` | Enable the incremental Live Reader WebSocket |
 | `TTS_LIVE_MAX_CONNECTIONS` | `1` | Concurrent Live Reader sessions per process |
 | `TTS_LIVE_IDLE_TIMEOUT_S` | `300` | Close a connection without client events after this many seconds |
 | `TTS_LIVE_MAX_BUFFER_CHARS` | `8192` | Text waiting in the session's segmenter-input queue; queued `input_text.commit` events have the same bound |
 | `TTS_LIVE_MAX_PENDING_SEGMENTS` | `3` | Synthesizable text segments waiting behind the active segment |
 | `TTS_LIVE_MAX_UNACKED_SECONDS` | `15` | Pause outgoing audio after this much unconsumed playback |
-| `TTS_LIVE_AUDIO_FRAME_MS` | `50` | Approximate PCM duration in each audio delta |
+| `TTS_LIVE_AUDIO_FRAME_MS` | `50` | Approximate PCM duration in each audio delta (10–1000) |
 | `TTS_LIVE_SEGMENT_IDLE_MS` | `250` | Input idle delay for responsive and word modes |
 | `TTS_LIVE_MAX_SEGMENT_CHARS` | `200` | Responsive/word mode character cap per synthesis call |
 | `TTS_LIVE_MAX_SEGMENT_WORDS` | `20` | Responsive/word mode word cap per synthesis call |
@@ -390,7 +396,7 @@ The server's own settings, with their source defaults.
 | `READER_CACHE_DIR` | `/home/openspeech/data/reader` | Rendered Reader audio (inside the ./data volume) |
 | `READER_CACHE_MAX_MB` | `2000` | Least recently played audio is removed above this size |
 | `READER_MAX_UPLOAD_MB` | `50` | Largest epub/text/HTML upload |
-| `READER_MAX_DOCUMENT_CHARS` | `5000000` | Largest imported document, in characters |
+| `READER_MAX_DOCUMENT_CHARS` | `5000000` | Largest imported document, in characters, its title, author and chapter titles included |
 | `READER_LOOKAHEAD_PARTS` | `3` | Audio parts rendered ahead of the listener |
 | `READER_PART_MAX_CHARS` | `450` | Characters grouped into one audio part |
 | `READER_MEDIA_URL_TTL_S` | `21600` | Lifetime of signed Reader audio links |
@@ -398,9 +404,11 @@ The server's own settings, with their source defaults.
 ### Legacy names
 
 Older names work and log a deprecation warning at startup; each applies when its new name is unset or empty:
-`STT_PORT`, `STT_HOST`, `STT_API_KEY`, `STT_CORS_ORIGINS`, `STT_TRUST_PROXY`, `STT_MAX_UPLOAD_MB`, `STT_RATE_LIMIT`,
+`STT_PORT`, `STT_HOST`, `STT_CORS_ORIGINS`, `STT_TRUST_PROXY`, `STT_MAX_UPLOAD_MB`, `STT_RATE_LIMIT`,
 `STT_RATE_LIMIT_BURST`, `STT_SSL_ENABLED`, `STT_SSL_CERTFILE`, `STT_SSL_KEYFILE`, `STT_MODEL_TTL`,
 `STT_MAX_LOADED_MODELS`, `STT_STREAM_CHUNK_MS`, `STT_STREAM_ENDPOINTING_MS`, and `STT_STREAM_MAX_CONNECTIONS` (now
 `OS_*`), plus `STT_DEFAULT_MODEL`, `TTS_DEFAULT_MODEL`, `TTS_DEFAULT_VOICE`, and `TTS_DEFAULT_SPEED` (now
 `STT_MODEL`, `TTS_MODEL`, `TTS_VOICE`, and `TTS_SPEED`). `OS_HISTORY_RETAIN_AUDIO` and `OS_HISTORY_MAX_MB` have no
-effect, because history stores no audio; setting either logs a startup warning.
+effect, because history stores no audio; setting either logs a startup warning. `OS_API_KEY`, `STT_API_KEY`,
+`OS_AUTH_MODE` and `OS_AUTH_REQUIRED` are no longer used, as signing in is always required: setting one logs a
+startup warning.

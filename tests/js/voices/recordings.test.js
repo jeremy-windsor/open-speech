@@ -2,7 +2,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { assertAccessibleNames, accessibleName } from '../harness/a11y.js';
-import { voicesEnv, MODELS, MODELS_NO_CLONE, recordings, namedVoices, json, bytes, load, delay } from './helpers.js';
+import { voicesEnv, MODELS, MODELS_NO_CLONE, recordings, namedVoices, presets, json, bytes, load, delay } from './helpers.js';
 
 let ctx;
 afterEach(() => ctx?.env.restore());
@@ -89,30 +89,24 @@ describe('views/voices recordings', () => {
     assert.deepEqual(primaries(), ['Clone a voice']);
   });
 
-  it('[VL-12] Preview plays the recording itself through api.mediaUrl as an ephemeral clip; Stop ends it and revokes the URL', async () => {
+  it('[VL-12] Preview plays the recording itself through api.mediaUrl as an ephemeral clip; Stop ends it', async () => {
     ctx = await voicesEnv({
-      sub: 'recordings', seed: { 'open-speech-api-key': 'k-123' },
+      sub: 'recordings',
       routes: { 'GET /api/voices/library/:name/audio': () => bytes(200, [82, 73, 70, 70], 'audio/wav') },
     });
-    (await load('core/auth.js')).init();
     const audio = await load('core/audio.js');
     ctx.env.click(part('demo_reference', 'preview'));
     await ctx.settle();
     await ctx.settle();
-    const get = ctx.calls('GET /api/voices/library/:name/audio');
-    assert.equal(get.length, 1, 'with a key the audio is fetched with the Authorization header');
-    assert.equal(get[0].headers.authorization || get[0].headers.Authorization, 'Bearer k-123');
     const session = audio.current();
     assert.equal(session.id, 'preview');
     assert.equal(session.ephemeral, true, 'previews never show in the mini-player');
-    const src = audio.element().src;
-    assert.match(src, /^blob:/);
+    assert.match(audio.element().src, /\/api\/voices\/library\/demo_reference\/audio/, 'the session cookie goes with the URL');
     assert.equal(text(part('demo_reference', 'preview')), 'Stop');
     assert.equal(accessibleName(part('demo_reference', 'preview')), 'Stop preview: demo_reference');
     ctx.env.click(part('demo_reference', 'preview'));
     await ctx.settle();
     assert.equal(audio.current(), null);
-    assert.ok(ctx.env.revokedUrls.includes(src), 'the object URL is revoked when the preview ends');
     assert.equal(text(part('demo_reference', 'preview')), 'Preview');
   });
 
@@ -184,36 +178,6 @@ describe('views/voices recordings', () => {
     assert.equal(preview.getAttribute('aria-describedby'), null);
     assert.equal(test.getAttribute('aria-disabled'), null);
     assert.equal(part('demo_reference', 'preview'), preview, 'the buttons were updated in place, not rebuilt');
-  });
-
-  it('[VL-12] with an API key the last Preview pressed wins, and a second press while its audio loads downloads nothing more', async () => {
-    ctx = await voicesEnv({
-      sub: 'recordings',
-      seed: { 'open-speech-api-key': 'k-123' },
-      routes: {
-        'GET /api/voices/library/:name/audio': (req) => (req.params.name === 'demo_reference'
-          ? delay(2000, bytes(200, [82, 73, 70, 70], 'audio/wav'))
-          : delay(100, bytes(200, [82, 73, 70, 71], 'audio/wav'))),
-      },
-    });
-    (await load('core/auth.js')).init();
-    const audio = await load('core/audio.js');
-    await (await load('core/api.js')).get('/api/voices/library');   // the key is confirmed: requests don't wait on each other
-    ctx.env.click(part('demo_reference', 'preview'));
-    await ctx.settle();
-    assert.equal(part('demo_reference', 'preview').getAttribute('aria-busy'), 'true', 'busy while its audio downloads');
-    ctx.env.click(part('demo_reference', 'preview'));
-    ctx.env.click(part('raw_take', 'preview'));
-    await ctx.settle(150);
-    await ctx.settle();
-    assert.equal(audio.current()?.title, 'raw_take');
-    assert.equal(part('demo_reference', 'preview').getAttribute('aria-busy'), null);
-    await ctx.settle(2000);
-    await ctx.settle();
-    assert.equal(audio.current()?.title, 'raw_take', 'the earlier press, answered later, never replaces the later one');
-    assert.equal(text(part('raw_take', 'preview')), 'Stop');
-    assert.equal(text(part('demo_reference', 'preview')), 'Preview');
-    assert.equal(ctx.calls('GET /api/voices/library/:name/audio').length, 2, 'the second press on the same card downloaded nothing');
   });
 
   it('[VL-12] a preview that ends while a card menu is open leaves the menu open, and a reload opens it again on the same item', async () => {
@@ -567,6 +531,26 @@ describe('views/voices recordings', () => {
     await ctx.answerConfirm(false);
     assert.equal(ctx.calls('DELETE /api/voices/library/:name').length, 1, 'Cancel sends nothing');
     assert.deepEqual(events, ['recordings'], 'and tells no one');
+  });
+
+  it('[VL-16] Delete also names the named voices cloned from the recording, which the clone wizard makes by default', async () => {
+    const noPreset = { ...presets(), profiles: presets().profiles.filter((p) => p.reference_audio_id !== 'demo_reference') };
+    ctx = await voicesEnv({ sub: 'recordings', routes: { 'GET /api/profiles': () => json(200, noPreset) } });
+    await ctx.menu('vo-rec-demo_reference-more', 'delete');
+    assert.equal(ctx.confirmText().message, 'Named voices made from it: Alex. Their versions that clone it stop working.');
+    await ctx.answerConfirm(false);
+    assert.equal(ctx.calls('DELETE /api/voices/library/:name').length, 0);
+  });
+
+  it('[VL-16] the Delete confirm lists presets and named voices, and says so when it could not check', async () => {
+    const { deleteMessage } = await import('../../../src/static/js/views/voices/recordings.js');
+    const named = [{ name: 'Alex', realizations: [{ model: 'chatterbox', voice: 'take1', reference_audio_id: 'take1' }] }, { name: 'Sam', realizations: [{ model: 'kokoro', voice: 'af_heart', reference_audio_id: null }] }];
+    assert.equal(deleteMessage('take1', { presets: [{ name: 'P', reference_audio_id: 'take1' }], named }),
+      "Presets using it: P. They won't work until you choose another recording. Named voices made from it: Alex. Their versions that clone it stop working.");
+    assert.equal(deleteMessage('other', { named }), 'Its audio and transcript are removed.');
+    assert.equal(deleteMessage('other', { named, unchecked: true }), "Couldn't check which presets and named voices use it.");
+    assert.equal(deleteMessage('take1', { presets: [{ name: 'Q', voice: 'take1', reference_audio_id: null }] }),
+      "Presets using it: Q. They won't work until you choose another recording.", 'a preset naming it as its voice, as the server counts it');
   });
 
   it('[VL-16] a Delete the server refuses keeps the card, shows why on it and tells no other view', async () => {

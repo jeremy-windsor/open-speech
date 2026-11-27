@@ -1,6 +1,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { installBrowserEnv, importFresh } from '../harness/env.js';
+import { FakeEvent } from '../harness/dom.js';
 
 let env;
 afterEach(() => env?.restore());
@@ -215,5 +216,39 @@ describe('core/prefs', () => {
     const { prefs } = await setup({ storage: 'throwing' });
     assert.deepEqual(prefs.load(), prefs.PREF_DEFAULTS);
     assert.equal(prefs.set({ wakeLock: true }).wakeLock, true, 'kept in memory for this page');
+  });
+
+  it('two tabs: a tab writes only the fields it changed and follows the other tab through the storage event', async () => {
+    const { prefs, app } = await setup();
+    prefs.load();                                   // this tab: the defaults
+    prefs.set({ wakeLock: true });
+    // The other tab (or the installed app) changes two settings: localStorage is shared, the browser fires 'storage'.
+    const other = { ...JSON.parse(env.localStorage.getItem('open-speech-prefs')), skipBack: 5, shortcuts: false };
+    env.localStorage.setItem('open-speech-prefs', JSON.stringify(other));
+    const event = new FakeEvent('storage');
+    event.key = 'open-speech-prefs';
+    env.window.dispatchEvent(event);
+    assert.equal(app.get().prefs.skipBack, 5, "this tab picked up the other tab's setting");
+    assert.equal(app.get().prefs.shortcuts, false);
+    // The other tab changes one more without this tab hearing of it yet: a navigation here keeps it all the same.
+    env.localStorage.setItem('open-speech-prefs', JSON.stringify({ ...other, skipForward: 60 }));
+    prefs.set({ lastRoute: 'speak' });
+    const saved = JSON.parse(env.localStorage.getItem('open-speech-prefs'));
+    assert.deepEqual([saved.skipBack, saved.shortcuts, saved.skipForward, saved.wakeLock, saved.lastRoute], [5, false, 60, true, 'speak'],
+      "only lastRoute was written over what the other tab stored; this tab's own change stays");
+    const reading = { ...prefs.READING_DEFAULTS, paper: 'sepia' };
+    env.localStorage.setItem('open-speech-reading', JSON.stringify(reading));
+    const second = new FakeEvent('storage');
+    second.key = 'open-speech-reading';
+    env.window.dispatchEvent(second);
+    assert.equal(app.get().reading.paper, 'sepia', 'the reading appearance follows too');
+    assert.equal(prefs.setReading({ justify: true }).paper, 'sepia');
+  });
+
+  it("a write storage refused keeps this tab's copy: the next change does not drop it", async () => {
+    const { prefs } = await setup({ storage: 'quota', seed: { 'open-speech-prefs': JSON.stringify({ v: 1, skipBack: 30 }) } });
+    prefs.load();
+    prefs.set({ wakeLock: true });
+    assert.deepEqual([prefs.set({ sleepFade: false }).wakeLock, prefs.get().skipBack], [true, 30]);
   });
 });

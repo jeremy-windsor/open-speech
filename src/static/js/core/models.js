@@ -4,7 +4,7 @@
  * @module core/models
  */
 import { get as apiGet, request } from './api.js';
-import { getKey } from './auth.js';
+import { accountKey } from './auth.js';
 import { app } from './store.js';
 import { confirm } from './dialogs.js';
 import { beginJob } from './status.js';
@@ -497,8 +497,8 @@ export function pickTtsModel(models, { preferred = '', configuredDefault = '' } 
 /**
  * GET /api/models into app.models. Callers share the request in flight, unless a model's row changed since
  * it started (then a new request goes out: a load that just finished must not be overwritten by an older
- * answer), or the API key changed since it was sent (then a new request carries the key in use now: an
- * answer for the old key says nothing about the new one; AU-09). An answer keeps the rows merged
+ * answer), or another account signed in since it was sent (an answer for the old one says nothing about the new
+ * one; AU-09). An answer keeps the rows merged
  * after its request started, and an older answer that lands after a newer one is dropped; the failure of a
  * request that a newer one replaced is not recorded (the newer answer is the one that counts). The request
  * times out after 15 s.
@@ -506,7 +506,7 @@ export function pickTtsModel(models, { preferred = '', configuredDefault = '' } 
  * @returns {Promise<object|null>}
  */
 export function refresh({ silent = false } = {}) {
-  const key = getKey();
+  const key = accountKey();
   if (!inflightRefresh || inflightRefresh.mark !== mark || inflightRefresh.key !== key) {
     const startMark = mark;
     const seq = (fetchSeq += 1);

@@ -14,6 +14,14 @@ designed take in Speak). It keeps the sample it was designed from, with its word
 that sample, which Recordings doesn't list. Deleting the voice deletes the sample, unless presets or other voices
 still use it: then it moves to Recordings, named after the voice.
 
+Named voices, presets and recordings belong to the account that saved them: another account neither lists nor can
+use them, and names are unique per account. The presets imported from `TTS_VOICES_CONFIG` (or the built-in ones)
+and their named voices are **shared**: every account can use one, nobody can change it, and an admin can delete it
+([Accounts](SECURITY.md#accounts)).
+
+- [Use in the web UI](#use-in-the-web-ui), [API](#api), [Profiles and YAML presets](#profiles-and-yaml-presets),
+  [Speech formats and streaming](#speech-formats-and-streaming)
+
 Having a Kokoro realization does not create a Qwen or Chatterbox clone. Adding another
 realization is explicit, and using the same recording does not establish acoustic similarity.
 The selected model must exist and support its controls; no provider or voice is substituted.
@@ -112,14 +120,15 @@ A profile saved without a named voice is linked to the named voice with its name
 settings and recording; one that conflicts with an existing version stays a standalone preset.
 
 Default recipes and `TTS_VOICES_CONFIG` YAML templates are imported once into the same preset
-catalog. Mapping-style YAML from `voice-presets.example.yml` and list-style YAML both work.
+catalog, as shared presets: each lists with `shared: true`, and a change to one answers `403 shared_read_only`.
+Mapping-style YAML from `voice-presets.example.yml` and list-style YAML both work.
 An entry without a name or a voice is skipped with a startup warning; a file with entries but
 none usable falls back to the default recipes. An entry with a value the API would refuse
 (`POST /api/profiles`), such as a blank or out-of-range `speed`, a null `format`, or `effects` that
 aren't a list of valid effects, is skipped too: its warning names the entry and the field, and the
-entry is imported once the file is fixed. Existing recipes with matching names take
-precedence. Deleting an imported preset does not recreate it at the next startup. Later YAML
-edits do not overwrite an imported user preset.
+entry is imported once the file is fixed. An account's own preset of the same name is kept beside
+the shared one. An imported preset an admin deleted is not recreated at the next startup, and later
+YAML edits do not change one already imported.
 `/api/voice-presets` and `/api/profiles` list the same persistent recipes.
 
 Clients can use provider voice strings and profile fields without named voices. Updating a linked
@@ -145,9 +154,6 @@ voice design, a clone transcript, or reference audio is cached on disk; `?cache=
 cache for one request. The key covers the spoken text after SSML and the pronunciation
 dictionary, the resolved voice, speed, format, model, language, and the `TTS_TRIM_SILENCE` and
 `TTS_NORMALIZE_OUTPUT` settings, so changing either setting misses the old entries. PCM entries
-hold 24 kHz audio whatever the model's native rate. HTTP speech and Wyoming share one cache
-per `TTS_CACHE_DIR`: Wyoming stores its replies as 24 kHz PCM entries
-and reuses `/v1/audio/speech` PCM entries for the same text, voice, and model at speed 1.0
-with no language hint, and the other way round.
+hold 24 kHz audio whatever the model's native rate. Wyoming neither reads nor writes the cache.
 
 Local providers do not expose OpenAI token usage counts, so the SSE terminal event omits usage.

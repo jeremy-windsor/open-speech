@@ -2,7 +2,13 @@
 
 Models are downloaded on first use, or with Download in the web app's Models view, and cached on disk. The tables
 list the common IDs: `src/model_registry.py` contains all 15 STT and 40 TTS entries, and `/api/models` lists what
-the running server can use. Which models stay loaded is in [Model residency](#model-residency).
+the running server can use. Which models stay loaded is in [Model residency](#model-residency). Downloading,
+loading and deleting models is an admin's; a member uses the default models and those already downloaded or loaded
+([Roles](SECURITY.md#accounts)).
+
+- [Speech-to-text models](#speech-to-text-models), [Parakeet](#parakeet),
+  [Text-to-speech models](#text-to-speech-models), [GPU voice worker models](#gpu-voice-worker-models)
+- [Model residency](#model-residency), [GPU memory guard](#gpu-memory-guard)
 
 ## Speech-to-text models
 

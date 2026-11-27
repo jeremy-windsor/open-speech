@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextvars
 import functools
 from pathlib import Path
 from typing import Annotated, Callable, Literal
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-from src.assistant.presets import has_lone_surrogate
-from src.composer import MAX_RENDER_SECONDS
+from src.composer import MAX_RENDER_SECONDS, SourceNotFoundError
 from src.conversation import ConversationChangedError, ConversationNotFoundError
 from src.effects.chain import effect_parameter_error
 from src.profiles import ProfileNotFoundError
@@ -23,6 +23,7 @@ from src.tts.external import ExternalProviderError
 from src.tts.models import ModelOptionValues
 from src.tts.pipeline import get_content_type
 from src.tts.router import NoTTSBackendsError
+from src.utils.text import has_lone_surrogate
 from src.voice_identities import NamedVoiceNotFoundError, SampleOwnedError, VoiceIdentityManager
 from src.voice_library import MAX_TRANSCRIPT_CHARS, VoiceNotFoundError
 
@@ -36,11 +37,14 @@ _composer_renders = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_
 
 
 async def _run_render(executor: concurrent.futures.Executor, fn: Callable, /, **kwargs):
-    return await asyncio.get_running_loop().run_in_executor(executor, functools.partial(fn, **kwargs))
+    # In the request's context: a render reads the caller's presets, voices and recordings.
+    call = functools.partial(contextvars.copy_context().run, fn, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(executor, call)
 
 
-# What SQLite binds as an INTEGER: a page past it was an OverflowError 500.
-SqliteInt = Annotated[int, Query(ge=-(2**63), le=2**63 - 1)]
+# A list page: 1 to 5,000 items (History reloads what it shows plus a page), from an offset SQLite can bind.
+PageLimit = Annotated[int, Query(ge=1, le=5000)]
+PageOffset = Annotated[int, Query(ge=0, le=2**63 - 1)]
 
 
 def _refuse_lone_surrogate(value, info: ValidationInfo):
@@ -134,6 +138,10 @@ class ConversationTurnPayload(BaseModel):
     _text_is_storable = field_validator("speaker", "text", "profile_id")(_refuse_lone_surrogate)
 
 
+class ConversationTurnMovePayload(BaseModel):
+    position: int = Field(ge=0, le=2**63 - 1)   # the turn's new place, 0-based
+
+
 class ConversationCreatePayload(BaseModel):
     name: str
     # Bounded: Pydantic makes one error per invalid item.
@@ -154,13 +162,28 @@ class ConversationRenderPayload(BaseModel):
     save_turn_audio: bool = True
 
 
+class ComposerSource(BaseModel):
+    """What a track plays: one of the caller's conversation renders, mixes or recordings (by its name)."""
+
+    kind: Literal["conversation", "composition", "recording"]
+    id: str = Field(min_length=1, max_length=200)
+
+
 class ComposerTrack(BaseModel):
-    source_path: str
+    source: ComposerSource
     offset_s: float = Field(default=0.0, allow_inf_nan=False, le=MAX_RENDER_SECONDS)
     volume: float = Field(default=1.0, allow_inf_nan=False)
     muted: bool = False
     solo: bool = False
     effects: list[dict] | None = Field(default=None, max_length=16)
+
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_paths(cls, data):
+        if isinstance(data, dict) and "source_path" in data:
+            raise ValueError("source_path is not accepted: name the track's audio with source, "
+                             '{"kind": "conversation" | "composition" | "recording", "id": ...}')
+        return data
 
 
 class ComposerRenderRequest(BaseModel):
@@ -218,6 +241,28 @@ def create_router(*, get_settings: Callable, get_voice_library: Callable, get_pr
     @router.get("/api/voices/library-config")
     async def get_library_config():
         return {"max_seconds": get_settings().voice_library_max_seconds}
+
+    # The shared recordings (src/voice_library.py): admins list and delete them.
+    @router.get("/api/voices/library-shared")
+    def list_shared_library_voices():
+        """Each shared recording with ``used_by``: the shared presets and named voices that name it, which stop
+        working without it."""
+        library = get_voice_library()
+        users: dict[str, list[dict]] = {}
+        for reference, items in get_profile_manager().shared_recording_users().items():
+            try:
+                users.setdefault(library.entry_name(reference), []).extend(items)
+            except VoiceNotFoundError:
+                continue
+        return {"voices": [{**voice, "used_by": users.get(voice.get("name"), [])} for voice in library.list_shared()]}
+
+    @router.delete("/api/voices/library-shared/{name}", status_code=204)
+    def delete_shared_library_voice(name: str):
+        try:
+            get_voice_library().delete_shared(name)
+        except VoiceNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Shared voice library entry '{name}' not found") from None
+        return Response(status_code=204)
 
     @router.get("/api/voices/library/{name}")
     def get_library_voice_meta(name: str):
@@ -446,7 +491,7 @@ def create_router(*, get_settings: Callable, get_voice_library: Callable, get_pr
         return {"profiles": profiles, "default_profile_id": profile_id}
 
     @router.get("/api/history", response_model=HistoryListResponse)
-    async def list_history(type: str | None = None, limit: SqliteInt = 50, offset: SqliteInt = 0, search: str | None = None):
+    async def list_history(type: str | None = None, limit: PageLimit = 50, offset: PageOffset = 0, search: str | None = None):
         return await asyncio.to_thread(
             get_history_manager().list_entries, type_filter=type, limit=limit, offset=offset, search=search
         )
@@ -469,7 +514,7 @@ def create_router(*, get_settings: Callable, get_voice_library: Callable, get_pr
         return get_conversation_manager().create(payload.name, [turn.model_dump() for turn in payload.turns])
 
     @router.get("/api/conversations")
-    def list_conversations(limit: SqliteInt = 50, offset: SqliteInt = 0):
+    def list_conversations(limit: PageLimit = 50, offset: PageOffset = 0):
         return get_conversation_manager().list_all(limit=limit, offset=offset)
 
     @router.get("/api/conversations/{conversation_id}")
@@ -492,6 +537,18 @@ def create_router(*, get_settings: Callable, get_voice_library: Callable, get_pr
             )
         except KeyError:
             raise HTTPException(status_code=404, detail="Conversation not found")
+
+    @router.post("/api/conversations/{conversation_id}/turns/{turn_id}/move")
+    def move_conversation_turn(conversation_id: str, turn_id: str, payload: ConversationTurnMovePayload):
+        try:
+            moved = get_conversation_manager().move_turn(conversation_id, turn_id, payload.position)
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if moved is None:
+            raise HTTPException(status_code=404, detail="Turn not found")
+        return moved
 
     @router.delete("/api/conversations/{conversation_id}/turns/{turn_id}", status_code=204)
     def delete_conversation_turn(conversation_id: str, turn_id: str):
@@ -528,7 +585,7 @@ def create_router(*, get_settings: Callable, get_voice_library: Callable, get_pr
             raise HTTPException(status_code=400, detail=str(exc))
 
     @router.get("/api/conversations/{conversation_id}/audio")
-    def get_conversation_audio(conversation_id: str):
+    def get_conversation_audio(conversation_id: str, format: str | None = None):
         item = get_conversation_manager().get(conversation_id)
         if not item:
             raise HTTPException(status_code=404, detail="Conversation not found")
@@ -539,6 +596,11 @@ def create_router(*, get_settings: Callable, get_voice_library: Callable, get_pr
         if not path.exists():
             raise HTTPException(status_code=404, detail="Rendered audio file not found")
         suffix = path.suffix.lower().lstrip(".")
+        if format and format.lower() != (suffix or "wav"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"The last render is {suffix or 'wav'}, not {format.lower()}: render it as {format.lower()} first",
+            )
         return FileResponse(path, media_type=get_content_type(suffix or "wav"))
 
     @router.delete("/api/conversations/{conversation_id}", status_code=204)
@@ -558,13 +620,13 @@ def create_router(*, get_settings: Callable, get_voice_library: Callable, get_pr
                 sample_rate=payload.sample_rate,
                 name=payload.name,
             )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc))
+        except SourceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
     @router.get("/api/composer/renders")
-    def list_composer_renders(limit: SqliteInt = 100, offset: SqliteInt = 0):
+    def list_composer_renders(limit: PageLimit = 100, offset: PageOffset = 0):
         return get_composer_manager().list_renders(limit=limit, offset=offset)
 
     @router.get("/api/composer/render/{composition_id}/audio")

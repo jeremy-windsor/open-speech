@@ -8,10 +8,10 @@
  *   speaks once per finished operation, never per poll.
  * - Polling belongs to `models.runOp` (core). While this view shows and this tab runs no operation, it
  *   refreshes /api/models every 10 s to see operations started elsewhere; hide() stops that.
- * - States: loading (skeleton cards), no models for the sub, a failed first load (Retry, or "API key needed"
+ * - States: loading (skeleton cards), no models for the sub, a failed first load (Retry, or "Signed out"
  *   with Open Settings in the warning tone; "Locked out" in the error tone), and an inline banner when an
  *   explicit Refresh fails over a list already shown (cards, or the sub's empty state). The banner goes once
- *   a newer inventory arrives or the view hides. A Refresh refused for the key says "API key needed" with
+ *   a newer inventory arrives or the view hides. A Refresh refused for the key says "Signed out" with
  *   Open Settings, not Retry: the connection banner carries the details.
  * - An operation that fails while its row is off screen (the other sub, a collapsed card, filtered out) is
  *   toasted once (toast id `model-op-<id>`, as core does while another view shows): it never fails unseen.
@@ -131,10 +131,10 @@ function createView(root) {
       // The shell's connection banner carries the details; this state says what it means here, in
       // the banner's tone: a missing or refused key is a warning, a lockout an error.
       const locked = conn.state === 'locked';
-      const title = locked ? 'Locked out' : 'API key needed';
+      const title = locked ? 'Locked out' : 'Signed out';
       const text = locked
-        ? 'Too many wrong API keys came from this device. The models load once the server accepts requests again.'
-        : 'The models load once the server accepts your API key.';
+        ? 'Too many failed sign-ins came from this device. The models load once the server accepts requests again.'
+        : 'The models load once you sign in.';
       return html`<div class="card mo-state__card"><div class="${locked ? 'empty empty--error' : 'empty mo-empty--warn'}">${icon(locked ? 'lock' : 'key', { className: 'ico empty__icon' })}<h2 class="empty__title">${title}</h2><p class="empty__text">${text}</p><button type="button" class="btn btn--primary" data-mo-state="open-settings"><span class="btn__label">Open Settings</span></button></div></div>`;
     }
     if (kind === 'error') {
@@ -162,10 +162,10 @@ function createView(root) {
       const keyed = copy.action === 'open-settings';
       const locked = error.kind === 'locked';
       const glyph = !keyed ? 'alert' : locked ? 'lock' : 'key';
-      const title = !keyed ? copy.title : locked ? 'Locked out' : 'API key needed';
+      const title = !keyed ? copy.title : locked ? 'Locked out' : 'Signed out';
       const message = !keyed ? copy.message : locked
-        ? 'Too many wrong API keys came from this device. The list refreshes once the server accepts requests again.'
-        : 'The list refreshes once the server accepts your API key.';
+        ? 'Too many failed sign-ins came from this device. The list refreshes once the server accepts requests again.'
+        : 'The list refreshes once you sign in.';
       // Details: the server's message and code, never its JSON envelope; none when it would only repeat
       // the message.
       const detail = keyed ? '' : copy.detailText;

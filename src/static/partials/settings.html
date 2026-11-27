@@ -8,7 +8,8 @@
     <ul class="se-toc__list">
       <li><a class="se-toc__link" href="#settings" data-target="se-appearance-title">Appearance</a></li>
       <li><a class="se-toc__link" href="#settings" data-target="se-playback-title">Playback</a></li>
-      <li><a class="se-toc__link" href="#settings" data-target="se-connection-title">Connection</a></li>
+      <li id="se-toc-account" hidden><a class="se-toc__link" href="#settings" data-target="se-account-title">Account</a></li>
+      <li id="se-toc-users" hidden><a class="se-toc__link" href="#settings" data-target="se-users-title">Users</a></li>
       <li><a class="se-toc__link" href="#settings" data-target="se-server-title">Server</a></li>
       <li><a class="se-toc__link" href="#settings" data-target="se-assistant-title">AI assistant</a></li>
       <li><a class="se-toc__link" href="#settings" data-target="se-history-title">History</a></li>
@@ -152,24 +153,152 @@
       </div>
     </section>
 
-    <section class="card se-section" aria-labelledby="se-connection-title">
-      <h2 class="se-section__title" id="se-connection-title">Connection</h2>
-      <div class="field se-key">
-        <label class="field__label" for="se-api-key">API key</label>
-        <div class="se-key__row">
-          <input class="input se-key__input" id="se-api-key" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" autocorrect="off" aria-describedby="se-api-key-hint se-api-key-error">
-          <button type="button" class="btn btn--secondary se-key__show" id="se-key-show" aria-pressed="false"><svg class="ico se-key__eye" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-eye"></use></svg><svg class="ico se-key__eye-off" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-eye-off"></use></svg><span class="btn__label">Show</span></button>
+    <!-- Account (js/views/settings/account.js): who is signed in, the password, two-step sign-in
+         (js/views/settings/twostep.js), the API tokens, the signed-in devices and Sign out. -->
+    <section class="card se-section" id="se-account" aria-labelledby="se-account-title" hidden>
+      <h2 class="se-section__title" id="se-account-title">Account</h2>
+      <dl class="kv se-kv">
+        <dt>Signed in as</dt><dd id="se-account-name"></dd>
+        <dt>Role</dt><dd id="se-account-role"></dd>
+      </dl>
+      <form class="se-acct__group" id="se-password-form" novalidate aria-labelledby="se-password-title">
+        <h3 class="se-acct__title" id="se-password-title">Change password</h3>
+        <div class="field">
+          <label class="field__label" for="se-password-current">Current password</label>
+          <input class="input" id="se-password-current" type="password" autocomplete="current-password" maxlength="128">
         </div>
-        <p class="field__hint" id="se-api-key-hint">Needed when the server sets <code>OS_API_KEY</code>. Kept in this browser only.</p>
-        <p class="field__error" id="se-api-key-error" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-alert"></use></svg><span id="se-api-key-error-text"></span></p>
+        <div class="field">
+          <label class="field__label" for="se-password-new">New password</label>
+          <input class="input" id="se-password-new" type="password" autocomplete="new-password" maxlength="128" aria-describedby="se-password-hint">
+          <p class="field__hint" id="se-password-hint">12 to 128 characters. Your other devices are signed out.</p>
+        </div>
+        <div class="field">
+          <label class="field__label" for="se-password-repeat">Repeat the new password</label>
+          <input class="input" id="se-password-repeat" type="password" autocomplete="new-password" maxlength="128">
+        </div>
+        <p class="field__error" id="se-password-error" hidden></p>
+        <div class="se-actions">
+          <button type="submit" class="btn btn--primary" id="se-password-save"><span class="btn__label">Change password</span></button>
+        </div>
+      </form>
+      <div class="se-acct__group" id="se-twostep" role="group" aria-labelledby="se-twostep-title">
+        <h3 class="se-acct__title" id="se-twostep-title">Two-step sign-in</h3>
+        <p class="field__hint" id="se-twostep-state">Off: your password alone signs you in.</p>
+        <div class="se-actions" id="se-totp-off">
+          <button type="button" class="btn btn--secondary" id="se-totp-start"><span class="btn__label">Set up an authenticator app</span></button>
+        </div>
+        <form class="se-acct__new" id="se-totp-setup" novalidate aria-labelledby="se-totp-setup-title" hidden>
+          <h4 class="se-acct__subtitle" id="se-totp-setup-title">Set up an authenticator app</h4>
+          <p class="field__hint" id="se-totp-help">Scan this QR code with an authenticator app, such as Aegis, Google Authenticator or 1Password, then enter the 6-digit code it shows.</p>
+          <img class="se-acct__qr" id="se-totp-qr" alt="QR code for your authenticator app" width="174" height="174">
+          <p class="field__hint">Can't scan it? Enter this key in the app: <code class="se-acct__token" id="se-totp-secret"></code></p>
+          <div class="field">
+            <label class="field__label" for="se-totp-code">Code from the app</label>
+            <input class="input" id="se-totp-code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="10" aria-describedby="se-totp-help">
+          </div>
+          <p class="field__error" id="se-totp-error" hidden></p>
+          <div class="se-actions">
+            <button type="submit" class="btn btn--primary" id="se-totp-confirm"><span class="btn__label">Turn on</span></button>
+            <button type="button" class="btn btn--ghost" id="se-totp-cancel"><span class="btn__label">Cancel</span></button>
+          </div>
+        </form>
+        <div class="se-acct__new" id="se-recovery-new" hidden>
+          <h4 class="se-acct__subtitle" id="se-recovery-title">Your recovery codes</h4>
+          <p class="field__hint" id="se-recovery-once">Keep these somewhere safe: each one signs you in once when you can't use your app or passkey. They aren't shown again.</p>
+          <ul class="se-acct__codes" id="se-recovery-codes" aria-labelledby="se-recovery-title"></ul>
+          <div class="se-actions">
+            <button type="button" class="btn btn--secondary" id="se-recovery-copy"><span class="btn__label">Copy</span></button>
+            <button type="button" class="btn btn--secondary" id="se-recovery-download"><span class="btn__label">Download as text</span></button>
+            <button type="button" class="btn btn--ghost" id="se-recovery-done"><span class="btn__label">Done</span></button>
+          </div>
+        </div>
+        <h4 class="se-acct__subtitle" id="se-passkeys-title">Passkeys</h4>
+        <p class="field__hint" id="se-passkeys-note">A passkey on a security key, phone or computer can be your second step instead of a code.</p>
+        <ul class="se-acct__list" id="se-passkeys-list" aria-labelledby="se-passkeys-title"></ul>
+        <div class="se-actions">
+          <button type="button" class="btn btn--secondary" id="se-passkey-add"><span class="btn__label">Add a passkey</span></button>
+        </div>
+        <div class="se-actions" id="se-twostep-on" hidden>
+          <button type="button" class="btn btn--secondary" id="se-recovery-regenerate"><span class="btn__label">New recovery codes</span></button>
+          <button type="button" class="btn btn--danger-ghost" id="se-twostep-turn-off"><span class="btn__label">Turn off two-step sign-in</span></button>
+        </div>
       </div>
-      <div class="se-actions">
-        <button type="button" class="btn btn--primary" id="se-key-save"><span class="btn__label">Save</span></button>
-        <button type="button" class="btn btn--secondary" id="se-key-test"><span class="btn__label">Test</span></button>
-        <button type="button" class="btn btn--ghost" id="se-key-clear"><span class="btn__label">Clear</span></button>
+      <form class="se-acct__group" id="se-token-form" novalidate aria-labelledby="se-tokens-title">
+        <h3 class="se-acct__title" id="se-tokens-title">API tokens</h3>
+        <p class="field__hint" id="se-tokens-hint">For scripts, the SDKs and Home Assistant: send one as <code>Authorization: Bearer TOKEN</code>. A token acts as you, with your role, and needs no second step.</p>
+        <ul class="se-acct__list" id="se-tokens-list" aria-labelledby="se-tokens-title"></ul>
+        <div class="field">
+          <label class="field__label" for="se-token-name">Name</label>
+          <input class="input" id="se-token-name" type="text" autocomplete="off" maxlength="60" aria-describedby="se-tokens-hint">
+        </div>
+        <div class="field">
+          <label class="field__label" for="se-token-expiry">Expires</label>
+          <select class="select" id="se-token-expiry">
+            <option value="" selected>Never</option>
+            <option value="30">In 30 days</option>
+            <option value="90">In 90 days</option>
+            <option value="365">In a year</option>
+          </select>
+        </div>
+        <p class="field__error" id="se-token-error" hidden></p>
+        <div class="se-actions">
+          <button type="submit" class="btn btn--primary" id="se-token-create"><span class="btn__label">Create token</span></button>
+        </div>
+        <div class="se-acct__new" id="se-token-new" hidden>
+          <label class="field__label" for="se-token-value">Your new token</label>
+          <input class="input se-acct__token" id="se-token-value" type="text" readonly autocomplete="off" spellcheck="false" aria-describedby="se-token-once">
+          <p class="field__hint" id="se-token-once">Copy it now: it isn't shown again.</p>
+          <div class="se-actions">
+            <button type="button" class="btn btn--secondary" id="se-token-copy"><span class="btn__label">Copy</span></button>
+            <button type="button" class="btn btn--ghost" id="se-token-done"><span class="btn__label">Done</span></button>
+          </div>
+        </div>
+      </form>
+      <div class="se-acct__group" role="group" aria-labelledby="se-sessions-title">
+        <h3 class="se-acct__title" id="se-sessions-title">Signed-in devices</h3>
+        <ul class="se-acct__list" id="se-sessions-list" aria-labelledby="se-sessions-title"></ul>
+        <div class="se-acct__group" id="se-devices" hidden>
+          <p class="se-acct__subtitle" id="se-devices-title">Known browsers</p>
+          <p class="se-acct__meta" id="se-devices-hint">Browsers that signed in to your account before. Someone guessing your password elsewhere doesn't hold up their sign-ins.</p>
+          <ul class="se-acct__list" id="se-devices-list" aria-labelledby="se-devices-title" aria-describedby="se-devices-hint"></ul>
+        </div>
+        <div class="se-actions">
+          <button type="button" class="btn btn--secondary" id="se-sessions-others"><span class="btn__label">Sign out everywhere else</span></button>
+          <button type="button" class="btn btn--ghost" id="se-signout"><span class="btn__label">Sign out</span></button>
+        </div>
       </div>
-      <p class="status-text se-key__status" id="se-key-status" role="status"></p>
-      <p class="se-note">Live speech and the microphone connect with a one-time ticket made from this key. The key itself is never put in a URL.</p>
+      <p class="status-text se-acct__status" id="se-account-status" role="status"></p>
+    </section>
+
+    <!-- Users (admins, js/views/settings/users.js): every account with its role and state, and
+         Add a user. Changes ask for the password again when it was entered over 15 minutes ago. -->
+    <section class="card se-section" id="se-users" aria-labelledby="se-users-title" hidden>
+      <h2 class="se-section__title" id="se-users-title">Users</h2>
+      <ul class="se-acct__list" id="se-users-list" aria-labelledby="se-users-title"></ul>
+      <form class="se-acct__group" id="se-user-form" novalidate aria-labelledby="se-user-add-title">
+        <h3 class="se-acct__title" id="se-user-add-title">Add a user</h3>
+        <div class="field">
+          <label class="field__label" for="se-user-name">User name</label>
+          <input class="input" id="se-user-name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64">
+        </div>
+        <div class="field">
+          <label class="field__label" for="se-user-password">First password</label>
+          <input class="input" id="se-user-password" type="password" autocomplete="new-password" maxlength="128" aria-describedby="se-user-password-hint">
+          <p class="field__hint" id="se-user-password-hint">12 to 128 characters. They choose their own when they first sign in.</p>
+        </div>
+        <div class="field">
+          <label class="field__label" for="se-user-role">Role</label>
+          <select class="select" id="se-user-role">
+            <option value="member" selected>Member: speak, transcribe, read and talk</option>
+            <option value="admin">Admin: also models, the AI connection and users</option>
+          </select>
+        </div>
+        <p class="field__error" id="se-user-error" hidden></p>
+        <div class="se-actions">
+          <button type="submit" class="btn btn--primary" id="se-user-add"><span class="btn__label">Add user</span></button>
+        </div>
+      </form>
+      <p class="status-text se-acct__status" id="se-users-status" role="status"></p>
     </section>
 
     <section class="card se-section" aria-labelledby="se-server-title">
@@ -184,8 +313,8 @@
       </dl>
       <div class="se-actions">
         <button type="button" class="btn btn--secondary" id="se-server-check"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-refresh"></use></svg><span class="btn__label">Check again</span></button>
-        <!-- Not /docs or /redoc: those pages load an unpinned script from a CDN on this origin, where the API key is
-             kept, and stay blank offline. /openapi.json is the same API description with no script. -->
+        <!-- Not /docs or /redoc: those pages load an unpinned script from a CDN on this origin, where you are signed
+             in, and stay blank offline. /openapi.json is the same API description with no script. -->
         <a class="btn btn--ghost" id="se-server-docs" href="/openapi.json" target="_blank" rel="noopener"><span class="btn__label">API schema (JSON)</span><span class="visually-hidden"> (opens in a new tab)</span><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-external"></use></svg></a>
       </div>
     </section>
@@ -241,7 +370,7 @@
             <p class="field__hint" id="se-ai-conn-name-hint">How the list, Talk and the AI presets show it, such as Home server or Lab.</p>
             <p class="field__error" id="se-ai-conn-name-error" hidden><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-alert"></use></svg><span></span></p>
           </div>
-          <p class="field__hint" id="se-ai-conn-help">Open Speech's server calls this address, and anyone who can change it here can make the server call another address on your network. On a shared network, set <code>OS_API_KEY</code> so only clients with the key can change it.</p>
+          <p class="field__hint" id="se-ai-conn-help">Open Speech's server calls this address, and anyone who can change it here can make the server call another address on your network. Only admins can change it.</p>
           <div class="field">
             <div class="se-ai__label-row">
               <label class="field__label" for="se-ai-conn-url">Server URL</label>

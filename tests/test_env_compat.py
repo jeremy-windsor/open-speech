@@ -113,22 +113,13 @@ class TestEnvVarBackwardsCompat:
             assert "TTS_DEFAULT_VOICE" in warnings
             assert os.environ.get("TTS_VOICE") == "echo"
 
-    def test_old_stt_api_key_works(self):
-        env = {"STT_API_KEY": "my-secret"}
+    def test_an_old_api_key_is_reported_as_no_longer_used_and_never_copied(self):
+        env = {"STT_API_KEY": "my-secret", "OS_API_KEY": "other"}
         with patch.dict(os.environ, env, clear=True):
-            from src.config import _check_deprecated_env_vars
-            warnings = _check_deprecated_env_vars()
-            assert "STT_API_KEY" in warnings
-            assert os.environ.get("OS_API_KEY") == "my-secret"
-
-    def test_legacy_api_key_is_honored_when_compose_sets_new_name_empty(self):
-        """docker-compose.yml always passes OS_API_KEY=${OS_API_KEY:-}, empty when unset."""
-        env = {"STT_API_KEY": "my-secret", "OS_API_KEY": ""}
-        with patch.dict(os.environ, env, clear=True):
-            from src.config import Settings, _check_deprecated_env_vars
-            _check_deprecated_env_vars()
-            configured = Settings()
-        assert configured.os_api_key == "my-secret"
+            from src.config import _check_deprecated_env_vars, _check_obsolete_env_vars
+            assert "STT_API_KEY" not in _check_deprecated_env_vars()
+            assert {"OS_API_KEY", "STT_API_KEY"} <= set(_check_obsolete_env_vars())
+            assert os.environ.get("OS_API_KEY") == "other"
 
     def test_empty_variable_counts_as_unset(self):
         """Compose passes ${OS_RATE_LIMIT:-} through as "": the default applies, not a parse error."""
@@ -144,7 +135,6 @@ class TestEnvVarBackwardsCompat:
 # Every legacy name with a value that differs from both defaults. OS_HOST and OS_PORT stay
 # fixed under Compose: the container must listen on 0.0.0.0:8100 for the port mapping.
 _LEGACY_VALUES = {
-    "STT_API_KEY": "legacy-key",
     "STT_CORS_ORIGINS": "https://speech.home.lan",
     "STT_TRUST_PROXY": "true",
     "STT_MAX_UPLOAD_MB": "7",
@@ -314,12 +304,9 @@ class TestEnvExampleUnderDockerEnvFile:
         assert checked > 50
         assert not wrong, f"{len(wrong)} of {checked} app settings:\n" + "\n".join(wrong)
 
-    def test_blank_api_key_line_keeps_auth_off_under_docker_env_file(self):
-        from src.config import Settings
-
-        line = next(line for _, name, line in _example_setting_lines() if name == "OS_API_KEY")
-        with patch.dict(os.environ, _docker_cli_env_file(line), clear=True):
-            assert Settings().os_api_key == ""
+    def test_env_example_sets_no_removed_auth_setting(self):
+        names = {name for _, name, _line in _example_setting_lines()}
+        assert not names & {"OS_API_KEY", "OS_AUTH_MODE", "OS_AUTH_REQUIRED"}
 
 
 # The README is short; the detail is in docs/*.md. Each doc that the checks below read, by what it holds.
@@ -650,7 +637,7 @@ class TestRefusalsEffortUploadAndTlsChangesAreDocumented:
         from src.routes import realtime, tts
 
         refusals = [
-            (middleware.WS_CLOSE_KEY, middleware.WS_KEY_REFUSED),
+            (middleware.WS_CLOSE_KEY, middleware.WS_LOGIN_REFUSED),
             (middleware.WS_CLOSE_ORIGIN, middleware.WS_ORIGIN_REFUSED),
             (middleware.WS_CLOSE_FEATURE_OFF, _feature_off_reason(tts)),
             (middleware.WS_CLOSE_FEATURE_OFF, _feature_off_reason(realtime)),
@@ -1323,7 +1310,7 @@ def _compose_dotenv_value(raw: str, env: dict[str, str]) -> str:
 
 class TestDollarInDotenvUnderCompose:
     """.env.example says to set a value by uncommenting its line and not to quote it, and that Compose reads .env. Under
-    Compose `OS_API_KEY=$ecretKey123` reaches the server empty (auth off) and `Xk9$mP2q` as `Xk9`. The docs that say
+    Compose `OS_ASSISTANT_API_KEY=$ecretKey123` reaches the server empty and `Xk9$mP2q` as `Xk9`. The docs that say
     not to quote say how to write a `$` for Compose, and that `docker run --env-file` keeps the escape as written."""
 
     def test_compose_cuts_a_dollar_value_and_the_two_escapes_keep_it(self):
@@ -1359,10 +1346,8 @@ class TestDollarInDotenvUnderCompose:
 
     def test_every_doc_that_sets_a_key_in_dotenv_says_how_to_write_a_dollar(self):
         texts = {
-            "docs/SECURITY.md, API key": _doc_part(SECURITY_DOC, "## API key\n", "## "),
             "docs/AI-ASSISTANT.md": ASSISTANT_DOC.read_text(encoding="utf-8"),
-            **{f".env.example, {name}": _example_comment(name)
-               for name in ("OS_API_KEY", "OS_ASSISTANT_API_KEY", "HF_TOKEN")},
+            **{f".env.example, {name}": _example_comment(name) for name in ("OS_ASSISTANT_API_KEY", "HF_TOKEN")},
         }
         missing = [name for name, text in texts.items() if "$$" not in text]
         assert not missing, "these set a key or token and don't say a `$` in it is written `$$` under Compose: " + \
@@ -1414,9 +1399,9 @@ class TestRestartsKeepTheLaunchFiles:
     def test_every_section_that_restarts_with_a_bare_up_also_gives_the_cpu_file(self):
         """docker-compose.cpu.yml is the same project, service and container as
         docker-compose.yml (docs/CONFIGURATION.md CPU launch: it "extends the base file"), so a bare
-        `docker compose up -d` recreates a cpu.yml server from the base file: Wyoming on, on 0.0.0.0, with no
-        authentication (docs/API.md Wyoming), the Turbo STT model and a two-model cap. A section that gives the bare
-        restart also gives the cpu.yml launch's own and says what the bare one does to it."""
+        `docker compose up -d` recreates a cpu.yml server from the base file: Wyoming on, with no authentication
+        (docs/API.md Wyoming), and a two-model cap. A section that gives the bare restart also gives the cpu.yml
+        launch's own and says what the bare one does to it."""
         wrong = []
         for name, heading, section in _doc_sections():
             spans = _code_spans(section)
@@ -1424,9 +1409,8 @@ class TestRestartsKeepTheLaunchFiles:
                 continue
             if not any(_CPU_FILE_UP.search(span) for span in spans):
                 wrong.append(f"{name}: {heading}: gives no `docker compose -f docker-compose.cpu.yml up -d`")
-            elif "0.0.0.0" not in section:
-                wrong.append(f"{name}: {heading}: doesn't say a bare `up -d` opens Wyoming on 0.0.0.0 for a cpu.yml "
-                             "server")
+            elif "Wyoming on" not in section:
+                wrong.append(f"{name}: {heading}: doesn't say a bare `up -d` turns Wyoming on for a cpu.yml server")
         assert not wrong, "; ".join(wrong)
 
 
@@ -1562,7 +1546,6 @@ class TestDotenvUnderUvRun:
             ".env.example, the header": ENV_EXAMPLE.read_text(encoding="utf-8").split("\n\n", 1)[0],
             "docs/DEVELOPMENT.md, Install from source": _doc_part(DEV_DOC, "## Install from source", "## "),
             "docs/CONFIGURATION.md, Writing values in .env": _doc_part(CONFIG_DOC, "## Writing values in .env", "## "),
-            "docs/SECURITY.md, API key": _doc_part(SECURITY_DOC, "## API key\n", "## "),
             "docs/AI-ASSISTANT.md": ASSISTANT_DOC.read_text(encoding="utf-8"),
             "docs/LOCAL-LISTENER.md, Start the harness": listener[listener.index("## Start the harness"):
                                                                   listener.index("## Prewarm")],
@@ -1930,8 +1913,8 @@ class TestApostropheInDotenvUnderUvRun:
     """`uv run --env-file` (dotenvy 0.15.7, see TestDotenvUnderUvRun above) takes an
     unquoted `'` as the start of a single-quoted part (parse.rs `parse_value`: `} else if c == '\\'' { strong_quote =
     true;`), and iter.rs's `QuotedLines` carries it over the next lines, so one apostrophe in a key is a `LineParse`
-    error: uv stops reading .env there, and the key and `OS_AUTH_REQUIRED=true` below it stay unset (auth off on
-    0.0.0.0). Two are dropped. Single quotes can't hold a `'`; dotenvy's `\\'` escape does. Every place the docs list
+    error: uv stops reading .env there, and the key and `OS_ASSISTANT_CONNECTION_LOCKED=true` below it stay unset.
+    Two are dropped. Single quotes can't hold a `'`; dotenvy's `\\'` escape does. Every place the docs list
     the characters to take care with must name the apostrophe and say how to write it."""
 
     def test_uv_mishandles_these_six_characters_in_an_unquoted_value(self):
@@ -1940,19 +1923,20 @@ class TestApostropheInDotenvUnderUvRun:
         bad = []
         for c in sorted(set(string.punctuation) | {" ", "\t"}):
             value = f"Xk9{c}mP2q"
-            if _uv_dotenv_load(f"OS_API_KEY={value}\nOS_AUTH_REQUIRED=true\n") != {
-                    "OS_API_KEY": value, "OS_AUTH_REQUIRED": "true"}:
+            if _uv_dotenv_load(f"OS_ASSISTANT_API_KEY={value}\nOS_ASSISTANT_CONNECTION_LOCKED=true\n") != {
+                    "OS_ASSISTANT_API_KEY": value, "OS_ASSISTANT_CONNECTION_LOCKED": "true"}:
                 bad.append(c)
         # The same six as the full dotenvy port.
         assert bad == ["\t", " ", '"', "$", "'", "\\"], bad
 
-    def test_an_apostrophe_key_loses_the_auth_guard_and_the_escape_keeps_it(self):
+    def test_an_apostrophe_key_loses_the_settings_below_it_and_the_escape_keeps_them(self):
         import string
 
-        block = "OS_API_KEY={}\n\n# Stop at startup when OS_API_KEY is empty\nOS_AUTH_REQUIRED=true\n"
+        block = "OS_ASSISTANT_API_KEY={}\n\n# The connection comes only from this file\nOS_ASSISTANT_CONNECTION_LOCKED=true\n"
         assert _uv_dotenv_load(block.format("Xk9'mP2q")) == {}
-        assert _uv_dotenv_load(block.format("it's-Bob's"))["OS_API_KEY"] == "its-Bobs"
-        assert _uv_dotenv_load(block.format("Xk9\\'mP2q")) == {"OS_API_KEY": "Xk9'mP2q", "OS_AUTH_REQUIRED": "true"}
+        assert _uv_dotenv_load(block.format("it's-Bob's"))["OS_ASSISTANT_API_KEY"] == "its-Bobs"
+        assert _uv_dotenv_load(block.format("Xk9\\'mP2q")) == {
+            "OS_ASSISTANT_API_KEY": "Xk9'mP2q", "OS_ASSISTANT_CONNECTION_LOCKED": "true"}
         assert _compose_dotenv_value("Xk9'mP2q", {}) == "Xk9'mP2q"  # Compose: a quote only as the first character
         # secrets.token_urlsafe's alphabet reads the same under uv, Compose and `docker run --env-file`.
         safe = string.ascii_letters + string.digits + "-_"
@@ -1963,7 +1947,7 @@ class TestApostropheInDotenvUnderUvRun:
         listed = set()
         for name, text in TestDotenvUnderUvRun._parts().items():
             flat = _one_line(re.sub(r"(?m)^[ \t]*#", "", text))
-            if "backslash" not in flat and not name.endswith("API key"):
+            if "backslash" not in flat:
                 continue  # this part lists no characters
             listed.add(name)
             if not re.search(r"(?i)apostrophe", flat):
@@ -1976,12 +1960,10 @@ class TestApostropheInDotenvUnderUvRun:
         # Every place that tells you how to write a value in .env lists them; docs/AI-ASSISTANT.md only sets a key
         # and points at them.
         assert listed == {".env.example, the header", "docs/DEVELOPMENT.md, Install from source",
-                          "docs/CONFIGURATION.md, Writing values in .env", "docs/SECURITY.md, API key",
+                          "docs/CONFIGURATION.md, Writing values in .env",
                           "docs/LOCAL-LISTENER.md, Start the harness"}, listed
-        for name, text in (("docs/SECURITY.md, API key", _doc_part(SECURITY_DOC, "## API key\n", "## ")),
-                           (".env.example, the header", ENV_EXAMPLE.read_text(encoding="utf-8").split("\n\n", 1)[0])):
-            if "secrets.token_urlsafe" not in text:
-                wrong.append(f"{name}: doesn't offer a key with none of these characters")
+        if "secrets.token_urlsafe" not in ENV_EXAMPLE.read_text(encoding="utf-8").split("\n\n", 1)[0]:
+            wrong.append(".env.example, the header: doesn't offer a key with none of these characters")
         assert not wrong, "; ".join(wrong)
 
 
@@ -2050,6 +2032,9 @@ class TestQuickStartKeepsTheLibrary:
         assert not wrong, "; ".join(wrong)
 
 
+KEYFIX = "/opt/venv/bin/python -m src.auth.keyfix"
+
+
 class TestEntrypointDataOwner:
     """Every Compose launch binds the checkout's ./data at /home/openspeech/data,
     and a Linux bind mount keeps the host's owner, so a checkout made with sudo (or by an account other than uid 1000)
@@ -2058,7 +2043,7 @@ class TestEntrypointDataOwner:
     walked on every start). Run with stub `su`, `chown`, `mkdir` and `stat` on PATH, so nothing real changes."""
 
     @staticmethod
-    def _run(tmp_path: Path, writable: bool) -> list[str]:
+    def _run(tmp_path: Path, writable: bool, env_extra: dict[str, str] | None = None) -> list[str]:
         import shutil
 
         sh = shutil.which("sh")
@@ -2068,7 +2053,7 @@ class TestEntrypointDataOwner:
         stubs.mkdir()
         log = tmp_path / "calls.log"
         log.write_bytes(b"")
-        for name in ("su", "chown", "mkdir", "stat"):
+        for name in ("su", "chown", "chmod", "mkdir", "stat", "python"):
             body = f'#!/bin/sh\necho "{name} $*" >> "$STUB_LOG"\n'
             if name == "su":
                 body += 'case "$*" in *"test -w"*) exit "$STUB_WRITE_RC";; esac\n'
@@ -2077,8 +2062,8 @@ class TestEntrypointDataOwner:
         script = tmp_path / "entrypoint.sh"
         # The image's build strips CRs (Dockerfile: sed -i 's/\r$//').
         script.write_bytes((README.parent / "docker-entrypoint.sh").read_text(encoding="utf-8")
-                           .replace("\r\n", "\n").encode())
-        env = {"PATH": str(stubs), "STUB_LOG": str(log), "STUB_WRITE_RC": "0" if writable else "1"}
+                           .replace("\r\n", "\n").replace(KEYFIX, "python -m src.auth.keyfix").encode())
+        env = {"PATH": str(stubs), "STUB_LOG": str(log), "STUB_WRITE_RC": "0" if writable else "1", **(env_extra or {})}
         for keep in ("SYSTEMROOT", "TEMP", "TMP"):  # Windows' sh needs these
             if keep in os.environ:
                 env[keep] = os.environ[keep]
@@ -2096,6 +2081,16 @@ class TestEntrypointDataOwner:
         assert any("test -w /home/openspeech/data" in call for call in calls), calls
         assert not [call for call in calls if call.startswith("chown") and call.endswith(" /home/openspeech/data")]
         assert calls[-1].startswith("su -p "), calls
+
+    def test_the_two_step_key_is_fixed_as_root_by_the_python_step_before_the_server_starts(self, tmp_path):
+        """A key restored onto a data folder bind-mounted from Windows reads as root's with mode 777, which the server
+        refuses. The shell's own chown and chmod followed a link planted at the key's path (/etc/shadow), so the step
+        is src/auth/keyfix.py, which never follows one; the shell touches the key no more."""
+        calls = self._run(tmp_path, writable=True)
+        start = next(i for i, call in enumerate(calls) if call.startswith("su -p "))
+        assert calls.index("python -m src.auth.keyfix") < start, calls
+        script = (README.parent / "docker-entrypoint.sh").read_text(encoding="utf-8")
+        assert script.count(KEYFIX) == 1 and "OS_AUTH_KEY_PATH" not in script and "chmod" not in script
 
     def test_the_volumes_section_says_who_writes_the_data_folder(self):
         flat = _one_line(_doc_part(CONFIG_DOC, "### Volumes", "## "))
@@ -2259,7 +2254,7 @@ def test_the_version_is_the_same_everywhere():
 
     root = README.parent
     version = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
-    assert version == "0.18.1"
+    assert version == "0.19.0"
     assert f'__version__ = "{version}"' in (root / "src" / "main.py").read_text(encoding="utf-8")
     assert json.loads((root / "client-js" / "package.json").read_text(encoding="utf-8"))["version"] == version
     assert f'name = "open-speech"\nversion = "{version}"' in (root / "uv.lock").read_text(encoding="utf-8")
@@ -2312,3 +2307,17 @@ def test_every_relative_link_in_the_docs_reaches_its_file_and_heading():
     assert checked > 150, checked
     assert not broken, "broken links:\n" + "\n".join(broken)
 
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("TTS_LIVE_AUDIO_FRAME_MS", "0"), ("TTS_LIVE_MAX_BUFFER_CHARS", "0"), ("TTS_LIVE_MAX_UNACKED_SECONDS", "0"),
+    ("TTS_LIVE_SENTENCE_MAX_CHARS", "-1"), ("TTS_LIVE_MAX_PAUSE_S", "0"),
+])
+def test_a_live_reader_setting_out_of_range_stops_startup_naming_it(name, value):
+    from pydantic import ValidationError
+
+    from src.config import Settings
+
+    with patch.dict(os.environ, {name: value}, clear=True), pytest.raises(ValidationError) as refused:
+        Settings()
+    assert refused.value.errors()[0]["loc"] == (name.lower(),)

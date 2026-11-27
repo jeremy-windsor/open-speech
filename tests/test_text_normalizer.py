@@ -160,3 +160,14 @@ def test_text_without_numbers_and_versions_stay_as_they_are():
     assert normalize_english("Hello there, how are you?") == "Hello there, how are you?"
     assert normalize_english("Version 0.12.0 ships") == "Version 0.12.0 ships"
     assert normalize_english("The doctor is in.") == "The doctor is in."
+
+
+@pytest.mark.parametrize(("text", "spoken"), [
+    ("the 1,000th visitor", "the one thousandth visitor"),
+    ("the 12,345th row", "the twelve thousand three hundred forty-fifth row"),
+    ("on 2027-03-04 we met", "on March fourth, twenty twenty-seven we met"),
+    ("flight BA 3000 left", "flight B A three thousand left"),
+    ("flight BA 2049 left", "flight B A twenty forty-nine left"),
+], ids=["ordinal-with-a-comma", "big-ordinal", "iso-date", "code-round-thousand", "code-flight-number"])
+def test_common_forms_are_read_as_people_say_them(text, spoken):
+    assert normalize_english(text) == spoken

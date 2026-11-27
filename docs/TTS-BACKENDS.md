@@ -5,6 +5,10 @@ field. Small compatible backends are baked into the core image with `BAKED_PROVI
 conflicting Python or CUDA dependencies use the shipped voice-model bundle. Model weights remain in
 persistent cache volumes and can be downloaded or loaded independently.
 
+- [Shipped backends](#shipped-backends), [Backend contract](#backend-contract), [Model selection](#model-selection)
+- [Voice provider deployment](#voice-provider-deployment), [Validation](#validation),
+  [Adding a backend](#adding-a-backend)
+
 ## Shipped backends
 
 | Backend | Model form | Native sample rate | Native progressive output | Notes |
@@ -133,7 +137,7 @@ worker without it (404) downloads as it loads. Worker errors keep their status a
 404, 409, 413, 429, or 503; a 422 (request validation) becomes 400 `invalid_request` naming the field;
 a 507, or an `out_of_memory` or `cuda_out_of_memory` code, becomes 503 `insufficient_gpu_memory`;
 anything else becomes 502. A worker answers 429 `worker_busy` while it finishes the chunk in flight
-after a canceled stream, so the core retries a `worker_busy` request for up to about 2 seconds,
+after a canceled stream, so the core retries a `worker_busy` request for up to 30 seconds,
 honoring `Retry-After` in seconds, before it fails.
 
 A worker also says how much GPU memory its models take, for the core's GPU memory guard ([GPU memory
@@ -366,11 +370,13 @@ The same provider-neutral flow is available through the API:
 
 ```bash
 curl -k -X POST https://localhost:8100/api/voices/library \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -F 'name=narrator' \
   -F 'transcript=These are the exact words spoken in the reference clip.' \
   -F 'audio=@reference.wav;type=audio/wav'
 
 curl -k https://localhost:8100/v1/audio/speech \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H 'Content-Type: application/json' \
   -d '{
     "model":"qwen3/0.6b-base",
@@ -398,7 +404,8 @@ Neither a Kokoro blend nor a reference recording creates a realization for anoth
 Built-in voice packs appear only after that provider/model is selected. See
 [Named voices and reading presets](VOICE-IDENTITIES.md) for API use.
 
-Use `scripts/benchmark_tts.py` for comparable one-shot completion/RTF measurements or Live Reader TTFA.
+Use `scripts/benchmark_tts.py` for comparable one-shot completion/RTF measurements or Live Reader TTFA; it sends
+the API token in `OPEN_SPEECH_TOKEN`, or `--token`.
 TTFA is reported only from the first Live Reader PCM delta; one-shot HTTP reports time-to-complete.
 
 ## Validation

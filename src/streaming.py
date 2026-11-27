@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import json
 import logging
 import struct
@@ -39,8 +40,9 @@ from src.config import settings
 from src.middleware import WS_CLOSE_ORIGIN, refuse_websocket
 from src.openai_compat import resolve_stt_model
 from src.router import router as backend_router
-from src.services.stt import whisper_language_code
+from src.services.stt import UnknownModelError, check_stt_model_offered, whisper_language_code
 from src.utils.redact import redact_paths
+from src.utils.text import InvalidJSONError, parse_json
 from src.vad.silero import VAD_SAMPLE_RATE, SileroVAD, get_vad_model
 
 logger = logging.getLogger(__name__)
@@ -198,6 +200,10 @@ CLOSE_ENDED = (1000, "Stream ended")
 CLOSE_MODEL_FAILED = (1011, "Failed to load model")
 CLOSE_VAD_FAILED = (1011, "Failed to load VAD model")
 CLOSE_FAILED = (1011, "Streaming session failed")
+CLOSE_FRAME_TOO_LARGE = (1009, "Audio frame too large")
+CLOSE_IDLE = (4008, "Stream idle timeout")
+# The most audio one binary frame may carry; clients send 20-250 ms frames.
+MAX_FRAME_SECONDS = 10
 
 
 class StreamingSession:
@@ -258,6 +264,20 @@ class StreamingSession:
         self._running = False
         self._transcription_count = 0
         self._error_count = 0
+        # One interim decode at a time, always of the newest audio: audio that arrives meanwhile is decoded on the
+        # next pass, never queued pass by pass. A finalize or reset moves the generation on, so an interim decode
+        # still running when its utterance ends is dropped.
+        self._interim_task: asyncio.Task | None = None
+        self._interim_wanted = False
+        self._utterance_generation = 0
+        # A send to the client failed: it has gone, so the session stops and decodes nothing more.
+        self._send_failed = False
+        # The session is ending: the flush decodes the rest as the final transcript, and no interim decode starts.
+        self._closing = False
+        self._end_reason: str | None = None
+        # A failure in the interim task other than a decode error: the stream ends with 1011, as one in the
+        # receive loop does.
+        self._interim_error: BaseException | None = None
         # The audio received, its peak, the VAD's top score and the speech starts, for the "ended" log line
         self.levels = InputLevels()
 
@@ -325,19 +345,41 @@ class StreamingSession:
 
         ending: tuple[int, str] | None = CLOSE_ENDED
         try:
+            idle_s = settings.os_stream_idle_timeout_s
             while self._running:
                 try:
-                    msg = await self.ws.receive()
+                    msg = await asyncio.wait_for(self.ws.receive(), timeout=idle_s if idle_s > 0 else None)
                 except WebSocketDisconnect:
                     ending = None
+                    break
+                except TimeoutError:
+                    await self._send_event({
+                        "type": "error",
+                        "message": f"Nothing was received for {idle_s} s (OS_STREAM_IDLE_TIMEOUT_S)",
+                    })
+                    ending = CLOSE_IDLE
+                    self._end_reason = "idle_timeout"
                     break
 
                 if msg["type"] == "websocket.disconnect":
                     ending = None
                     break
+                if self._interim_error is not None:
+                    ending = CLOSE_FAILED
+                    break
 
                 if msg["type"] == "websocket.receive":
                     if "bytes" in msg and msg["bytes"]:
+                        frame_limit = self.client_sample_rate * 2 * MAX_FRAME_SECONDS
+                        if len(msg["bytes"]) > frame_limit:
+                            await self._send_event({
+                                "type": "error",
+                                "message": f"An audio frame holds at most {MAX_FRAME_SECONDS} s of audio "
+                                           f"({frame_limit} bytes at {self.client_sample_rate} Hz); send smaller frames",
+                            })
+                            ending = CLOSE_FRAME_TOO_LARGE
+                            self._end_reason = "frame_too_large"
+                            break
                         await self._handle_audio(msg["bytes"])
                     elif "text" in msg and msg["text"]:
                         await self._handle_text(msg["text"])
@@ -345,17 +387,21 @@ class StreamingSession:
             logger.exception("[%s] Streaming session error: %s", self.session_id[:8], e)
             ending = CLOSE_FAILED
         finally:
+            self._closing = True
+            await self._stop_interim()
             # The flush runs the audio still buffered through the same VAD and decoder. Its failure must not skip
-            # session.end (docs/API.md): the stream then closes with 1011.
+            # session.end (docs/API.md): the stream then closes with 1011. A client that has gone gets neither.
             try:
-                await self._flush()
+                if not self._send_failed:
+                    await self._flush()
             except Exception as e:
                 logger.exception("[%s] Streaming session error in the final flush: %s", self.session_id[:8], e)
                 if ending is not None:
                     ending = CLOSE_FAILED
+            await self._stop_interim()  # in case the flush asked for one before _closing was seen
             await self._send_event({
                 "type": "session.end",
-                "reason": "client_stop" if not self._running else "disconnect",
+                "reason": self._end_reason or ("client_stop" if not self._running else "disconnect"),
                 "transcriptions": self._transcription_count,
                 "errors": self._error_count,
             })
@@ -363,8 +409,8 @@ class StreamingSession:
 
     async def _handle_text(self, text: str):
         try:
-            data = json.loads(text)
-        except json.JSONDecodeError:
+            data = parse_json(text)
+        except InvalidJSONError:
             logger.warning("[%s] Received malformed JSON text frame", self.session_id[:8])
             return
         if not isinstance(data, dict):
@@ -414,7 +460,7 @@ class StreamingSession:
             self.chunk_bytes,
         )
 
-        while len(self.audio_buffer) >= self.chunk_bytes:
+        while len(self.audio_buffer) >= self.chunk_bytes and not self._send_failed:
             chunk = bytes(self.audio_buffer[:self.chunk_bytes])
             del self.audio_buffer[:self.chunk_bytes]
             await self._process_chunk(chunk)
@@ -446,7 +492,7 @@ class StreamingSession:
             if len(self.utterance_audio) >= self.max_utterance_bytes:
                 await self._finalize_utterance()
             elif transcribe:
-                await self._transcribe_utterance()
+                self._want_interim()
             return
 
         # Silero decisions are meaningful per 512-sample window. Keep trailing
@@ -531,15 +577,46 @@ class StreamingSession:
                 self._pre_roll.append(window_pcm)
 
         if self.speech_active and transcribe:
-            await self._transcribe_utterance(
-                end_time=self._samples_processed / INTERNAL_SAMPLE_RATE,
-            )
+            self._want_interim()
 
-    async def _transcribe_utterance(self, end_time: float | None = None):
-        """Transcribe current utterance audio and emit interim/confirmed results."""
+    def _want_interim(self) -> None:
+        """Ask for an interim decode of the utterance so far: the running one, if any, is followed by one more."""
+        if self._closing or self._interim_error is not None:
+            return
+        self._interim_wanted = True
+        if self._interim_task is None or self._interim_task.done():
+            self._interim_task = asyncio.ensure_future(self._interim_loop())
+
+    async def _interim_loop(self) -> None:
+        try:
+            while self._interim_wanted and not self._send_failed and not self._closing and self.speech_active:
+                self._interim_wanted = False
+                generation = self._utterance_generation
+                await self._transcribe_utterance()
+                if generation != self._utterance_generation:
+                    return  # the utterance ended during the pass: its final decode covers what is left
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 - the receive loop ends the stream with 1011 at its next message
+            logger.exception("[%s] Streaming session error in an interim decode: %s", self.session_id[:8], e)
+            self._interim_error = e
+
+    async def _stop_interim(self) -> None:
+        task, self._interim_task = self._interim_task, None
+        self._interim_wanted = False
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _transcribe_utterance(self):
+        """Transcribe the utterance so far and emit interim/confirmed results, unless it ended meanwhile."""
         if len(self.utterance_audio) < 3200:
             return
 
+        generation = self._utterance_generation
+        end_time = self._samples_processed / INTERNAL_SAMPLE_RATE
+        audio_seconds = len(self.utterance_audio) / 2 / INTERNAL_SAMPLE_RATE
         wav_data = self._pcm_to_wav(bytes(self.utterance_audio), INTERNAL_SAMPLE_RATE)
 
         loop = asyncio.get_running_loop()
@@ -565,29 +642,28 @@ class StreamingSession:
                 "message": f"Transcription failed: {redact_paths(str(e))}",
             })
             return
+        if generation != self._utterance_generation:
+            return  # the utterance was finalized while this decode ran: its final transcript has the say
 
         text = result.get("text", "").strip()
         # What the listener said stays out of the INFO log; "0 chars" still shows an empty decode.
         logger.info("[%s] Transcription #%d: %d chars (%.1fs audio)",
-                    self.session_id[:8], self._transcription_count, len(text),
-                    len(self.utterance_audio) / 2 / INTERNAL_SAMPLE_RATE)
+                    self.session_id[:8], self._transcription_count, len(text), audio_seconds)
         logger.debug("[%s] Transcription #%d text: '%s'",
                      self.session_id[:8], self._transcription_count, text)
         if not text:
             return
 
         new_confirmed, pending = self.agreement.process(text)
-        now = (
-            end_time
-            if end_time is not None
-            else self._samples_processed / INTERNAL_SAMPLE_RATE
-        )
-
+        now = end_time
+        # Both events are built before either is sent: a send that waits lets the receive loop finalize the
+        # utterance, and an event of it must then not follow its speech_final.
+        outgoing = []
         if new_confirmed:
             confirmed_text = " ".join(self.agreement.confirmed_words)
             logger.info("[%s] Confirmed: %d words", self.session_id[:8], len(self.agreement.confirmed_words))
             logger.debug("[%s] Confirmed text: '%s'", self.session_id[:8], confirmed_text)
-            await self._send_event({
+            outgoing.append({
                 "type": "transcript",
                 "is_final": True,
                 "speech_final": False,
@@ -596,21 +672,25 @@ class StreamingSession:
                 "end": now,
                 "confidence": 0.95,
             })
-
         if self.interim_results and pending:
-            full_text = " ".join(self.agreement.confirmed_words + pending)
-            await self._send_event({
+            outgoing.append({
                 "type": "transcript",
                 "is_final": False,
                 "speech_final": False,
-                "text": full_text,
+                "text": " ".join(self.agreement.confirmed_words + pending),
                 "start": self.utterance_start,
                 "end": now,
                 "confidence": 0.90,
             })
+        for event in outgoing:
+            if generation != self._utterance_generation:
+                return
+            await self._send_event(event)
 
     async def _finalize_utterance(self, end_time: float | None = None):
         """Finalize the current utterance."""
+        self._utterance_generation += 1  # an interim decode still running is dropped, and none follows it
+        self._interim_wanted = False
         if len(self.utterance_audio) < 3200:
             was_active = self.speech_active
             self._reset_utterance()
@@ -676,6 +756,7 @@ class StreamingSession:
 
     def _reset_utterance(self) -> None:
         """Reset all state owned by the current utterance."""
+        self._utterance_generation += 1
         self.speech_active = False
         self.silence_samples = 0
         self.utterance_audio = bytearray()
@@ -732,11 +813,16 @@ class StreamingSession:
         return header + pcm
 
     async def _send_event(self, event: dict):
+        if self._send_failed:
+            return
         try:
             text = json.dumps(event)
             await self.ws.send_text(text)
             logger.debug("[%s] Sent: %s", self.session_id[:8], event.get("type", "?"))
         except Exception as e:
+            # The client has gone: the session ends and decodes nothing more for it.
+            self._send_failed = True
+            self._running = False
             logger.warning("[%s] Failed to send event %s: %s",
                           self.session_id[:8], event.get("type", "?"), e)
 
@@ -785,6 +871,13 @@ async def streaming_endpoint(
     except ValueError as exc:
         language, language_error = None, f"{exc}. The stream continues with auto-detect."
     stt_model = resolve_stt_model(model, settings)
+    try:
+        check_stt_model_offered(stt_model, backend_router, settings)
+    except UnknownModelError as exc:
+        # A close reason holds 123 bytes.
+        reason = "Model not available: ask an admin" if exc.code == "model_not_available" else "Unknown model"
+        await refuse_websocket(ws, WS_CLOSE_ORIGIN, reason)
+        return
     try:
         check_language(stt_model, language)  # Parakeet transcribes English only
     except ValueError as exc:

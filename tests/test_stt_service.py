@@ -43,6 +43,8 @@ def _upload(audio: bytes | None = None) -> UploadFile:
 
 def _settings(**overrides) -> SimpleNamespace:
     values = dict(
+        stt_model="m",  # the model _transcribe names: a configured model is offered
+        stt_translate_model="",
         os_max_upload_mb=10,
         stt_noise_reduce=False,
         stt_normalize=True,
@@ -113,6 +115,18 @@ async def test_upload_conversion_and_preprocessing_run_off_the_event_loop(monkey
     )
 
     assert seen == {"convert_on_loop": False, "preprocess_on_loop": False}
+
+
+@pytest.mark.asyncio
+async def test_an_upload_no_decoder_accepts_is_a_400_and_never_reaches_the_model():
+    backend = _backend()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _transcribe(backend=backend, audio=b"ffconcat version 1.0\nfile 'input.wav'\n")
+
+    assert exc_info.value.status_code == 400
+    assert exc_info.value.detail == "Invalid or unsupported audio file"
+    backend.transcribe.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -537,7 +551,7 @@ def _header_only_wav(rate: int = 16000) -> bytes:
 
 
 def _ffmpeg(monkeypatch, kind: str) -> None:
-    """`missing`: no ffmpeg, the original bytes are decoded by the backend; `present`: a stand-in ffmpeg that
+    """`missing`: no ffmpeg, so PyAV converts the upload in-process; `present`: a stand-in ffmpeg that
     converts the input to a 16 kHz WAV with as many frames as it has (none for a header-only WAV)."""
     import subprocess
     from pathlib import Path
@@ -957,14 +971,15 @@ def _router_with_a_loaded_model(monkeypatch, tmp_path):
 
 
 def _stt_request(kind: str, model: str, router):
+    settings = _settings(stt_model=model)  # configured, as a local folder on a slow drive may be
     if kind == "transcribe":
         return stt_service.transcribe_request(
             file=_upload(), model=model, language=None, prompt=None, response_format="json", temperature=0.0,
-            diarize=False, raw_request=SimpleNamespace(headers={}), settings=_settings(), backend_router=router,
+            diarize=False, raw_request=SimpleNamespace(headers={}), settings=settings, backend_router=router,
             history_manager=MagicMock(),
         )
     return stt_service.translate_request(
-        file=_upload(), model=model, prompt=None, response_format="json", temperature=0.0, settings=_settings(),
+        file=_upload(), model=model, prompt=None, response_format="json", temperature=0.0, settings=settings,
         backend_router=router,
     )
 

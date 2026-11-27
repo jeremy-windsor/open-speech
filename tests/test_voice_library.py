@@ -198,7 +198,7 @@ def test_metadata_fields(tmp_path: Path):
     lib = VoiceLibraryManager(tmp_path / "voices")
     meta = lib.save("Meta", FAKE_WAV)
     assert set(meta) == {
-        "name", "size_bytes", "content_type", "sha256", "created_at",
+        "name", "label", "size_bytes", "content_type", "sha256", "created_at",
         "duration_s", "sample_rate", "channels",
     }
     assert len(meta["sha256"]) == 64
@@ -318,7 +318,7 @@ def test_corrupted_state_missing_audio(tmp_path: Path):
     lib = VoiceLibraryManager(tmp_path / "voices")
     lib.save("ghost", FAKE_WAV)
     # Delete the audio file, leaving only meta.json
-    for f in (tmp_path / "voices").glob("ghost.audio.*"):
+    for f in lib._folder().glob("ghost.audio.*"):
         f.unlink()
     assert lib.list_voices() == []
     # get() raises VoiceNotFoundError
@@ -751,3 +751,64 @@ async def test_voice_library_routes_read_and_write_off_the_event_loop(
 
     assert reached.is_set()
     assert outcome == {"loop_ran": True}
+
+
+def test_a_library_folder_that_cant_be_made_says_how_to_run_from_source(tmp_path: Path, monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "mkdir", refuse)
+    with pytest.raises(PermissionError, match="OS_VOICE_LIBRARY_PATH.*--env-file"):
+        VoiceLibraryManager(tmp_path / "voices")
+
+
+def test_a_damaged_metadata_file_reads_as_a_missing_voice(tmp_path: Path):
+    lib = VoiceLibraryManager(tmp_path / "voices")
+    lib.save("Kept", FAKE_WAV, "audio/wav")
+    (lib._folder() / "kept.meta.json").write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(VoiceNotFoundError):
+        lib.get("Kept")
+    with pytest.raises(VoiceNotFoundError):
+        lib.metadata("Kept")
+
+
+def test_two_names_that_store_as_one_file_name_do_not_replace_each_other(tmp_path: Path):
+    from src.voice_library import VoiceNameTakenError
+
+    lib = VoiceLibraryManager(tmp_path / "voices")
+    lib.save("Zoë", FAKE_WAV, "audio/wav")
+    with pytest.raises(VoiceNameTakenError, match="Zoë"):
+        lib.save("Zoé", _wav_bytes(16), "audio/wav")
+    lib.save("zoë", _wav_bytes(16), "audio/wav")  # the same name again replaces it, as before
+    assert lib.get("Zoë")[0] == _wav_bytes(16)
+
+
+def test_the_stored_file_name_replaces_its_voice_and_a_damaged_one_cant_be_edited(tmp_path: Path):
+    lib = VoiceLibraryManager(tmp_path / "voices")
+    lib.save("Zoë", FAKE_WAV, "audio/wav")
+    lib.save("zo", _wav_bytes(16), "audio/wav")  # the name the list shows for it
+    assert lib.get("zo")[0] == _wav_bytes(16)
+
+    (lib._folder() / "zo.meta.json").write_text("[1, 2]", encoding="utf-8")
+    with pytest.raises(VoiceNotFoundError):
+        lib.set_transcript("zo", "Hello there.")
+
+
+def test_a_shared_recording_without_its_size_and_length_gets_them_from_the_file_and_its_header(tmp_path, monkeypatch):
+    """The listing used to read each such recording's whole audio file."""
+    lib = VoiceLibraryManager(tmp_path / "voices")
+    shared = tmp_path / "voices" / "shared"
+    shared.mkdir(parents=True)
+    audio = _wav_bytes(frame_count=24000, sample_rate=16000)
+    (shared / "grandpa.audio.wav").write_bytes(audio)
+    (shared / "grandpa.meta.json").write_text('{"name": "grandpa", "content_type": "audio/wav"}', encoding="utf-8")
+    real_read = Path.read_bytes
+
+    def no_audio_reads(self):
+        assert not self.name.endswith(".audio.wav"), "the audio file is read whole"
+        return real_read(self)
+
+    monkeypatch.setattr(Path, "read_bytes", no_audio_reads)
+    listed = lib.list_shared()
+    assert listed[0]["size_bytes"] == len(audio) and listed[0]["duration_s"] == 1.5

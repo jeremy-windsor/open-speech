@@ -343,7 +343,7 @@ describe('core/audio: the shared element', () => {
   });
 });
 
-describe('core/audio: release callbacks and the capture guard (foundation repair)', () => {
+describe('core/audio: release callbacks and the capture guard', () => {
   it('playClip onRelease reports every way a clip ends: ended, displaced, closed, replaced, released', async () => {
     const { audio } = await setup();
     const reasons = [];
@@ -583,5 +583,42 @@ describe('core/audio: lock screen after a re-offer, clip length, page audio sess
     assert.equal(env.audioSession.type, 'play-and-record', 'a claim never breaks a running capture');
     third();
     assert.equal(env.audioSession.type, 'playback');
+  });
+});
+
+describe('core/audio: a clip beside its owner\'s live session', () => {
+  it('plays without stopping it, pauses its sound, and makes it current again when the clip ends', async () => {
+    const { audio, app } = await setup();
+    const talk = fakeSession('talk', 'live', { owner: 'talk' });
+    audio.claim(talk.session);
+    const clip = await audio.playClip({ id: 'talk:answer', owner: 'talk', title: 'AI answer', src: 'blob:x/a' });
+    assert.deepEqual(talk.log, ['pause'], 'its sound is paused, the conversation is not stopped');
+    assert.equal(app.get().player.id, 'talk:answer');
+    clip.release();
+    assert.deepEqual(talk.log, ['pause', 'play'], 'its sound comes back');
+    assert.equal(app.get().player.id, 'talk');
+  });
+
+  it('another owner\'s clip still stops the live session, and a player claimed over the clip stops both', async () => {
+    const { audio, app } = await setup();
+    const talk = fakeSession('talk', 'live', { owner: 'talk' });
+    audio.claim(talk.session);
+    await audio.playClip({ id: 'talk:answer', owner: 'talk', title: 'AI answer', src: 'blob:x/a' });
+    audio.claim(reader().session);
+    assert.ok(talk.log.some((entry) => entry.startsWith('stop')), 'Talk is stopped by the Reader');
+    assert.equal(app.get().player.id, 'reader:d1');
+
+    const talk2 = fakeSession('talk', 'live', { owner: 'talk' });
+    audio.claim(talk2.session);
+    await audio.playClip({ id: 'talk:answer', owner: 'talk', title: 'AI answer', src: 'blob:x/b' });
+    audio.otherPlayerStarted();   // a native <audio controls> (a clone draft) started
+    assert.ok(talk2.log.some((entry) => entry.startsWith('stop')), 'a native player stops Talk under the clip');
+    assert.ok(!talk2.log.includes('play'), 'and does not bring its sound back');
+    assert.equal(app.get().player, null);
+
+    const live = fakeSession('live', 'live', { owner: 'speak' });
+    audio.claim(live.session);
+    await audio.playClip({ id: 'take:1', owner: 'speak-takes', title: 'Take', src: 'blob:x/t' });
+    assert.ok(live.log.some((entry) => entry.startsWith('stop')), 'a clip of another owner stops it');
   });
 });

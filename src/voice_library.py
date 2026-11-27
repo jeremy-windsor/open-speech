@@ -1,4 +1,15 @@
-"""Persistent voice reference library for cloning."""
+"""Persistent voice reference library for cloning.
+
+Each account has its own folder, ``<OS_VOICE_LIBRARY_PATH>/users/<user id>``: names are unique per account, the
+count limit (OS_VOICE_LIBRARY_MAX_COUNT) is per account, and every method works in the current owner's folder
+(src/auth/ownership.py), so another account's recording reads as missing. Recordings saved before accounts, in the
+library's own folder, move to the first admin's at startup (claim_legacy).
+
+``<OS_VOICE_LIBRARY_PATH>/shared`` holds the recordings that shared presets and named voices name. Only recordings
+saved before accounts go there, once, at the first start with accounts (share_legacy); a recording an account saves
+is never shared. Every account reads them, read-only: a name the account has no recording of reads the shared one.
+Admins list and delete them (list_shared, delete_shared).
+"""
 
 from __future__ import annotations
 
@@ -14,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from src.auth.ownership import owner_id
+
 logger = logging.getLogger(__name__)
 MAX_TRANSCRIPT_CHARS = 10_000
 
@@ -22,11 +35,16 @@ class VoiceNotFoundError(KeyError):
     """Raised when a named voice entry does not exist."""
 
 
+class VoiceNameTakenError(ValueError):
+    """Another voice is saved under the file name this name stores as."""
+
+
 class DesignedSampleError(ValueError):
     """Raised when a library write would change a designed voice's sample, which only its named voice changes."""
 
 
 DESIGNED_PREFIX = "designed_"
+SHARED_FOLDER = "shared"
 
 
 def designed_sample_name(identity_id: str) -> str:
@@ -84,6 +102,19 @@ def _wav_info(data: bytes) -> WavInfo | None:
     return info
 
 
+def _file_facts(path: Path) -> dict:
+    """An audio file's size, and its length from the WAV header: the file isn't read."""
+    facts: dict = {}
+    try:
+        facts["size_bytes"] = path.stat().st_size
+        with wave.open(str(path), "rb") as wav_file:
+            if wav_file.getframerate() > 0:
+                facts["duration_s"] = round(wav_file.getnframes() / wav_file.getframerate(), 2)
+    except (EOFError, OSError, wave.Error):
+        pass
+    return facts
+
+
 class VoiceLibraryManager:
     def __init__(
         self,
@@ -96,7 +127,123 @@ class VoiceLibraryManager:
         self.max_seconds = max_seconds  # 0 = unlimited
         self._lock = threading.RLock()
         with self._lock:
-            self.library_path.mkdir(parents=True, exist_ok=True)
+            try:
+                self.library_path.mkdir(parents=True, exist_ok=True)
+            except PermissionError as exc:
+                raise PermissionError(
+                    f"Can't create the voice library folder {self.library_path} (OS_VOICE_LIBRARY_PATH): {exc.strerror}. "
+                    "Running from source? Put local data paths in .env and start with `uv run --env-file .env` "
+                    "(docs/DEVELOPMENT.md)."
+                ) from exc
+
+    def _folder(self, owner: int | None = None) -> Path:
+        """The owner's folder (the current owner's without ``owner``)."""
+        return self.library_path / "users" / str(owner_id() if owner is None else owner)
+
+    def _shared_folder(self) -> Path:
+        return self.library_path / SHARED_FOLDER
+
+    def _readable(self, name: str) -> tuple[dict, Path]:
+        """The metadata and audio file of the owner's entry ``name``, else of the shared one (its metadata says
+        ``shared``); VoiceNotFoundError for neither."""
+        safe_name = self._lookup_name(name)
+        with self._lock:
+            for folder in (self._folder(), self._shared_folder()):
+                try:
+                    metadata = self._read_metadata(folder / f"{safe_name}.meta.json", name)
+                except VoiceNotFoundError:
+                    continue
+                ext = self._extension_for_content_type(metadata.get("content_type", "audio/wav"))
+                path = folder / f"{safe_name}.audio.{ext}"
+                if path.is_file():
+                    return ({**metadata, "shared": True} if folder == self._shared_folder() else metadata), path
+            raise VoiceNotFoundError(name)
+
+    def audio_path(self, name: str) -> Path:
+        """The audio file of the owner's entry ``name`` (or the shared one); VoiceNotFoundError for none."""
+        return self._readable(name)[1]
+
+    def share_legacy(self, names) -> list[str]:
+        """Copy the recordings saved before accounts (in the library's own folder) that are named ``names`` into the
+        shared folder, each one it doesn't have yet. Runs before claim_legacy moves them. Returns the names copied."""
+        import shutil
+
+        copied = []
+        with self._lock:
+            target = self._shared_folder()
+            for name in sorted({name for name in names if isinstance(name, str)}):
+                try:
+                    safe_name = self._sanitize_name(name)
+                except ValueError:
+                    continue
+                meta_path = self.library_path / f"{safe_name}.meta.json"
+                if (target / meta_path.name).exists() or not meta_path.is_file():
+                    continue
+                target.mkdir(parents=True, exist_ok=True)
+                for path in [*self.library_path.glob(f"{safe_name}.audio.*"), meta_path]:   # the metadata last
+                    shutil.copy2(path, target / path.name)
+                copied.append(safe_name)
+        return copied
+
+    def list_shared(self) -> list[dict]:
+        """The shared recordings' metadata, by name, with their size and length also when the metadata lacks them."""
+        with self._lock:
+            folder = self._shared_folder()
+            shared = []
+            for meta_path in sorted(folder.glob("*.meta.json")) if folder.is_dir() else []:
+                try:
+                    metadata = self._read_metadata(meta_path, meta_path.name)
+                except VoiceNotFoundError:
+                    continue
+                name = meta_path.name[: -len(".meta.json")]
+                audio = next(iter(sorted(folder.glob(f"{name}.audio.*"))), None)
+                if audio is not None and ("size_bytes" not in metadata or "duration_s" not in metadata):
+                    metadata = {**_file_facts(audio), **metadata}
+                shared.append({**metadata, "shared": True})
+            return shared
+
+    def entry_name(self, name: str) -> str:
+        """The name the entry called ``name`` is listed under; VoiceNotFoundError when none can be."""
+        return self._lookup_name(name)
+
+    def delete_shared(self, name: str) -> None:
+        """Delete a shared recording (an account's own of the same name stays); VoiceNotFoundError for none."""
+        safe_name = self._lookup_name(name)
+        with self._lock:
+            folder = self._shared_folder()
+            files = [folder / f"{safe_name}.meta.json", *folder.glob(f"{safe_name}.audio.*")]
+            if not any(path.exists() for path in files):
+                raise VoiceNotFoundError(name)
+            for path in files:
+                path.unlink(missing_ok=True)
+
+    def claim_legacy(self, owner: int) -> int:
+        """The recordings saved before accounts, in the library's own folder, move to ``owner``'s folder. An entry
+        whose name ``owner`` already has stays where it is, with a warning. Returns how many moved."""
+        moved = 0
+        with self._lock:
+            target = self._folder(owner)
+            for meta_path in sorted(self.library_path.glob("*.meta.json")):
+                safe_name = meta_path.name.removesuffix(".meta.json")
+                files = [meta_path, *self.library_path.glob(f"{safe_name}.audio.*")]
+                if any((target / path.name).exists() for path in files):
+                    logger.warning("Voice library: %s is already in the first admin's folder; left in place", safe_name)
+                    continue
+                target.mkdir(parents=True, exist_ok=True)
+                for path in sorted(files, key=lambda item: item == meta_path):   # the metadata last
+                    path.replace(target / path.name)
+                moved += 1
+        return moved
+
+    def remove_owner(self, owner: int) -> int:
+        """Delete every entry of ``owner`` (its account was deleted). Returns how many there were."""
+        import shutil
+
+        with self._lock:
+            folder = self._folder(owner)
+            count = len(list(folder.glob("*.meta.json"))) if folder.is_dir() else 0
+            shutil.rmtree(folder, ignore_errors=True)
+        return count
 
     def save(
         self,
@@ -138,6 +285,8 @@ class VoiceLibraryManager:
         normalized_transcript = self._normalize_transcript(transcript)
         metadata = {
             "name": safe_name,
+            # As it was typed: two names that store in one file name ("Zoë", "Zo") don't replace each other.
+            "label": name.strip(),
             "size_bytes": len(audio_bytes),
             "content_type": content_type,
             "sha256": hashlib.sha256(audio_bytes).hexdigest(),
@@ -152,19 +301,25 @@ class VoiceLibraryManager:
             metadata["designed"] = dict(designed)
 
         meta_path = self._meta_path(safe_name)
-        audio_path = self.library_path / f"{safe_name}.audio.{ext}"
+        audio_path = self._folder() / f"{safe_name}.audio.{ext}"
 
         with self._lock:
-            self.library_path.mkdir(parents=True, exist_ok=True)
+            self._folder().mkdir(parents=True, exist_ok=True)
             if designed is None and self._designed(meta_path):
                 raise DesignedSampleError(f"'{safe_name}' is a designed voice's sample")
+            clash = self._label_clash(meta_path, name.strip(), safe_name)
+            if clash is not None:
+                raise VoiceNameTakenError(
+                    f"'{name.strip()}' would replace the voice '{clash}', saved under the same name ({safe_name}): "
+                    "choose another name"
+                )
             if designed is None and not meta_path.exists():
                 self._check_room()
 
             transaction_id = uuid4().hex
-            staged_audio_path = self.library_path / f".{safe_name}.{transaction_id}.audio.tmp"
-            staged_meta_path = self.library_path / f".{safe_name}.{transaction_id}.meta.tmp"
-            backup_audio_path = self.library_path / f".{safe_name}.{transaction_id}.audio.backup"
+            staged_audio_path = self._folder() / f".{safe_name}.{transaction_id}.audio.tmp"
+            staged_meta_path = self._folder() / f".{safe_name}.{transaction_id}.meta.tmp"
+            backup_audio_path = self._folder() / f".{safe_name}.{transaction_id}.audio.backup"
             audio_backed_up = False
             audio_installed = False
             committed = False
@@ -197,7 +352,7 @@ class VoiceLibraryManager:
 
             # Metadata now points at the committed WAV. Remove any obsolete
             # legacy extension only after the new pair is safely installed.
-            for existing in self.library_path.glob(f"{safe_name}.audio.*"):
+            for existing in self._folder().glob(f"{safe_name}.audio.*"):
                 if existing != audio_path:
                     try:
                         existing.unlink(missing_ok=True)
@@ -207,10 +362,12 @@ class VoiceLibraryManager:
         return metadata
 
     def list_voices(self) -> list[dict]:
-        """The recordings: every entry but designed voices' samples."""
+        """The owner's recordings: every entry but designed voices' samples."""
         with self._lock:
             voices: list[dict] = []
-            for meta_path in self.library_path.glob("*.meta.json"):
+            if not self._folder().is_dir():
+                return voices
+            for meta_path in self._folder().glob("*.meta.json"):
                 try:
                     item = json.loads(meta_path.read_text(encoding="utf-8"))
                     if not isinstance(item, dict) or "designed" in item:
@@ -219,7 +376,7 @@ class VoiceLibraryManager:
                     ct = item.get("content_type", "audio/wav")
                     ext = self._extension_for_content_type(ct)
                     safe_name = item.get("name", "")
-                    audio_path = self.library_path / f"{safe_name}.audio.{ext}"
+                    audio_path = self._folder() / f"{safe_name}.audio.{ext}"
                     if not audio_path.exists():
                         logger.warning("Voice library: audio file missing for '%s' — skipping", safe_name)
                         continue
@@ -231,40 +388,21 @@ class VoiceLibraryManager:
             return voices
 
     def get(self, name: str) -> tuple[bytes, dict]:
-        safe_name = self._lookup_name(name)
+        """The owner's entry ``name`` (or the shared one): its audio and metadata."""
         with self._lock:
-            meta_path = self._meta_path(safe_name)
-            if not meta_path.exists():
-                raise VoiceNotFoundError(name)
-
-            metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-            content_type = metadata.get("content_type", "audio/wav")
-            ext = self._extension_for_content_type(content_type)
-            audio_path = self.library_path / f"{safe_name}.audio.{ext}"
-            if not audio_path.exists():
-                raise VoiceNotFoundError(name)
-
+            metadata, audio_path = self._readable(name)
             return audio_path.read_bytes(), metadata
 
     def metadata(self, name: str) -> dict:
         """What get() returns besides the audio, without reading the audio file."""
-        safe_name = self._lookup_name(name)
-        with self._lock:
-            meta_path = self._meta_path(safe_name)
-            if not meta_path.exists():
-                raise VoiceNotFoundError(name)
-            metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-            ext = self._extension_for_content_type(metadata.get("content_type", "audio/wav"))
-            if not (self.library_path / f"{safe_name}.audio.{ext}").exists():
-                raise VoiceNotFoundError(name)
-            return metadata
+        return self._readable(name)[0]
 
     def delete(self, name: str, *, designed: bool = False) -> None:
         """Delete an entry; a designed voice's sample only with ``designed``."""
         safe_name = self._lookup_name(name)
         with self._lock:
             meta_path = self._meta_path(safe_name)
-            matched_audio = list(self.library_path.glob(f"{safe_name}.audio.*"))
+            matched_audio = list(self._folder().glob(f"{safe_name}.audio.*"))
             if not meta_path.exists() and not matched_audio:
                 raise VoiceNotFoundError(name)
             if not designed and self._designed(meta_path):
@@ -279,9 +417,7 @@ class VoiceLibraryManager:
         safe_name = self._lookup_name(name)
         with self._lock:
             meta_path = self._meta_path(safe_name)
-            if not meta_path.exists():
-                raise VoiceNotFoundError(name)
-            metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+            metadata = self._read_metadata(meta_path, name)
             if "designed" in metadata:
                 raise DesignedSampleError(f"'{safe_name}' is a designed voice's sample")
             normalized_transcript = self._normalize_transcript(transcript)
@@ -321,16 +457,16 @@ class VoiceLibraryManager:
             if designed is None and "designed" in metadata:
                 self._check_room()
             ext = self._extension_for_content_type(metadata.get("content_type", "audio/wav"))
-            audio_path = self.library_path / f"{safe_name}.audio.{ext}"
+            audio_path = self._folder() / f"{safe_name}.audio.{ext}"
             if not audio_path.exists():
                 raise VoiceNotFoundError(name)
             metadata["name"] = new_safe
             metadata.pop("designed", None)
             if designed is not None:
                 metadata["designed"] = dict(designed)
-            new_audio = self.library_path / f"{new_safe}.audio.{ext}"
+            new_audio = self._folder() / f"{new_safe}.audio.{ext}"
             new_meta = self._meta_path(new_safe)
-            staged_meta = self.library_path / f".{new_safe}.{uuid4().hex}.meta.tmp"
+            staged_meta = self._folder() / f".{new_safe}.{uuid4().hex}.meta.tmp"
             audio_path.replace(new_audio)
             try:
                 staged_meta.write_text(json.dumps(metadata), encoding="utf-8")
@@ -346,13 +482,39 @@ class VoiceLibraryManager:
         """Room for one more recording (max_count 0 = unlimited); designed voices' samples don't count."""
         if self.max_count <= 0:
             return
-        if sum(1 for path in self.library_path.glob("*.meta.json") if not self._designed(path)) >= self.max_count:
+        if sum(1 for path in self._folder().glob("*.meta.json") if not self._designed(path)) >= self.max_count:
             raise ValueError(
                 f"Voice library is full ({self.max_count} voices max). Delete a voice before adding more."
             )
 
     def _taken(self, safe_name: str) -> bool:
-        return self._meta_path(safe_name).exists() or any(self.library_path.glob(f"{safe_name}.audio.*"))
+        return self._meta_path(safe_name).exists() or any(self._folder().glob(f"{safe_name}.audio.*"))
+
+    @staticmethod
+    def _read_metadata(meta_path: Path, name: str) -> dict:
+        """A voice's metadata; VoiceNotFoundError when there is none or it is damaged (listing skips it too)."""
+        try:
+            metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise VoiceNotFoundError(name) from None
+        except (OSError, ValueError) as exc:
+            logger.warning("Voice library: metadata %s is damaged (%s); the voice reads as missing", meta_path, exc)
+            raise VoiceNotFoundError(name) from None
+        if not isinstance(metadata, dict):
+            logger.warning("Voice library: metadata %s is damaged; the voice reads as missing", meta_path)
+            raise VoiceNotFoundError(name)
+        return metadata
+
+    def _label_clash(self, meta_path: Path, label: str, safe_name: str) -> str | None:
+        """The name another voice was saved under that is stored in the same file name, or None. The file name itself
+        (what the list shows as ``name``) always names that voice."""
+        if label.casefold() == safe_name:
+            return None
+        try:
+            saved = json.loads(meta_path.read_text(encoding="utf-8")).get("label")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return saved if isinstance(saved, str) and saved.casefold() != label.casefold() else None
 
     def _designed(self, meta_path: Path) -> bool:
         try:
@@ -370,7 +532,7 @@ class VoiceLibraryManager:
             return self._meta_path(safe_name).exists()
 
     def _meta_path(self, safe_name: str) -> Path:
-        return self.library_path / f"{safe_name}.meta.json"
+        return self._folder() / f"{safe_name}.meta.json"
 
     def _normalize_transcript(self, transcript: str | None) -> str | None:
         if not transcript or not transcript.strip():

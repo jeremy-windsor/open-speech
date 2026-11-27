@@ -7,7 +7,7 @@
  */
 import { html, render } from '../../core/dom.js';
 import { icon } from '../../core/icons.js';
-import { explain } from '../../core/api.js';
+import { explain, get as apiGet } from '../../core/api.js';
 import * as audio from '../../core/audio.js';
 import { clock, spokenDuration } from '../../core/format.js';
 import { bindMenuButton } from '../../components/menu.js';
@@ -28,7 +28,7 @@ export function seg(id) {
   return enc(String(id ?? ''));
 }
 
-/** Whether an error is the API key's (the shell's connection banner carries the details). */
+/** Whether an error is a sign-in refusal (the sign-in screen shows by itself). */
 export function isAuthError(error) {
   return !!error && (error.kind === 'auth' || error.kind === 'locked' || error.status === 401);
 }
@@ -36,7 +36,7 @@ export function isAuthError(error) {
 /**
  * The copy for a failed request: a banner title, the plain message (the server's own words when it says why),
  * Details (api.explain()'s detailText: the server's message and its code, never the JSON envelope; none when
- * they would only repeat the message), whether Retry makes sense, and whether it is the API key's.
+ * they would only repeat the message), whether Retry makes sense, and whether it is a sign-in refusal.
  * @param {*} error
  * @param {string} title e.g. "Couldn't render"
  * @param {{notFound?: string}} [options]
@@ -45,10 +45,10 @@ export function errorCopy(error, title, { notFound = '' } = {}) {
   const e = explain(error, notFound ? { title, notFound } : title);
   const auth = isAuthError(error);
   const message = auth
-    ? 'Enter the server’s API key in Settings › Connection, then try again.'
+    ? 'Sign in to continue, then try again.'
     : (e.message || String(error?.message || '') || 'Something went wrong.');
   return {
-    title: auth ? 'API key needed' : (e.title || title),
+    title: auth ? 'Signed out' : (e.title || title),
     message,
     detail: auth ? '' : e.detailText,
     retryable: !auth && !!e.retryable,
@@ -114,14 +114,14 @@ export function loadingMarkup(what, { rows = 3, prefix = 'st' } = {}) {
 
 /**
  * The error state of a list that didn't load: the plain cause, Retry and Details; an auth refusal says
- * "API key needed" with [Open Settings]. Retry is data-action="retry-load" data-list="<list>". Call
+ * "Signed out" with [Open Settings]. Retry is data-action="retry-load" data-list="<list>". Call
  * fillDetails() after rendering it.
  * @param {*} error
  * @param {{what: string, list: string, prefix?: string, level?: 2|3}} options
  */
 export function loadErrorMarkup(error, { what, list, prefix = 'st', level = 2 }) {
   const copy = errorCopy(error, `Couldn't load ${what}`);
-  const title = copy.auth ? 'API key needed' : `Couldn't load ${what}`;
+  const title = copy.auth ? 'Signed out' : `Couldn't load ${what}`;
   const heading = level === 3 ? html`<h3 class="empty__title">${title}</h3>` : html`<h2 class="empty__title">${title}</h2>`;
   return html`<div class="empty empty--error ${prefix}-state">${icon('alert', { className: 'ico empty__icon' })}${heading}<p class="empty__text">${copy.message}</p>${copy.auth
     ? html`<button type="button" class="btn btn--secondary" data-action="open-settings"><span class="btn__label">Open Settings</span></button>`
@@ -137,7 +137,7 @@ export function loadErrorMarkup(error, { what, list, prefix = 'st', level = 2 })
 export function createLists(loaders, onChange = () => {}) {
   const lists = {};
   for (const name of Object.keys(loaders)) {
-    lists[name] = { items: [], status: 'idle', error: null, at: 0, seq: 0 };
+    lists[name] = { items: [], total: 0, status: 'idle', error: null, at: 0, seq: 0 };
   }
   async function load(name) {
     const list = lists[name];
@@ -146,9 +146,12 @@ export function createLists(loaders, onChange = () => {}) {
     list.status = 'loading';
     onChange(name);
     try {
-      const items = await loaders[name]();
+      const result = await loaders[name]();
       if (seq !== list.seq) return false;
-      list.items = Array.isArray(items) ? items : [];
+      // A loader returns the items, or {items, total} for a list the server pages (total: what it holds).
+      const items = Array.isArray(result) ? result : (Array.isArray(result?.items) ? result.items : []);
+      list.items = items;
+      list.total = Math.max(items.length, Array.isArray(result) ? 0 : Number(result?.total) || 0);
       list.status = 'ready';
       list.error = null;
       list.at = Date.now();
@@ -171,6 +174,41 @@ export function createLists(loaders, onChange = () => {}) {
       return !list.at || now - list.at > STALE_MS;
     },
   };
+}
+
+/** How many items of a paged list Studio loads at most, and per request. */
+export const LIST_MAX = 1000;
+const LIST_PAGE = 200;
+
+/**
+ * The newest items of a list the server pages (GET path?limit=&offset= -> {items, total}), page by page up to
+ * LIST_MAX, each id once (an item edited meanwhile can move between pages).
+ * @returns {Promise<{items: object[], total: number}>}
+ */
+export async function loadPages(path, { max = LIST_MAX, page = LIST_PAGE } = {}) {
+  const items = [];
+  const seen = new Set();
+  let total = 0;
+  for (let offset = 0; offset < max; offset += page) {
+    const data = await apiGet(`${path}?limit=${Math.min(page, max - offset)}&offset=${offset}`, { accept: 'json' });
+    const got = Array.isArray(data?.items) ? data.items : [];
+    total = Number(data?.total) || 0;
+    for (const item of got) {
+      const key = item && item.id;
+      if (key && seen.has(key)) continue;
+      if (key) seen.add(key);
+      items.push(item);
+    }
+    if (!got.length || offset + got.length >= total) break;
+  }
+  return { items: items.slice(0, max), total: Math.max(total, items.length) };
+}
+
+/** "Showing the newest 1000 of 1250 conversations." under a list the server holds more of, else ''. */
+export function partialMarkup(list, noun) {
+  const shown = (list.items || []).length;
+  if (!shown || !(list.total > shown)) return '';
+  return html`<p class="status-text st-list-partial">Showing the newest ${shown} of ${list.total} ${noun}.</p>`;
 }
 
 /* ───────────────────────────── focus ───────────────────────────── */
@@ -282,7 +320,7 @@ export function bindMenus(root, onSelect) {
 let pressSeq = 0;
 
 /**
- * A Play press whose clip arrives after an await (with an API key, a render or a mix is downloaded whole before
+ * A Play press whose clip arrives after an await (a render or a mix downloaded whole before
  * it plays): call it inside the click, right after audio.prime(). The newest press in Studio wins, and a late
  * answer never displaces audio started meanwhile anywhere else (a take, the Reader, Live, a preview): before
  * playing, ask current().

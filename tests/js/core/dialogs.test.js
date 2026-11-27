@@ -190,7 +190,7 @@ describe('core/dialogs.prompt', () => {
   });
 });
 
-describe('core/dialogs: what stays reachable while a sheet is open (foundation repair)', () => {
+describe('core/dialogs: what stays reachable while a sheet is open', () => {
   const REGIONS = `<div class="toasts" id="app-toasts"><div id="app-toasts-polite" class="toasts__region" role="status" aria-live="polite"></div><div id="app-toasts-alert" class="toasts__region" role="alert" aria-live="assertive"></div></div>
 <div id="app-sr-status" class="visually-hidden" role="status" aria-live="polite"></div><div id="app-sr-alert" class="visually-hidden" role="alert"></div>
 <div id="app-tooltip" class="tooltip" role="tooltip" hidden></div>

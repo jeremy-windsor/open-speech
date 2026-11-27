@@ -319,12 +319,12 @@ class TestAssistantsApi:
         created = connection_api.post(ASSISTANTS, json={"name": "First", "url": FIRST})
         assert created.status_code == 201 and connection_api.get("/api/assistant").json()["enabled"] is True
 
-    def test_the_routes_need_the_api_key_when_one_is_set(self, connection_api, connection_on, monkeypatch):
-        monkeypatch.setattr(connection_on, "os_api_key", "open-speech-key")
+    def test_the_routes_need_a_sign_in(self, connection_api, connection_on):
         for method, path in (("GET", ASSISTANTS), ("POST", ASSISTANTS), ("PUT", f"{ASSISTANTS}/x"),
                              ("DELETE", f"{ASSISTANTS}/x"), ("POST", f"{ASSISTANTS}/x/activate"),
                              ("POST", f"{ASSISTANTS}/x/check")):
-            assert connection_api.request(method, path, json={"name": "X"}).status_code == 401, (method, path)
+            refused = connection_api.request(method, path, json={"name": "X"}, headers={"Authorization": ""})
+            assert refused.status_code == 401, (method, path)
 
 
 class TestConnectionCompat:
@@ -773,3 +773,61 @@ class TestSessionsAfterChanges:
         gate.set()
         await asyncio.gather(deleting, activating)
         assert assistant._client_id == third.id and assistant.get_client().host == "third.local:8003"
+
+
+def test_a_malformed_saved_key_origin_is_skipped_not_fatal(connection_on, caplog):
+    from src.assistant import connection
+
+    assert connection.url_origin("http://[::1") == ""
+    path = _connection_file(connection_on)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"version": 2, "active": "a" * 32, "assistants": [
+        {"id": "a" * 32, "name": "Good", "url": FIRST, "api_key": "sk-saved", "api_key_origin": "http://[::1"},
+        {"id": "b" * 32, "name": "0123456789abcdef0123456789abcdef", "url": FIRST},
+    ]}), encoding="utf-8")
+    with caplog.at_level(logging.WARNING):
+        listed = connection.list_assistants()
+    assert [a["name"] for a in listed["assistants"]] == ["Good", "0123456789abcdef0123456789abcdef"], (
+        "a name saved before ids were refused as names is still read")
+    assert listed["assistants"][0]["api_key_set"] is False, "a damaged origin sends the key nowhere"
+    assert any("isn't an origin" in record.getMessage() for record in caplog.records)
+
+
+def test_a_name_in_the_form_of_an_assistant_id_is_refused():
+    from src.assistant import connection
+
+    with pytest.raises(connection.ConnectionFieldError, match="assistant id"):
+        connection.validate_name("0123456789ABCDEF0123456789abcdef")
+    assert connection.validate_name("Office 2") == "Office 2"
+
+
+@pytest.mark.parametrize("text", ["x" * 15_980, "é" * 15_980], ids=["ascii", "accented"])
+def test_extra_body_is_measured_as_compact_json(text):
+    from src.assistant import connection
+
+    body = connection.validate_fields({"extra_body": {"t": text}})["extra_body"]
+    assert body == {"t": text}
+    with pytest.raises(connection.ConnectionFieldError, match="extra_body"):
+        connection.validate_fields({"extra_body": {"t": text + "x" * 100}})
+
+
+def test_the_ai_client_ignores_proxies_from_the_environment(monkeypatch):
+    from src.assistant.client import AssistantClient
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("ALL_PROXY", "http://proxy.invalid:3128")
+    client = AssistantClient("http://ai-server.lan:8080/v1", api_key="secret")
+    assert client._http._mounts == {}
+
+
+def test_the_certificate_check_still_reads_ca_settings_from_the_environment(monkeypatch, tmp_path):
+    import ssl
+
+    from src.assistant.client import _tls_verify
+
+    assert _tls_verify(False) is False
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    assert _tls_verify(True) is True
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    assert isinstance(_tls_verify(True), ssl.SSLContext)

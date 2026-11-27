@@ -12,6 +12,7 @@ from fastapi import HTTPException, UploadFile
 from fastapi.responses import JSONResponse, PlainTextResponse
 
 from src.audio.preprocessing import preprocess_stt_audio
+from src.auth.core import serving_a_member
 from src.backends.faster_whisper import NetworkModelPathError, refuse_network_model_path
 from src.backends.parakeet import LanguageUnsupportedError, check_language
 from src.diarization.pyannote_diarizer import (
@@ -21,9 +22,15 @@ from src.diarization.pyannote_diarizer import (
     label_transcript_segments,
 )
 from src.formatters import format_transcription
-from src.model_registry import TRANSLATING_STT_MODELS, WHISPER_LANGUAGES, stt_model_can_translate
+from src.model_registry import (
+    TRANSLATING_STT_MODELS,
+    WHISPER_LANGUAGES,
+    stt_model_can_translate,
+    stt_model_offered,
+)
 from src.router import await_fetch
 from src.utils.audio import (
+    INVALID_AUDIO_MESSAGE,
     UnsupportedAudioError,
     check_input_sample_rate,
     convert_to_wav,
@@ -289,6 +296,58 @@ def refuse_network_model(model: str) -> None:
         raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code}) from exc
 
 
+class UnknownModelError(ValueError):
+    """A speech-to-text model the server does not offer (stt_model_offered)."""
+
+    code = "unknown_model"
+
+
+class ModelNotAvailableError(UnknownModelError):
+    """A member named a model that would be downloaded or loaded for it: an admin's job."""
+
+    code = "model_not_available"
+
+
+def _member_may_use(model: str, backend_router, configured, loaded) -> bool:
+    """A member uses STT_MODEL, STT_TRANSLATE_MODEL, a loaded model or one whose files are already here."""
+    if model in {name for name in configured if name} or model in set(loaded):
+        return True
+    cached = getattr(backend_router, "list_cached_models", None)
+    try:
+        names = {entry.get("model", entry.get("id", "")) for entry in cached()} if callable(cached) else set()
+    except Exception:  # noqa: BLE001 - a cache that can't be read offers nothing
+        names = set()
+    return model in names
+
+
+def check_stt_model_offered(model: object, backend_router, settings) -> None:
+    """Raise UnknownModelError unless ``model`` is a registry STT model, STT_MODEL, STT_TRANSLATE_MODEL or loaded, so
+    no request fetches or loads a model it names. HTTP, batch, streaming, realtime and Wyoming all check here."""
+    if isinstance(model, str):
+        loaded_models = getattr(backend_router, "loaded_models", None)
+        loaded = [info.model for info in loaded_models()] if callable(loaded_models) else []
+        configured = (getattr(settings, "stt_model", ""), getattr(settings, "stt_translate_model", ""))
+        if stt_model_offered(model, configured=configured, loaded=loaded):
+            if serving_a_member() and not _member_may_use(model, backend_router, configured, loaded):
+                raise ModelNotAvailableError(
+                    f"The model {model!r} isn't downloaded on this server. Ask an admin to download it."
+                )
+            return
+    raise UnknownModelError(
+        f"Unknown model {model!r}. Use a speech-to-text model listed by GET /api/models, or STT_MODEL."
+    )
+
+
+def refuse_unknown_model(model: str, backend_router, settings) -> None:
+    """A model the server does not offer is the client's mistake: 404 unknown_model, as /api/models answers it,
+    before the upload is read."""
+    try:
+        check_stt_model_offered(model, backend_router, settings)
+    except UnknownModelError as exc:
+        status = 403 if isinstance(exc, ModelNotAvailableError) else 404
+        raise HTTPException(status_code=status, detail={"message": str(exc), "code": exc.code}) from exc
+
+
 def validate_response_format(response_format: str) -> None:
     """Reject unsupported OpenAI-compatible transcription formats."""
     if response_format not in VALID_RESPONSE_FORMATS:
@@ -318,6 +377,7 @@ async def transcribe_request(
     """Handle an OpenAI-compatible transcription request."""
     validate_response_format(response_format)
     refuse_network_model(model)
+    refuse_unknown_model(model, backend_router, settings)
 
     if diarize and not settings.stt_diarize_enabled:
         raise HTTPException(status_code=400, detail="Diarization is disabled. Set STT_DIARIZE_ENABLED=true")
@@ -348,7 +408,7 @@ async def transcribe_request(
         )
     except Exception as exc:
         if _is_invalid_audio_error(exc):
-            raise HTTPException(status_code=400, detail="Invalid or unsupported audio file") from exc
+            raise HTTPException(status_code=400, detail=INVALID_AUDIO_MESSAGE) from exc
         if (refusal := _client_error(exc)) is not None:
             raise refusal from exc
         logger.exception("Transcription failed")
@@ -397,6 +457,7 @@ async def translate_request(
     """Handle an OpenAI-compatible translation request."""
     validate_response_format(response_format)
     refuse_network_model(model)
+    refuse_unknown_model(model, backend_router, settings)
     # Turbo answers in the speaker's language and an English-only model only transcribes, so either would answer 200
     # with no translation. Refuse before reading or decoding.
     if not stt_model_can_translate(model):
@@ -425,7 +486,7 @@ async def translate_request(
         )
     except Exception as exc:
         if _is_invalid_audio_error(exc):
-            raise HTTPException(status_code=400, detail="Invalid or unsupported audio file") from exc
+            raise HTTPException(status_code=400, detail=INVALID_AUDIO_MESSAGE) from exc
         if (refusal := _client_error(exc)) is not None:
             raise refusal from exc
         logger.exception("Translation failed")

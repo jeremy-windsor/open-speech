@@ -3,7 +3,7 @@
  *
  * - Opening a document (RE-59…RE-61): an "Opening “T”…" notice only after 150 ms, a ticket per open so a
  *   slower earlier open never replaces a later one, two frames for the notice to paint before a long layout,
- *   404 → a toast and the hash back to #reader, an auth refusal → "API key needed" with Open Settings,
+ *   404 → a toast and the hash back to #reader, an auth refusal → "Signed out" with Open Settings,
  *   any other failure → a banner with Retry. Opening the document already on screen just shows it (and plays
  *   when Resume asked). The document request never waits for the engine module.
  * - Back to library saves progress and keeps playing; the mini-player then shows the Reader. It steps
@@ -35,7 +35,7 @@ import * as router from '../../core/router.js';
 import { toast } from '../../core/toast.js';
 import { closeSheet } from '../../core/dialogs.js';
 import { register } from '../../core/shortcuts.js';
-import { refreshTitle, loadPartial } from '../../shell/view-host.js';
+import { refreshTitle, loadPartial, checkRelease } from '../../shell/view-host.js';
 import { refresh as refreshChrome } from '../../shell/chrome.js';
 import { openConnectionSettings } from '../../shell/status-chip.js';
 import { createLibrary, DOCUMENTS_PATH } from './library.js';
@@ -162,6 +162,7 @@ export function createReaderController(root, deps = {}) {
           return st.engine;
         }, (error) => {
           if (globalThis.console) globalThis.console.warn('Reader playback is not available:', error);
+          checkRelease().catch(() => {});
           return null;
         });
     }
@@ -245,6 +246,7 @@ export function createReaderController(root, deps = {}) {
       .catch((error) => {
         if (!els.slot.querySelector('#rdp-chapters')) markTransport('none');
         if (globalThis.console) globalThis.console.warn('The Reader player did not load:', error);
+        checkRelease().catch(() => {});
       });
   }
 
@@ -405,6 +407,15 @@ export function createReaderController(root, deps = {}) {
     }
   }
 
+  /**
+   * A position saved elsewhere (another tab or device) for the document the engine holds, as the library lists it:
+   * the engine takes it when it is newer than its own and nothing plays here.
+   */
+  function adoptNewer(engine, id) {
+    const progress = library.docById(id)?.progress;
+    if (engine && typeof engine.adoptProgress === 'function' && progress) engine.adoptProgress(id, progress);
+  }
+
   /** The document already on the surface shows again: page to where playback is, unless the view came back. */
   function reshowDoc(engine, id, { autoplay, restore }) {
     lastDocId = id;
@@ -435,6 +446,7 @@ export function createReaderController(root, deps = {}) {
       const engine = await engineReady();
       if (st.openId !== id || st.mode !== 'reading') return;
       if (st.doc && st.doc.id === id && reading.doc()) {
+        adoptNewer(engine, id);
         reshowDoc(engine, id, { autoplay, restore });
         return;
       }
@@ -571,7 +583,7 @@ export function createReaderController(root, deps = {}) {
     } else if (shot === 'highlight' || shot === 'play') {
       // 'play': the player (player.js) paints its transport as playing; nothing renders or plays.
       reading.applyCursor({ block: reading.cursor, sentence: 0, reason: 'jump' });
-    } else if (ASK_SHOTS.includes(shot) || ASK_SOURCE_SHOTS[shot]) {
+    } else if (ASK_SHOTS.includes(shot) || Object.prototype.hasOwnProperty.call(ASK_SOURCE_SHOTS, shot)) {
       // The Ask AI sheet over this document (display only: nothing is sent). The current paragraph's first
       // sentence is marked as read, as in 'highlight', and the current and next paragraph are a sample selection,
       // so every source is offered. The job state starts from the whole document; the question
@@ -580,8 +592,9 @@ export function createReaderController(root, deps = {}) {
       const cursor = reading.cursor;
       const selection = { first: cursor, last: Math.min(cursor + 1, Math.max(0, (st.doc.blocks.length || 1) - 1)) };
       const sources = askSources(selection);
-      const source = ASK_SOURCE_SHOTS[shot] || (shot === 'ask-ai-job' ? 'document' : shot === 'ask-ai-question' ? 'sentence' : defaultSource(sources));
-      openSample(ASK_SOURCE_SHOTS[shot] ? 'ask-ai' : shot, { trigger: els.ask, sources, source }).catch(logError);
+      const sourceShot = Object.prototype.hasOwnProperty.call(ASK_SOURCE_SHOTS, shot) ? ASK_SOURCE_SHOTS[shot] : '';
+      const source = sourceShot || (shot === 'ask-ai-job' ? 'document' : shot === 'ask-ai-question' ? 'sentence' : defaultSource(sources));
+      openSample(sourceShot ? 'ask-ai' : shot, { trigger: els.ask, sources, source }).catch(logError);
     }
   }
 
@@ -680,6 +693,17 @@ export function createReaderController(root, deps = {}) {
     handler: () => library.focusSearch(),
   }));
   offs.push(onEvent('library:changed', () => { if (!st.visible) st.libraryDirty = true; }));
+  // Back to a tab that still holds a book it isn't playing: the library reloads, so a position saved elsewhere
+  // meanwhile is the one the next Play starts from.
+  const onVisibility = () => {
+    if (document.hidden || !st.visible) return;
+    const state = st.engine ? st.engine.state : null;
+    if (!state || !state.docId || state.playing) return;
+    const id = state.docId;
+    loadLibrary().then(() => adoptNewer(st.engine, id), logError);
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+  offs.push(() => document.removeEventListener('visibilitychange', onVisibility));
   offs.push(onEvent('route:changed', (detail) => {
     const route = detail && detail.route;
     const prev = detail && detail.prev;

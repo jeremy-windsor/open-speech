@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 # faster_whisper.tokenizer._LANGUAGE_CODES, in its order: what a multilingual Whisper
 # checkpoint transcribes. Copied so that listing languages does not import faster_whisper.
 WHISPER_LANGUAGES: tuple[str, ...] = tuple("""
@@ -107,6 +109,15 @@ def get_known_model(model_id: str) -> dict | None:
         if m["id"] == model_id:
             return m.copy()
     return None
+
+
+def stt_model_offered(model_id: str, *, configured: Iterable[str], loaded: Iterable[str]) -> bool:
+    """Whether a request may use ``model_id`` for speech-to-text: a registry STT model, a configured one
+    (STT_MODEL, STT_TRANSLATE_MODEL) or one already loaded. Any other name would be fetched and loaded."""
+    known = get_known_model(model_id)
+    if known is not None:
+        return known["type"] == "stt"
+    return model_id in {name for name in configured if name} or model_id in set(loaded)
 
 
 # Provider display names, as the web app shows them (src/static/js/core/models.js, PROVIDER_DISPLAY).

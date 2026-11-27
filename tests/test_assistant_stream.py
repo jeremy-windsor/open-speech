@@ -363,13 +363,14 @@ class TestStreamedReply:
 
         old_server, new_server = StreamServer(THINK_THEN_ANSWER), StreamServer(THINK_THEN_ANSWER)
         old, new = _client(old_server), _client(new_server, stream=False)
-        monkeypatch.setattr(assistant, "_client", new)
+        assistant.set_client(new)
         try:
             assert old.stream is True
             old.retire()
             assert old.stream is False, "a retired client follows the current one's setting"
             reply = await old.stream_reply(MESSAGES, _settings(), Pieces())
         finally:
+            assistant.set_client(None)
             await old.aclose()
             await new.aclose()
         assert reply.text == "Hello there. How are you?"
@@ -481,3 +482,40 @@ class TestStreamSetting:
                 assert status["sources"]["OS_ASSISTANT_STREAM"] == "saved"
         finally:
             assistant.set_client(None)
+
+
+async def test_an_emoji_split_across_two_pieces_arrives_whole_and_a_lone_half_is_replaced():
+    from src.utils.text import has_lone_surrogate
+
+    server = StreamServer([
+        _delta(reasoning_content="Hm \ud83d"), _delta(reasoning_content="\ude00."),
+        _delta(content="Hi \ud83d"), _delta(content="\ude00 there \ud83d"),
+        _delta(finish_reason="stop"),
+        DONE,
+    ])
+    pieces = Pieces()
+    reply = await _stream(server, pieces=pieces)
+
+    assert reply.text == "Hi \U0001f600 there \ufffd"
+    assert reply.thinking == "Hm \U0001f600."
+    assert pieces.text("answer") == "Hi \U0001f600 there \ufffd"
+    assert not any(has_lone_surrogate(text) for _kind, text in pieces.items)
+
+
+async def test_a_trailing_half_in_the_thinking_reaches_the_pieces_as_the_reply_has_it():
+    high, replacement = chr(0xD83D), chr(0xFFFD)
+    server = StreamServer([_delta(reasoning_content="T" + high), _delta(content="Hi."), _delta(finish_reason="stop"), DONE])
+    pieces = Pieces()
+    reply = await _stream(server, pieces=pieces)
+
+    assert reply.thinking == "T" + replacement
+    assert pieces.text("thinking") == "T" + replacement
+
+
+async def test_a_line_that_arrives_in_many_pieces_is_read_whole():
+    line = _delta(content="Hello " * 2000)
+    pieces = [line[start:start + 7] for start in range(0, len(line), 7)]
+    server = StreamServer([*pieces, _delta(finish_reason="stop"), DONE])
+    got = Pieces()
+    reply = await _stream(server, pieces=got)
+    assert reply.text == ("Hello " * 2000).strip()

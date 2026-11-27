@@ -22,6 +22,7 @@ from src.main import app
 from src.model_manager import ModelState
 from src.models import LoadedModelInfo
 from src.services.models import ModelProgressService
+from tests.test_audio_conversion import _wav
 
 
 def _make_mock_backend(**overrides):
@@ -45,10 +46,21 @@ def client():
 # 11. Load via POST /api/ps/{model}
 def test_load_model(client):
     c, mock = client
-    resp = c.post("/api/ps/test-model")
+    resp = c.post("/api/ps/Systran/faster-whisper-small")
     assert resp.status_code == 200
     assert resp.json()["status"] == "loaded"
-    mock.load_model.assert_called_with("test-model")
+    mock.load_model.assert_called_with("Systran/faster-whisper-small")
+
+
+@pytest.mark.parametrize("route", ["/api/ps/someone/any-repo", "/api/pull/someone/any-repo", "/api/ps/large-v3"])
+def test_legacy_load_and_pull_refuse_a_model_the_server_does_not_offer(client, route):
+    c, mock = client
+    resp = c.post(route)
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "unknown_model"
+    mock.load_model.assert_not_called()
+    mock.unload_model.assert_not_called()
+    mock.download_model.assert_not_called()
 
 
 # 12. Unload via DELETE /api/ps/{model}
@@ -64,11 +76,11 @@ def test_unload_model(client):
 # 13. Transcribe triggers auto-load
 def test_transcribe_autoload(client):
     c, mock = client
-    audio = b"RIFF" + b"\x00" * 100
+    audio = _wav(16000)
     resp = c.post(
         "/v1/audio/transcriptions",
         files={"file": ("test.wav", audio, "audio/wav")},
-        data={"model": "new-model"},
+        data={"model": "Systran/faster-whisper-small"},  # a registry model not loaded yet
     )
     assert resp.status_code == 200
 
@@ -410,7 +422,8 @@ def test_legacy_pull_of_the_loaded_stt_model_keeps_it_loaded():
 
 
 class _SwapRouter:
-    """An STT router whose load of the "broken" or an unknown model fails, as a missing or corrupt model does."""
+    """An STT router whose load of the "broken" (small) or "unknown" (tiny) model fails, as corrupt files or a
+    refused repo do."""
 
     def __init__(self, loaded):
         self.loaded = set(loaded)
@@ -424,14 +437,14 @@ class _SwapRouter:
 
     def load_model(self, model_id):
         self.loads.append(model_id)
-        if model_id == "Systran/faster-whisper-broken":
+        if model_id == "Systran/faster-whisper-small":
             raise RuntimeError("corrupt model files")
-        if model_id == "no-such-model":
-            raise ValueError("Unknown model 'no-such-model'")
+        if model_id == "Systran/faster-whisper-tiny":
+            raise ValueError("Repository not found")
         self.loaded.add(model_id)
 
 
-@pytest.mark.parametrize(("model", "status"), [("Systran/faster-whisper-broken", 500), ("no-such-model", 404)])
+@pytest.mark.parametrize(("model", "status"), [("Systran/faster-whisper-small", 500), ("Systran/faster-whisper-tiny", 404)])
 def test_a_failed_legacy_load_loads_the_pinned_default_again(model, status):
     # POST /api/ps/{model} unloads the other STT models first; a load that then failed left none loaded, the
     # pinned STT_MODEL among them, until a request loaded it again. The unified load restores them.

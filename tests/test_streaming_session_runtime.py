@@ -17,8 +17,12 @@ from src.streaming import StreamingSession, streaming_endpoint
 
 
 class DummyWS:
-    def __init__(self, messages=None):
+    """``pace``: seconds between messages, as a client streaming live sends them (0: all already waiting, a
+    backlog, whose interim decodes the server skips)."""
+
+    def __init__(self, messages=None, pace: float = 0.0):
         self._messages = list(messages or [])
+        self._pace = pace
         self.sent = []
         self.accepted = False
         self.closed = None
@@ -31,12 +35,17 @@ class DummyWS:
         self.closed = (code, reason)
 
     async def receive(self):
+        if self._pace:
+            await asyncio.sleep(self._pace)
         if self._messages:
             return self._messages.pop(0)
         return {"type": "websocket.disconnect"}
 
     async def send_text(self, text: str):
         self.sent.append(json.loads(text))
+
+
+LIVE = 0.05  # a client streaming in real time: the server has time for an interim decode between its frames
 
 
 class _BackendOK:
@@ -95,7 +104,6 @@ def test_an_invalid_sample_rate_opens_the_stream_then_closes_it_with_1008_and_th
             raise AssertionError("a refused stream must not start a session")
 
     monkeypatch.setattr(streaming, "StreamingSession", _NoSession)
-    monkeypatch.setattr(main_module.settings, "os_api_key", "")
 
     url = f"/v1/audio/stream?sample_rate={sample_rate}"
     # websocket_connect returns only once the socket is accepted; the first receive then gets the close.
@@ -541,7 +549,7 @@ async def test_odd_length_frames_carry_the_split_sample_into_the_next_frame(monk
 async def test_vad_off_transcript_times_follow_processed_audio(monkeypatch):
     monkeypatch.setattr(streaming.settings, "os_stream_chunk_ms", 100)
     monkeypatch.setattr(streaming, "backend_router", _BackendOK())
-    ws = DummyWS(messages=[_audio(b"\x01\x00" * 4800), _text('{"type":"stop"}')])  # three 100 ms chunks
+    ws = DummyWS(messages=[_audio(b"\x01\x00" * 1600) for _ in range(3)] + [_text('{"type":"stop"}')], pace=LIVE)  # three 100 ms chunks
 
     await _session(ws).run()
 
@@ -655,7 +663,7 @@ async def test_final_transcription_error_emits_error_event(monkeypatch):
             return super().transcribe(**kwargs)
 
     monkeypatch.setattr(streaming, "backend_router", FinalFails())
-    ws = DummyWS(messages=[_audio(b"\x01\x00" * 1600), _text('{"type":"stop"}')])
+    ws = DummyWS(messages=[_audio(b"\x01\x00" * 1600), _text('{"type":"stop"}')], pace=LIVE)
 
     await _session(ws).run()
 
@@ -761,7 +769,7 @@ async def test_interim_and_final_decodes_run_once_without_temperature_fallback(m
     monkeypatch.setattr(streaming.settings, "os_stream_chunk_ms", 100)
     backend = _RecordingBackend()
     monkeypatch.setattr(streaming, "backend_router", backend)
-    ws = DummyWS(messages=[_audio(b"\x01\x00" * 16000), _text('{"type":"stop"}')])
+    ws = DummyWS(messages=[_audio(b"\x01\x00" * 1600) for _ in range(10)] + [_text('{"type":"stop"}')], pace=LIVE)
 
     await _session(ws).run()
 
@@ -953,7 +961,7 @@ async def test_stream_keeps_what_was_said_out_of_the_info_log(monkeypatch, caplo
     # Speech for 15 windows (480 ms), then the 64 ms endpointing silence ends the utterance
     monkeypatch.setattr(streaming, "SileroVAD", lambda *_a, **_k: _VADState([0.95] * 15 + [0.0] * 20))
     frame = _clip(3200, {index: 4000 for index in range(0, 3200, 50)})  # 200 ms at 16 kHz
-    ws = DummyWS(messages=[_audio(frame), _audio(frame), _audio(frame), _text('{"type":"stop"}')])
+    ws = DummyWS(messages=[_audio(frame), _audio(frame), _audio(frame), _text('{"type":"stop"}')], pace=LIVE)
 
     await asyncio.wait_for(streaming_endpoint(ws, vad=vad, endpointing=64), timeout=60)
 
@@ -988,7 +996,7 @@ async def test_stream_logs_the_words_at_debug_and_an_empty_decode_as_0_chars(mon
             return {"text": "" if len(self.calls) == 1 else SAID}
 
     monkeypatch.setattr(streaming, "backend_router", FirstDecodeEmpty())
-    ws = DummyWS(messages=[_audio(b"\x01\x00" * 1600) for _ in range(3)] + [_text('{"type":"stop"}')])
+    ws = DummyWS(messages=[_audio(b"\x01\x00" * 1600) for _ in range(3)] + [_text('{"type":"stop"}')], pace=LIVE)
 
     await asyncio.wait_for(_session(ws).run(), timeout=60)
 
@@ -1017,16 +1025,18 @@ def _free_port() -> int:
 
 @pytest.fixture()
 def stream_server(monkeypatch):
-    """A real uvicorn serving only the /v1/audio/stream router on a free 127.0.0.1 port, stopped afterwards."""
+    """A real uvicorn serving only the /v1/audio/stream router, behind the SecurityMiddleware that signs its sockets in,
+    on a free 127.0.0.1 port, stopped afterwards."""
     import threading
 
     import uvicorn
     from fastapi import FastAPI
 
+    from src.middleware import SecurityMiddleware
     from src.routes.streaming import create_router
 
-    monkeypatch.setattr(streaming.settings, "os_api_key", "")
     app = FastAPI()
+    app.add_middleware(SecurityMiddleware)
     app.include_router(create_router())
     port = _free_port()
     # ws="auto", as src.main.main() leaves it: uvicorn picks its websockets protocol.
@@ -1269,7 +1279,7 @@ async def test_streams_waiting_to_load_their_model_leave_the_shared_executor_fre
     monkeypatch.setattr(streaming.settings, "os_stream_max_connections", 10)
     sockets = [_HangingWS() for _ in range(streams)]
     inference_lock.acquire()  # a long decode, a batch file or a download holds it
-    tasks = [asyncio.create_task(streaming_endpoint(ws, model="other/model", vad=False)) for ws in sockets]
+    tasks = [asyncio.create_task(streaming_endpoint(ws, model="Systran/faster-whisper-small", vad=False)) for ws in sockets]
     try:
         for _ in range(500):
             with counts_lock:

@@ -108,7 +108,6 @@ class _Server:
         for name, value in DOCUMENTED_DEFAULTS.items():
             monkeypatch.setattr(settings, name, value)
         monkeypatch.setattr(settings, "os_assistant_api_key", API_KEY)
-        monkeypatch.setattr(settings, "os_api_key", "")
         monkeypatch.setattr(settings, "os_studio_db_path", str(self.db_path))
         monkeypatch.setattr(storage_module, "_conn", None)
         monkeypatch.setattr(assistant_jobs, "RETRY_DELAY_S", 0.0)
@@ -555,8 +554,9 @@ def test_jobs_cut_off_by_a_crash_fail_as_interrupted_at_the_next_startup(server)
         # As a crash leaves them: one job running, one queued.
         db.execute("UPDATE assistant_jobs SET status = 'running', result_document_id = NULL WHERE id = ?", (done["id"],))
         db.execute(
-            "INSERT INTO assistant_jobs (id, document_id, preset_id, settings_json, title, status, created, updated) "
-            "SELECT 'queued-job', document_id, preset_id, settings_json, title, 'queued', created, updated "
+            "INSERT INTO assistant_jobs (id, owner_id, document_id, preset_id, settings_json, title, status, created, "
+            "updated) SELECT 'queued-job', owner_id, document_id, preset_id, settings_json, title, 'queued', created, "
+            "updated "
             "FROM assistant_jobs WHERE id = ?",
             (done["id"],),
         )
@@ -656,26 +656,20 @@ def test_the_assistant_off_answer_is_the_one_the_assistant_routes_give(server, m
 
 
 def test_the_job_routes_need_the_api_key_like_the_rest(books):
-    from unittest.mock import patch
 
-    from src.config import Settings
 
     client, fake = books
     source = _paste(client)
     job = _run(client, source)
-    secured = Settings(os_api_key="secret123", stt_model="test-model", stt_device="cpu")
-    key = {"Authorization": "Bearer secret123"}
-
-    with patch("src.middleware.settings", secured):
-        for method, path in (
-            ("POST", f"/v1/reader/documents/{source}/assistant"),
-            ("GET", "/v1/reader/assistant-jobs"),
-            ("GET", f"/v1/reader/assistant-jobs/{job['id']}"),
-            ("DELETE", f"/v1/reader/assistant-jobs/{job['id']}"),
-        ):
-            response = client.request(method, path, json={} if method == "POST" else None)
-            assert response.status_code == 401, (method, path)
-        assert client.get(f"/v1/reader/assistant-jobs/{job['id']}", headers=key).status_code == 200
+    for method, path in (
+        ("POST", f"/v1/reader/documents/{source}/assistant"),
+        ("GET", "/v1/reader/assistant-jobs"),
+        ("GET", f"/v1/reader/assistant-jobs/{job['id']}"),
+        ("DELETE", f"/v1/reader/assistant-jobs/{job['id']}"),
+    ):
+        response = client.request(method, path, json={} if method == "POST" else None, headers={"Authorization": ""})
+        assert response.status_code == 401, (method, path)
+    assert client.get(f"/v1/reader/assistant-jobs/{job['id']}").status_code == 200
     assert len(fake.calls) == 2
 
 

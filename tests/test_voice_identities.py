@@ -168,17 +168,16 @@ def test_api_creates_explicit_realization_and_marks_provider_unavailable(environ
 
 def test_legacy_migration_preserves_profile_recipe_and_is_idempotent(environment):
     connection = storage.get_db()
-    old_schema = storage.SCHEMA_SQL.split("CREATE TABLE IF NOT EXISTS profiles (")[1].split(
-        ");", 1
-    )[0]
-    old_schema = old_schema.replace(
-        "  voice_identity_id TEXT REFERENCES voice_identities(id),\n", ""
-    )
-    old_schema = old_schema.replace("  instructions TEXT,\n", "")
-    old_schema = old_schema.replace("  options_json TEXT,\n", "")
+    connection.execute("DROP TABLE profile_defaults")
     connection.execute("DROP TABLE profiles")
     connection.execute("DELETE FROM schema_migrations")
-    connection.execute("CREATE TABLE profiles (" + old_schema + ")")
+    # profiles as a studio.db from before named voices and accounts has it.
+    connection.execute(
+        "CREATE TABLE profiles (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, backend TEXT NOT NULL, model TEXT, "
+        "voice TEXT NOT NULL, speed REAL NOT NULL DEFAULT 1.0, format TEXT NOT NULL DEFAULT 'mp3', blend TEXT, "
+        "reference_audio_id TEXT, effects_json TEXT, is_default INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL)"
+    )
     connection.execute(
         "INSERT INTO profiles VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
@@ -198,6 +197,9 @@ def test_legacy_migration_preserves_profile_recipe_and_is_idempotent(environment
         ),
     )
     connection.commit()
+    storage.init_db()
+    assert ProfileManager().get("legacy-id") is None, "nobody's until startup gives it to the first admin"
+    assert storage.claim_legacy_rows(0) == {"voice_identities": 1, "profiles": 1, "profile_defaults": 1}
     storage.init_db()
     manager = ProfileManager()
     migrated = manager.get("legacy-id")
@@ -229,10 +231,15 @@ def test_yaml_templates_and_saved_presets_share_one_catalog_without_reimport(
     assert profiles == client.get("/api/voice-presets").json()["presets"]
     imported = next(item for item in profiles if item["name"] == "narrator")
     assert imported["voice_identity_id"]
-    client.delete(f"/api/profiles/{imported['id']}")
-    assert [p["name"] for p in client.get("/api/voice-presets").json()["presets"]] == [
-        "My own preset"
-    ]
+    assert imported["shared"] is True
+    refused = client.put(f"/api/profiles/{imported['id']}",
+                         json={"name": "Mine now", "backend": "kokoro", "voice": "af_heart"})
+    assert refused.status_code == 403 and refused.json()["error"]["code"] == "shared_read_only"
+    ProfileManager().import_presets(load_voice_presets())
+    assert [p["name"] for p in client.get("/api/voice-presets").json()["presets"]] == ["My own preset", "narrator"]
+    assert client.delete(f"/api/profiles/{imported['id']}").status_code == 204, "the test client is an admin"
+    ProfileManager().import_presets(load_voice_presets())
+    assert [p["name"] for p in client.get("/api/voice-presets").json()["presets"]] == ["My own preset"]
 
 
 @pytest.mark.parametrize("stream", [False, True])

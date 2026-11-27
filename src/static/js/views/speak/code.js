@@ -1,17 +1,17 @@
 /**
- * Speak: copy the current request as code. Pure. None of these ever embeds the real API key:
- * with a key set they read it from the environment, and without one they send no Authorization.
+ * Speak: copy the current request as code. Pure. None of these ever embeds a real API token: they read one from
+ * the environment (create it in Settings › Account).
  *
  *   toCurl(req, {origin, hasKey})   curl -sS -X POST "<origin>/v1/audio/speech" … -o speech.<fmt>
- *   toPython(req, {origin, hasKey}) the requests library, key from os.environ["OPEN_SPEECH_API_KEY"]
- *   toJs(req, {origin, hasKey})     fetch, key from process.env.OPEN_SPEECH_API_KEY
+ *   toPython(req, {origin, hasKey}) the requests library, token from os.environ["OPEN_SPEECH_TOKEN"]
+ *   toJs(req, {origin, hasKey})     fetch, token from process.env.OPEN_SPEECH_TOKEN
  *
  * `req` is buildSpeechRequest()'s result (only its body is used: a copied request always writes a file,
  * so it never asks for a stream).
  * @module views/speak/code
  */
 
-const SHELL_KEY = '$OPEN_SPEECH_API_KEY';
+const SHELL_KEY = '$OPEN_SPEECH_TOKEN';
 
 function endpoint(origin) {
   return `${String(origin || '').replace(/\/+$/, '')}/v1/audio/speech`;
@@ -65,7 +65,7 @@ export function toPython(req, { origin = '', hasKey = false } = {}) {
   lines.push('import requests', '');
   lines.push('response = requests.post(');
   lines.push(`    ${JSON.stringify(endpoint(origin))},`);
-  if (hasKey) lines.push('    headers={"Authorization": "Bearer " + os.environ["OPEN_SPEECH_API_KEY"]},');
+  if (hasKey) lines.push('    headers={"Authorization": "Bearer " + os.environ["OPEN_SPEECH_TOKEN"]},');
   lines.push(`    json=${pyLiteral(bodyOf(req), 1)},`);
   lines.push('    timeout=300,');
   lines.push(')');
@@ -78,7 +78,7 @@ export function toPython(req, { origin = '', hasKey = false } = {}) {
 /** JavaScript with fetch (Node 18+ or a browser on the same origin); the key comes from the environment. */
 export function toJs(req, { origin = '', hasKey = false } = {}) {
   const headers = ['    "Content-Type": "application/json",'];
-  if (hasKey) headers.push('    Authorization: `Bearer ${process.env.OPEN_SPEECH_API_KEY}`,');
+  if (hasKey) headers.push('    Authorization: `Bearer ${process.env.OPEN_SPEECH_TOKEN}`,');
   const body = JSON.stringify(bodyOf(req), null, 2).split('\n').map((line, i) => (i ? `  ${line}` : line)).join('\n');
   return [
     // Plain strings, not a template: the generated text names fetch, which the architecture lint reserves.

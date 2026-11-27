@@ -73,8 +73,9 @@ function reportListenerError(error) {
 /** The single app store. */
 export const app = createStore({
   route: { view: '', sub: '', id: '', path: '', shot: '' },
-  connection: { state: 'connecting', version: '', revision: '', modelsLoaded: 0, checkedAt: 0, error: '', retryInMs: 0, retryAt: 0 },
-  auth: { hasKey: false, refused: false },
+  connection: { state: 'connecting', version: '', revision: '', modelsLoaded: 0, checkedAt: 0, error: '', retryInMs: 0, retryAt: 0, updated: false },
+  // Who is signed in, once GET /api/auth/me has answered (checked).
+  account: { checked: false, user: null, mustChange: false },
   models: { list: [], defaults: { tts: '', stt: '' }, fetchedAt: 0, error: '' },
   ops: {},
   jobs: [],
@@ -87,7 +88,7 @@ export const app = createStore({
 });
 
 /** Event types (exhaustive). */
-export const EVENTS = Object.freeze(['library:changed', 'voices:changed', 'history:changed', 'auth:changed', 'route:changed', 'assistants:changed']);
+export const EVENTS = Object.freeze(['library:changed', 'voices:changed', 'history:changed', 'auth:changed', 'auth:signed-out', 'route:changed', 'assistants:changed']);
 
 let listeners = new Map();
 

@@ -1,5 +1,5 @@
-"""Tests for security middleware — Host and Origin checks, API key auth, rate limiting,
-input validation, CORS and response headers."""
+"""Tests for security middleware — Host and Origin checks, signing in, rate limiting, input validation, CORS and
+response headers. The accounts themselves (sessions, tokens, policies) are in tests/test_auth.py."""
 
 from __future__ import annotations
 
@@ -18,10 +18,12 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 from starlette.requests import Request
 from starlette.testclient import WebSocketDenialResponse
-from starlette.websockets import WebSocket, WebSocketDisconnect
+from starlette.websockets import WebSocket
 
 from src.config import Settings
 from src.services import stt as stt_service
+from tests.conftest import TEST_AUTH_HEADER
+from tests.test_audio_conversion import _wav
 
 MB = 1024 * 1024
 
@@ -46,7 +48,6 @@ class _GuardedChunkedUpload:
 
 @contextmanager
 def _make_client(
-    api_key: str = "",
     rate_limit: int = 0,
     rate_limit_burst: int = 0,
     max_upload_mb: int = 100,
@@ -56,7 +57,6 @@ def _make_client(
 ):
     """Create a test client with custom security settings and mocked backend."""
     test_settings = Settings(
-        os_api_key=api_key,
         os_rate_limit=rate_limit,
         os_rate_limit_burst=rate_limit_burst,
         os_max_upload_mb=max_upload_mb,
@@ -127,7 +127,7 @@ def _security_client(**overrides):
         if not mw.verify_ws_origin(websocket):
             await websocket.close(code=1008)
             return
-        if not mw.verify_ws_api_key(websocket):
+        if not mw.verify_ws_signed_in(websocket):
             await websocket.close(code=4001)
             return
         await websocket.accept()
@@ -173,9 +173,13 @@ async def _call_asgi(app, scope: dict, body_chunks: list[bytes] = ()) -> tuple[i
     base = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET",
         "scheme": "http", "path": "/", "raw_path": b"/", "query_string": b"", "root_path": "",
-        "client": ("127.0.0.1", 50000), "server": ("testserver", 80), "headers": [(b"host", b"testserver")],
+        "client": ("127.0.0.1", 50000), "server": ("testserver", 80),
+        "headers": [(b"host", b"testserver")],
     }
-    await asyncio.wait_for(app({**base, **scope}, receive, send), timeout=30)
+    full = {**base, **scope}
+    # Signed in as the test admin (tests/conftest.py).
+    full["headers"] = [*full["headers"], (b"authorization", TEST_AUTH_HEADER["Authorization"].encode())]
+    await asyncio.wait_for(app(full, receive, send), timeout=30)
     return status, pulled
 
 
@@ -219,95 +223,53 @@ def test_make_client_first_imports_src_main_outside_its_settings_patch(monkeypat
 
 # ---- API Key Auth Tests ----
 
-class TestApiKeyAuth:
-    """Test API key authentication."""
+ANONYMOUS = {"Authorization": ""}
 
-    def test_no_key_configured_allows_all(self):
-        """When STT_API_KEY is empty, all requests pass."""
-        with _make_client(api_key="") as client:
-            resp = client.get("/v1/models")
-            assert resp.status_code == 200
 
-    def test_key_required_rejects_missing(self):
-        """When STT_API_KEY is set, requests without key get 401."""
-        with _make_client(api_key="secret123") as client:
-            resp = client.get("/v1/models")
-            assert resp.status_code == 401
-            assert "API key" in resp.json()["error"]["message"]
-            # RFC 9110 15.5.2 / RFC 6750 3: a 401 names the scheme the server accepts.
-            assert resp.headers["www-authenticate"] == "Bearer"
+class TestSignInRequired:
+    """Every route but the public ones needs a signed-in account (a session or an API token)."""
 
-    def test_key_bearer_header_accepted(self):
-        """Valid Bearer token in Authorization header passes."""
-        with _make_client(api_key="secret123") as client:
-            resp = client.get("/v1/models", headers={"Authorization": "Bearer secret123"})
-            assert resp.status_code == 200
+    def test_a_signed_in_client_gets_through(self):
+        with _make_client() as client:
+            assert client.get("/v1/models").status_code == 200
 
-    def test_key_wrong_bearer_rejected(self):
-        """Wrong Bearer token gets 401."""
-        with _make_client(api_key="secret123") as client:
-            resp = client.get("/v1/models", headers={"Authorization": "Bearer wrong"})
-            assert resp.status_code == 401
-            assert resp.headers["www-authenticate"] == 'Bearer error="invalid_token"'
+    def test_an_anonymous_request_is_refused(self):
+        with _make_client() as client:
+            resp = client.get("/v1/models", headers=dict(ANONYMOUS))
+        assert resp.status_code == 401
+        assert resp.json() == {"error": {"message": "Sign in to continue.", "code": "login_required"}}
 
-    def test_key_query_param_accepted(self):
-        """API key via query parameter works."""
-        with _make_client(api_key="secret123") as client:
-            resp = client.get("/v1/models?api_key=secret123")
-            assert resp.status_code == 200
-
-    def test_bearer_scheme_is_case_insensitive(self):
-        """RFC 7235 section 2.1: the auth-scheme token is case-insensitive."""
-        with _make_client(api_key="secret123") as client:
-            for scheme in ("bearer", "BEARER"):
-                resp = client.get("/v1/models", headers={"Authorization": f"{scheme} secret123"})
-                assert resp.status_code == 200
-
-    def test_non_ascii_query_key_rejected_with_401(self):
-        """A non-ASCII candidate key is a wrong key, not a server error."""
-        with _make_client(api_key="secret123") as client:
-            resp = client.get("/v1/models", params={"api_key": "sécret"})
-            assert resp.status_code == 401
-
-    def test_non_ascii_configured_key(self):
-        """A non-ASCII OS_API_KEY still rejects wrong keys with 401 and accepts its own."""
-        with _make_client(api_key="sécret") as client:
-            assert client.get("/v1/models", headers={"Authorization": "Bearer wrong"}).status_code == 401
-            assert client.get("/v1/models", params={"api_key": "sécret"}).status_code == 200
+    def test_the_old_api_key_works_nowhere(self, monkeypatch):
+        """OS_API_KEY is gone: a key in a header or in ?api_key= is no credential."""
+        monkeypatch.setenv("OS_API_KEY", "secret123")
+        with _make_client() as client:
+            assert client.get("/v1/models", headers={"Authorization": "Bearer secret123"}).status_code == 401
+            assert client.get("/v1/models?api_key=secret123", headers=dict(ANONYMOUS)).status_code == 401
 
     def test_health_exempt(self):
-        """Health endpoint never requires auth."""
-        with _make_client(api_key="secret123") as client:
-            resp = client.get("/health")
-            assert resp.status_code == 200
+        with _make_client() as client:
+            assert client.get("/health", headers=dict(ANONYMOUS)).status_code == 200
 
     def test_web_exempt(self):
-        """Web UI endpoint never requires auth."""
-        with _make_client(api_key="secret123") as client:
-            resp = client.get("/web")
-            # 200 or 404 (no static file), but NOT 401
-            assert resp.status_code != 401
+        with _make_client() as client:
+            assert client.get("/web", headers=dict(ANONYMOUS)).status_code != 401
 
-    def test_transcribe_requires_key(self):
-        """Audio endpoints require auth when key is set."""
-        with _make_client(api_key="secret123") as client:
-            audio = b"RIFF" + b"\x00" * 100
+    def test_transcribe_requires_a_sign_in(self):
+        with _make_client() as client:
             resp = client.post(
                 "/v1/audio/transcriptions",
-                files={"file": ("test.wav", audio, "audio/wav")},
-                data={"model": "test-model"},
+                files={"file": ("test.wav", _wav(16000), "audio/wav")},
+                data={"model": "Systran/faster-whisper-tiny"},
+                headers=dict(ANONYMOUS),
             )
             assert resp.status_code == 401
 
-    def test_transcribe_with_key_works(self):
-        """Audio endpoints pass with valid key."""
-        with _make_client(api_key="secret123") as client:
-            audio = b"RIFF" + b"\x00" * 100
+    def test_transcribe_signed_in_works(self):
+        with _make_client() as client:
             resp = client.post(
                 "/v1/audio/transcriptions",
-                files={"file": ("test.wav", audio, "audio/wav")},
-                data={"model": "test-model"},
-                headers={"Authorization": "Bearer secret123"},
+                files={"file": ("test.wav", _wav(16000), "audio/wav")},
+                data={"model": "Systran/faster-whisper-tiny"},
             )
             assert resp.status_code == 200
 
@@ -369,7 +331,7 @@ class TestInputValidation:
             resp = client.post(
                 "/v1/audio/transcriptions",
                 files={"file": ("test.wav", b"", "audio/wav")},
-                data={"model": "test-model"},
+                data={"model": "Systran/faster-whisper-tiny"},
             )
             assert resp.status_code == 400
             assert "Empty" in resp.json()["error"]["message"]
@@ -395,11 +357,11 @@ class TestInputValidation:
     def test_normal_file_accepted(self):
         """Normal-sized file passes validation."""
         with _make_client(max_upload_mb=100) as client:
-            audio = b"RIFF" + b"\x00" * 100
+            audio = _wav(16000)
             resp = client.post(
                 "/v1/audio/transcriptions",
                 files={"file": ("test.wav", audio, "audio/wav")},
-                data={"model": "test-model"},
+                data={"model": "Systran/faster-whisper-tiny"},
             )
             assert resp.status_code == 200
 
@@ -409,7 +371,7 @@ class TestInputValidation:
             resp = client.post(
                 "/v1/audio/translations",
                 files={"file": ("test.wav", b"", "audio/wav")},
-                data={"model": "test-model"},
+                data={"model": "Systran/faster-whisper-medium"},
             )
             assert resp.status_code == 400
 
@@ -602,102 +564,28 @@ class TestMiddlewareUnits:
 
 
 class TestSecurityWarnings:
-    def test_auth_disabled_logs_startup_warning(self, caplog):
-        with caplog.at_level("WARNING"):
-            with _make_client(api_key="") as client:
-                resp = client.get("/health")
-        assert resp.status_code == 200
-        assert "No API key set" in caplog.text
+    def test_a_removed_api_key_setting_is_reported_once_at_startup(self):
+        from src.config import _OBSOLETE_ENV_VARS
 
-    def test_query_param_auth_logs_deprecation(self, caplog):
-        with _make_client(api_key="secret123") as client:
-            with caplog.at_level("WARNING"):
-                resp = client.get("/v1/models?api_key=secret123")
-            assert resp.status_code == 200
-            assert "API key in query string is deprecated" in caplog.text
-
-
-class TestWebSocketApiKey:
-    def test_non_ascii_query_key_is_rejected(self):
-        from src.middleware import verify_ws_api_key
-
-        ws = SimpleNamespace(query_params={"api_key": "sécret"}, headers={})
-        with patch("src.middleware.settings", Settings(os_api_key="secret123")):
-            assert verify_ws_api_key(ws) is False
-
-    def test_lowercase_bearer_header_is_accepted(self):
-        from src.middleware import verify_ws_api_key
-
-        ws = SimpleNamespace(query_params={}, headers={"authorization": "bearer secret123"})
-        with patch("src.middleware.settings", Settings(os_api_key="secret123")):
-            assert verify_ws_api_key(ws) is True
-
-
-class TestWebSocketOriginValidation:
-    def test_verify_ws_origin_refuses_a_foreign_origin_by_default(self):
-        """Secure default: an empty OS_WS_ALLOWED_ORIGINS allows only this server's own pages."""
-        from src.middleware import verify_ws_origin
-
-        ws = MagicMock()
-        ws.headers = {"origin": "https://evil.example", "host": "lan-box:8100"}
-        with patch("src.middleware.settings", Settings(os_ws_allowed_origins="")):
-            assert verify_ws_origin(ws) is False
-
-    def test_verify_ws_origin_allows_same_origin_and_origin_less_clients(self):
-        from src.middleware import verify_ws_origin
-
-        with patch("src.middleware.settings", Settings(os_ws_allowed_origins="")):
-            assert verify_ws_origin(SimpleNamespace(headers={"origin": "http://lan-box:8100", "host": "lan-box:8100"}))
-            assert verify_ws_origin(SimpleNamespace(headers={"origin": "https://LAN-BOX", "host": "lan-box:443"}))
-            assert verify_ws_origin(SimpleNamespace(headers={"origin": "http://[::1]:8100", "host": "[::1]:8100"}))
-            # The SDK, Home Assistant and CLI tools send no Origin.
-            assert verify_ws_origin(SimpleNamespace(headers={"host": "lan-box:8100"}))
-            # Another port is another origin.
-            assert not verify_ws_origin(SimpleNamespace(headers={"origin": "http://lan-box:3000", "host": "lan-box:8100"}))
-            assert not verify_ws_origin(SimpleNamespace(headers={"origin": "null", "host": "lan-box:8100"}))
-
-    def test_verify_ws_origin_star_allows_any_origin(self):
-        from src.middleware import verify_ws_origin
-
-        ws = SimpleNamespace(headers={"origin": "https://evil.example", "host": "lan-box:8100"})
-        with patch("src.middleware.settings", Settings(os_ws_allowed_origins="*")):
-            assert verify_ws_origin(ws) is True
-
-    def test_verify_ws_origin_blocks_not_allowed(self):
-        from src.middleware import verify_ws_origin
-
-        ws = MagicMock()
-        ws.headers = {"origin": "https://evil.example"}
-        with patch("src.middleware.settings", Settings(os_ws_allowed_origins="https://good.example")):
-            assert verify_ws_origin(ws) is False
-
-    def test_verify_ws_origin_allows_listed_origin(self):
-        from src.middleware import verify_ws_origin
-
-        ws = MagicMock()
-        ws.headers = {"origin": "https://good.example"}
-        with patch("src.middleware.settings", Settings(os_ws_allowed_origins="https://good.example,https://other.example")):
-            assert verify_ws_origin(ws) is True
-
-
-GOOD_KEY = {"Authorization": "Bearer secret123"}
+        assert "Settings › Account" in _OBSOLETE_ENV_VARS["OS_API_KEY"]
+        assert {"OS_API_KEY", "STT_API_KEY", "OS_AUTH_MODE", "OS_AUTH_REQUIRED"} <= set(_OBSOLETE_ENV_VARS)
 
 
 class TestRoutedPathDecidesAuth:
     """Auth and rate limiting follow the path the router matches, never a URL rebuilt from Host."""
 
     def test_host_with_a_path_cannot_skip_auth_on_reads_or_deletes(self):
-        with _make_client(api_key="secret123") as client:
+        with _make_client() as client:
             read = client.get("/api/history", headers={"host": "lan-box/web/?"})
             wipe = client.delete("/api/history", headers={"host": "lan-box/v1/reader/media/#"})
         assert (read.status_code, wipe.status_code) == (400, 400)
         assert read.json() == {"error": {"message": "Invalid Host header"}}
 
     def test_auth_uses_the_routed_path_when_any_host_is_allowed(self):
-        with _make_client(api_key="secret123", os_allowed_hosts="*") as client:
-            assert client.get("/api/history", headers={"host": "lan-box/web/?"}).status_code == 401
-            assert client.delete("/api/history", headers={"host": "lan-box/v1/reader/media/#"}).status_code == 401
-            assert client.get("/api/history", headers={"host": "lan-box/web/?", **GOOD_KEY}).status_code == 200
+        with _make_client(os_allowed_hosts="*") as client:
+            assert client.get("/api/history", headers={"host": "lan-box/web/?", **ANONYMOUS}).status_code == 401
+            assert client.delete("/api/history", headers={"host": "lan-box/v1/reader/media/#", **ANONYMOUS}).status_code == 401
+            assert client.get("/api/history", headers={"host": "lan-box/web/?"}).status_code == 200
 
     def test_rate_limit_uses_the_routed_path_when_any_host_is_allowed(self):
         # One token a minute: a slow runner cannot refill the bucket between requests.
@@ -866,12 +754,12 @@ HARDENING_HEADERS = {
 class TestSecurityHeaders:
 
     def test_every_response_gets_the_hardening_headers(self):
-        with _security_client(os_api_key="secret123") as client:
+        with _security_client() as client:
             responses = [
                 client.get("/health"),
-                client.get("/v1/ping"),  # 401
+                client.get("/v1/ping", headers=dict(ANONYMOUS)),  # 401
                 client.get("/v1/ping", headers={"host": "evil.example.com"}),  # 400
-                client.get("/v1/ping", headers=GOOD_KEY),
+                client.get("/v1/ping"),
             ]
         for resp in responses:
             assert {name: resp.headers.get(name) for name in HARDENING_HEADERS} == HARDENING_HEADERS
@@ -897,7 +785,7 @@ class TestSecurityHeaders:
             web, docs, api = client.get("/web"), client.get("/docs"), client.get("/v1/ping")
         csp = web.headers["content-security-policy"]
         for directive in (
-            "default-src 'self'", "script-src 'self'", "connect-src 'self' ws: wss:", "object-src 'none'",
+            "default-src 'self'", "script-src 'self'", "connect-src 'self' ws://testserver wss://testserver;", "object-src 'none'",
             "base-uri 'none'", "frame-ancestors 'none'", "media-src 'self' blob: data:",
         ):
             assert directive in csp
@@ -930,7 +818,6 @@ class TestUnexpectedErrors:
         from src.config import settings
 
         monkeypatch.setattr(settings, "os_security_headers", True)
-        monkeypatch.setattr(settings, "os_api_key", "")
         return settings
 
     @staticmethod
@@ -982,7 +869,7 @@ class TestUnexpectedErrors:
 
         monkeypatch.setattr(main_module.composer_manager, "render", render)
         client = TestClient(main_module.create_app(), raise_server_exceptions=False)
-        resp = client.post("/api/composer/render", json={"format": "mp3", "tracks": [{"source_path": "a.wav"}]})
+        resp = client.post("/api/composer/render", json={"format": "mp3", "tracks": [{"source": {"kind": "recording", "id": "a"}}]})
         assert resp.status_code == 500
         assert resp.json() == INTERNAL_ERROR
         assert {name: resp.headers.get(name) for name in HARDENING_HEADERS} == HARDENING_HEADERS
@@ -1038,7 +925,7 @@ class TestUnexpectedErrors:
         monkeypatch.setattr(main_module.composer_manager, "render", render)
         client = TestClient(main_module.create_app(), raise_server_exceptions=False)
         resp = client.post(
-            "/api/composer/render", json={"format": "mp3", "tracks": [{"source_path": "a.wav"}]},
+            "/api/composer/render", json={"format": "mp3", "tracks": [{"source": {"kind": "recording", "id": "a"}}]},
             headers={"Origin": "https://app.example"},
         )
         assert resp.status_code == 500, "the cross-site write guard lets a listed origin through"
@@ -1047,27 +934,18 @@ class TestUnexpectedErrors:
 
 
 class TestWebSocketTickets:
-    def test_ticket_needs_the_api_key_and_opens_one_connection(self):
-        with _security_client(os_api_key="secret123") as client:
-            assert client.post("/api/auth/ws-ticket").status_code == 401
-            resp = client.post("/api/auth/ws-ticket", headers=GOOD_KEY)
+    def test_a_ticket_needs_a_sign_in_and_opens_one_connection(self):
+        with _security_client() as client:
+            assert client.post("/api/auth/ws-ticket", headers=dict(ANONYMOUS)).status_code == 401
+            resp = client.post("/api/auth/ws-ticket")
             assert resp.status_code == 200
             body = resp.json()
             assert body["expires_in"] == 60
             assert len(body["ticket"]) >= 32
-            with client.websocket_connect(f"/v1/ws?ticket={body['ticket']}") as ws:
+            with client.websocket_connect(f"/v1/ws?ticket={body['ticket']}", headers=dict(ANONYMOUS)) as ws:
                 assert ws.receive_text() == "ok"
-            with pytest.raises(WebSocketDisconnect) as reused:
-                with client.websocket_connect(f"/v1/ws?ticket={body['ticket']}"):
-                    pytest.fail("a used ticket opened a second connection")
-            assert reused.value.code == 4001
-
-    def test_header_and_deprecated_query_key_still_work(self):
-        with _security_client(os_api_key="secret123") as client:
-            with client.websocket_connect("/v1/ws", headers=GOOD_KEY) as ws:
-                assert ws.receive_text() == "ok"
-            with client.websocket_connect("/v1/ws?api_key=secret123") as ws:
-                assert ws.receive_text() == "ok"
+            with client.websocket_connect(f"/v1/ws?ticket={body['ticket']}", headers=dict(ANONYMOUS)) as ws:
+                assert ws.receive() == {"type": "websocket.close", "code": 4001, "reason": "Sign in to continue"}
 
     def test_tickets_expire_after_60_seconds_and_stay_bounded(self):
         import src.middleware as mw
@@ -1082,49 +960,6 @@ class TestWebSocketTickets:
             assert tickets.redeem(issued[0]) is False  # the oldest made room
             assert tickets.redeem(issued[-1]) is True
             assert tickets.redeem("made-up") is False
-
-
-class TestFailedAuthThrottling:
-    def test_ten_wrong_keys_lock_the_client_out(self):
-        with _security_client(os_api_key="secret123") as client:
-            wrong = [client.get("/v1/ping", headers={"Authorization": "Bearer guess"}).status_code for _ in range(10)]
-            locked = client.get("/v1/ping", headers=GOOD_KEY)
-        assert wrong == [401] * 10
-        assert locked.status_code == 429
-        assert 0 < int(locked.headers["Retry-After"]) <= 60
-
-    def test_lockout_ends_after_a_minute_and_missing_keys_do_not_count(self):
-        import src.middleware as mw
-
-        now = [1000.0]
-        with _security_client(os_api_key="secret123", os_auth_failure_limit=3) as client, \
-             patch.object(mw, "time", SimpleNamespace(monotonic=lambda: now[0])):
-            # A client that is not set up yet guesses nothing.
-            assert [client.get("/v1/ping").status_code for _ in range(5)] == [401] * 5
-            assert client.get("/v1/ping", headers=GOOD_KEY).status_code == 200
-            for _ in range(3):
-                client.get("/v1/ping", params={"api_key": "guess"})
-            assert client.get("/v1/ping", headers=GOOD_KEY).status_code == 429
-            now[0] += 61
-            assert client.get("/v1/ping", headers=GOOD_KEY).status_code == 200
-
-    def test_zero_turns_the_lockout_off(self):
-        with _security_client(os_api_key="secret123", os_auth_failure_limit=0) as client:
-            codes = {client.get("/v1/ping", headers={"Authorization": "Bearer guess"}).status_code for _ in range(15)}
-            assert codes == {401}
-            assert client.get("/v1/ping", headers=GOOD_KEY).status_code == 200
-
-    def test_wrong_websocket_keys_count_and_the_lockout_covers_handshakes(self):
-        with _security_client(os_api_key="secret123", os_auth_failure_limit=2) as client:
-            for _ in range(2):
-                with pytest.raises(WebSocketDisconnect):
-                    with client.websocket_connect("/v1/ws?api_key=guess"):
-                        pytest.fail("a wrong key opened a connection")
-            with pytest.raises(WebSocketDenialResponse) as refused:
-                with client.websocket_connect("/v1/ws", headers=GOOD_KEY):
-                    pytest.fail("a locked-out client opened a connection")
-            assert refused.value.status_code == 429
-            assert client.get("/v1/ping", headers=GOOD_KEY).status_code == 429
 
 
 class TestWebSocketHandshakeChecks:
@@ -1161,7 +996,7 @@ class TestWebSocketHandshakeChecks:
 _LIVE_READER = "/v1/audio/speech/stream"
 _STT_STREAM = "/v1/audio/stream"
 _ORIGIN_REFUSED = "Origin not allowed. List it in OS_WS_ALLOWED_ORIGINS to allow it."
-_KEY_REFUSED = "Invalid or missing API key"
+_SIGN_IN_REFUSED = "Sign in to continue"
 _ENDPOINTING_REFUSED = "Invalid endpointing: must be a whole number of milliseconds, 0-30000"
 
 
@@ -1169,7 +1004,7 @@ class TestRefusedWebSocketsSayWhy:
     """A WebSocket closed before accept() reaches a
     browser as close code 1006 with no reason, so the web app could only say "didn't open". A refused Live Reader
     or STT stream socket is accepted and then closed with the code and reason: 4004 the feature is off, 1008 the
-    Origin is not allowed, 4001 a bad or missing API key or ticket. No session starts for a refused socket."""
+    Origin is not allowed, 4001 no signed-in account, token or ticket. No session starts for a refused socket."""
 
     @pytest.fixture
     def app_client(self, monkeypatch):
@@ -1179,7 +1014,7 @@ class TestRefusedWebSocketsSayWhy:
         from src.config import settings
 
         for name, value in {
-            "os_api_key": "", "os_ws_allowed_origins": "", "os_allowed_hosts": "", "os_rate_limit": 0,
+            "os_ws_allowed_origins": "", "os_allowed_hosts": "", "os_rate_limit": 0,
             "tts_enabled": True, "tts_live_enabled": True,
         }.items():
             monkeypatch.setattr(settings, name, value)
@@ -1215,16 +1050,16 @@ class TestRefusedWebSocketsSayWhy:
         assert app_client.started == []
 
     @pytest.mark.parametrize("path", [_LIVE_READER, _STT_STREAM])
-    @pytest.mark.parametrize("credential", ["none", "wrong-key", "used-ticket"])
-    def test_a_missing_or_wrong_key_is_accepted_and_closed_with_4001(self, app_client, monkeypatch, path, credential):
-        monkeypatch.setattr(app_client.settings, "os_api_key", "fake-key-for-websocket-tests")
-        query = {"none": "", "wrong-key": "?api_key=guess", "used-ticket": "?ticket=never-issued"}[credential]
-        closed = self._accepted_then_closed(app_client.client, path + query)
-        assert closed == {"type": "websocket.close", "code": 4001, "reason": _KEY_REFUSED}
+    @pytest.mark.parametrize("credential", ["none", "wrong-token", "old-api-key", "used-ticket"])
+    def test_a_missing_or_wrong_credential_is_accepted_and_closed_with_4001(self, app_client, path, credential):
+        headers = {"wrong-token": {"Authorization": "Bearer os_guess"}}.get(credential, dict(ANONYMOUS))
+        query = {"old-api-key": "?api_key=secret123", "used-ticket": "?ticket=never-issued"}.get(credential, "")
+        closed = self._accepted_then_closed(app_client.client, path + query, headers=headers)
+        assert closed == {"type": "websocket.close", "code": 4001, "reason": _SIGN_IN_REFUSED}
         assert app_client.started == []
 
     @pytest.mark.parametrize(("refusal", "code", "reason"), [
-        ("middleware-origin", 1008, _ORIGIN_REFUSED), ("key", 4001, _KEY_REFUSED),
+        ("middleware-origin", 1008, _ORIGIN_REFUSED), ("signed-out", 4001, _SIGN_IN_REFUSED),
         ("realtime-off", 4004, "Realtime API is disabled"),
     ])
     @pytest.mark.parametrize("offered", [["realtime"], None], ids=["offers-realtime", "offers-none"])
@@ -1234,9 +1069,9 @@ class TestRefusedWebSocketsSayWhy:
         browser fails such a handshake (WHATWG WebSockets, "establish a WebSocket connection"): the JS SDK's
         RealtimeSession, which offers "realtime", saw 1006 and never the code and reason."""
         monkeypatch.setattr(app_client.settings, "os_realtime_enabled", refusal != "realtime-off")
-        if refusal == "key":
-            monkeypatch.setattr(app_client.settings, "os_api_key", "fake-key-for-subprotocol-test")
         headers = {"origin": "https://evil.example"} if refusal == "middleware-origin" else {}
+        if refusal == "signed-out":
+            headers = dict(ANONYMOUS)
         with app_client.client.websocket_connect("/v1/realtime", subprotocols=offered, headers=headers) as ws:
             assert ws.accepted_subprotocol == (offered[0] if offered else None)
             assert ws.receive() == {"type": "websocket.close", "code": code, "reason": reason}
@@ -1252,13 +1087,13 @@ class TestRefusedWebSocketsSayWhy:
     def test_a_stream_query_it_cant_parse_is_accepted_and_closed_with_1008(self, app_client, monkeypatch, query,
                                                                            reason):
         """Typed query parameters made FastAPI close the socket before accept(), with a
-        list of errors as the reason, so a browser saw 1006; and the Origin and key checks never ran."""
+        list of errors as the reason, so a browser saw 1006; and the Origin and account checks never ran."""
         closed = self._accepted_then_closed(app_client.client, f"{_STT_STREAM}?{query}")
         assert closed == {"type": "websocket.close", "code": 1008, "reason": reason}
         assert app_client.started == []
-        monkeypatch.setattr(app_client.settings, "os_api_key", "fake-key-checked-first")  # the key is checked first
-        closed = self._accepted_then_closed(app_client.client, f"{_STT_STREAM}?{query}")
-        assert closed == {"type": "websocket.close", "code": 4001, "reason": _KEY_REFUSED}
+        # The account is checked first.
+        closed = self._accepted_then_closed(app_client.client, f"{_STT_STREAM}?{query}", headers=dict(ANONYMOUS))
+        assert closed == {"type": "websocket.close", "code": 4001, "reason": _SIGN_IN_REFUSED}
 
     def test_a_stream_query_it_can_parse_still_reaches_the_session(self, app_client, monkeypatch):
         import src.routes.streaming as streaming_routes
@@ -1290,6 +1125,20 @@ class TestRefusedWebSocketsSayWhy:
         assert closed == {"type": "websocket.close", "code": 1008, "reason": _ENDPOINTING_REFUSED}
         assert app_client.started == []
 
+    @pytest.mark.parametrize("model", ["someone/any-repo", "large-v3", "//192.0.2.10/share"])
+    def test_a_stream_naming_a_model_the_server_does_not_offer_is_closed_with_1008(
+        self, app_client, monkeypatch, model,
+    ):
+        import src.routes.streaming as streaming_routes
+        import src.streaming as streaming
+
+        fetched = []
+        monkeypatch.setattr(streaming_routes, "streaming_endpoint", streaming.streaming_endpoint)
+        monkeypatch.setattr(streaming.backend_router, "start_fetch", lambda model_id: fetched.append(model_id))
+        closed = self._accepted_then_closed(app_client.client, f"{_STT_STREAM}?model={model}")
+        assert closed == {"type": "websocket.close", "code": 1008, "reason": "Unknown model"}
+        assert fetched == [] and streaming._active_sessions == {}
+
     def test_a_stream_endpointing_at_the_ends_of_its_range_reaches_the_session(self, app_client, monkeypatch):
         import src.routes.streaming as streaming_routes
 
@@ -1315,9 +1164,7 @@ class TestRefusedWebSocketsSayWhy:
 
     @pytest.mark.parametrize("path", [_LIVE_READER, _STT_STREAM])
     def test_an_allowed_socket_still_opens_its_session(self, app_client, monkeypatch, path):
-        monkeypatch.setattr(app_client.settings, "os_api_key", "fake-key-for-websocket-tests")
-        headers = {"origin": "http://testserver", "authorization": "Bearer fake-key-for-websocket-tests"}
-        with app_client.client.websocket_connect(path, headers=headers) as ws:
+        with app_client.client.websocket_connect(path, headers={"origin": "http://testserver"}) as ws:
             assert ws.receive_text() == "session"
         assert app_client.started == [path]
 
@@ -1439,7 +1286,6 @@ class TestValidationErrorsStayBounded:
         # The documented defaults, whatever a local .env says: no API key.
         from src.config import settings
 
-        monkeypatch.setattr(settings, "os_api_key", "")
         return settings
 
     @staticmethod
@@ -1474,7 +1320,8 @@ class TestValidationErrorsStayBounded:
         ticker = asyncio.create_task(tick())
         await asyncio.sleep(0.05)  # ASGITransport runs the app inline in this task: the ticker starts first
         try:
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver",
+                                         headers=TEST_AUTH_HEADER) as client:
                 resp = await asyncio.wait_for(
                     client.post("/api/conversations", content=body, headers={"content-type": "application/json"}),
                     timeout=120,
@@ -1529,7 +1376,7 @@ class TestValidationErrorsStayBounded:
          "'body', 'effects'", ("name", 5)),
         ("PUT", "/api/profiles/p1", lambda n: {**_PROFILE, "effects": [_EFFECT] * n}, 16,
          "'body', 'effects'", ("name", 5)),
-        ("POST", "/api/composer/render", lambda n: {"tracks": [{"source_path": "a.wav", "effects": [_EFFECT] * n}]}, 16,
+        ("POST", "/api/composer/render", lambda n: {"tracks": [{"source": {"kind": "recording", "id": "a"}, "effects": [_EFFECT] * n}]}, 16,
          "'body', 'tracks', 0, 'effects'", ("sample_rate", 1)),
         ("POST", "/v1/audio/speech", lambda n: {"input": "hi", "effects": [_EFFECT] * n}, 16,
          "'body', 'effects'", ("input", 5)),
@@ -1550,3 +1397,17 @@ class TestValidationErrorsStayBounded:
         message = at_limit.json()["error"]["message"]
         assert message.startswith("1 validation error:"), message[:300]
         assert f"'loc': ('body', '{field}')" in message, message[:300]
+
+
+@pytest.mark.parametrize(("host", "allowed"), [
+    ("media.lan:8100", "connect-src 'self' ws://media.lan:8100 wss://media.lan:8100;"),
+    ("[::1]:8100", "connect-src 'self' ws://[::1]:8100 wss://[::1]:8100;"),
+    ("evil; script-src *", "connect-src 'self';"),
+    ("", "connect-src 'self';"),
+])
+def test_the_web_ui_csp_allows_websockets_to_its_own_host_only(host, allowed):
+    from src.middleware import web_ui_csp
+
+    csp = web_ui_csp(host)
+    assert allowed in csp
+    assert " ws: " not in csp and "wss: " not in csp and csp.count("script-src") == 1

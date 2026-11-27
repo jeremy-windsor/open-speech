@@ -14,8 +14,11 @@ import httpx
 
 # The close codes with which the server refuses a stream: it accepts the socket and closes it at once, so the code and
 # reason reach the client. 4001: a bad or missing API key or ticket; 1008: the Origin is not allowed; 4004: the feature
-# is turned off. A reconnect cannot fix any of them.
-REFUSAL_CLOSE_CODES = frozenset({1008, 4001, 4004})
+# is turned off; 1009: an audio frame of more than 10 s; 4008: nothing sent for OS_STREAM_IDLE_TIMEOUT_S
+# (/v1/audio/stream). A reconnect cannot fix any of them.
+REFUSAL_CLOSE_CODES = frozenset({1008, 1009, 4001, 4004, 4008})
+# How long a stream the server ended itself waits for the close frame that says why.
+SERVER_END_CLOSE_WAIT_S = 5.0
 
 
 class StreamRefusedError(RuntimeError):
@@ -138,10 +141,11 @@ class OpenSpeechClient:
         Uses a background sender thread and yields server events as they arrive. A failed
         first connection raises its error; after a drop the client reconnects up to
         reconnect_attempts times, refused reconnects included. A server that refuses the
-        stream (close code 4001, 1008 or 4004) raises StreamRefusedError with the code and
+        stream (close code 4001, 1008, 1009, 4004 or 4008) raises StreamRefusedError with the code and
         reason, without reconnecting. audio_stream is read only after the server's first
-        event (session.begin), so a refused stream has read nothing from it and the caller
-        can retry with the same source. A first event other than session.begin (an error: the
+        event (session.begin), so a stream refused at the start has read nothing from it and
+        the caller can retry with the same source; a 1009 (a frame of more than 10 s of audio)
+        or 4008 (nothing sent for the server's idle timeout) comes once audio was sent. A first event other than session.begin (an error: the
         model or VAD failed to load) means the stream did not start: it is yielded, then
         RuntimeError is raised, without reconnecting and with nothing read from audio_stream.
         An exception from audio_stream ends the stream and is raised here.
@@ -242,6 +246,11 @@ class OpenSpeechClient:
                                     yield event
                                     if event.get("type") == "session.end":
                                         ended = True
+                                        if not stop_sent:
+                                            # The server ended the stream itself (an idle source, a frame too
+                                            # large): the close that follows says why.
+                                            with contextlib.suppress(TimeoutError):
+                                                ws.recv(timeout=SERVER_END_CLOSE_WAIT_S)
                                         break
                                 raw = ws.recv()
                         except ConnectionClosed as exc:
@@ -409,6 +418,11 @@ class OpenSpeechClient:
                                     yield event
                                     if event.get("type") == "session.end":
                                         ended = True
+                                        if not stop_sent:
+                                            # The server ended the stream itself (an idle source, a frame too
+                                            # large): the close that follows says why.
+                                            with contextlib.suppress(TimeoutError):
+                                                await asyncio.wait_for(anext(frames, None), SERVER_END_CLOSE_WAIT_S)
                                         break
                                 raw = await anext(frames, None)
                         except ConnectionClosed as exc:
@@ -466,6 +480,8 @@ class RealtimeSession:
         self._transcript_callbacks: list[Callable[[dict[str, Any]], None]] = []
         self._audio_callbacks: list[Callable[[dict[str, Any]], None]] = []
         self._vad_callbacks: list[Callable[[dict[str, Any]], None]] = []
+        # How the server closed the socket, once the receive loop saw it: a refusal is raised by the next send.
+        self._closed: Exception | None = None
         self._connect()
 
     def _connect(self) -> None:
@@ -480,6 +496,8 @@ class RealtimeSession:
         self._receiver.start()
 
     def _recv_loop(self) -> None:
+        from websockets.exceptions import ConnectionClosed
+
         while self._running and self._ws is not None:
             try:
                 raw = self._ws.recv()
@@ -496,13 +514,24 @@ class RealtimeSession:
                 elif "speech_" in et:
                     for cb in self._vad_callbacks:
                         cb(evt)
+            except ConnectionClosed as exc:
+                self._closed = exc
+                break
             except Exception:
                 break
 
     def _send(self, payload: dict[str, Any]) -> None:
+        from websockets.exceptions import ConnectionClosed
+
         if self._ws is None:
             raise RuntimeError("Realtime session is closed")
-        self._ws.send(json.dumps(payload))
+        try:
+            self._ws.send(json.dumps(payload))
+        except ConnectionClosed as exc:
+            refused = _refusal(exc, self._closed)
+            if refused:
+                raise refused from exc
+            raise
 
     def send_audio(self, chunk: bytes) -> None:
         self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode("ascii")})
@@ -545,6 +574,8 @@ class AsyncRealtimeSession:
         self._transcript_callbacks: list[Callable[[dict[str, Any]], Any]] = []
         self._audio_callbacks: list[Callable[[dict[str, Any]], Any]] = []
         self._vad_callbacks: list[Callable[[dict[str, Any]], Any]] = []
+        # How the server closed the socket, once the receive loop saw it: a refusal is raised by the next send.
+        self._closed: Exception | None = None
 
     async def connect(self) -> None:
         import websockets
@@ -564,6 +595,15 @@ class AsyncRealtimeSession:
                 await ret
 
     async def _recv_loop(self) -> None:
+        from websockets.exceptions import ConnectionClosed
+
+        assert self._ws is not None
+        try:
+            await self._receive_events()
+        except ConnectionClosed as exc:
+            self._closed = exc
+
+    async def _receive_events(self) -> None:
         assert self._ws is not None
         async for raw in self._ws:
             if isinstance(raw, bytes):
@@ -578,9 +618,17 @@ class AsyncRealtimeSession:
                 await self._dispatch(self._vad_callbacks, evt)
 
     async def _send(self, payload: dict[str, Any]) -> None:
+        from websockets.exceptions import ConnectionClosed
+
         if self._ws is None:
             raise RuntimeError("Realtime session is closed")
-        await self._ws.send(json.dumps(payload))
+        try:
+            await self._ws.send(json.dumps(payload))
+        except ConnectionClosed as exc:
+            refused = _refusal(exc, self._closed)
+            if refused:
+                raise refused from exc
+            raise
 
     async def send_audio(self, chunk: bytes) -> None:
         await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode("ascii")})

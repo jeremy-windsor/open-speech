@@ -50,8 +50,16 @@ _SHORT_DECADE = re.compile(r"(?<![\w'])'?([1-9])0'?s\b")
 _DECADE = re.compile(r"(?<![\w.,])(1\d|20)(\d)0'?s\b")
 _FRACTION = re.compile(r"(?<![\w.,/:])(\d{1,2})/(\d{1,2})(?![\w/]|[.,]\d)")
 _CODE = re.compile(rf"\b([A-Z]{{2}})\s(\d{{1,4}}){_END}")
+# An ISO date, 2027-03-04: read before _RANGE takes its parts for a range.
+_ISO_DATE = re.compile(r"(?<![\w.-])(1\d{3}|20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?![\w-]|[.,]\d)")
+_MONTH_NAMES = (
+    "January February March April May June July August September October November December"
+).split()
 _YEAR = re.compile(rf"{_ALONE}(1\d{{3}}|20\d{{2}}){_END}")
-_ORDINAL = re.compile(r"\b(\d+)(?:st|nd|rd|th)\b", re.IGNORECASE)
+# Bumped when the reading of some text changes, so audio cached or rendered from the earlier reading is spoken again.
+REVISION = 2
+
+_ORDINAL = re.compile(rf"(?<![\d,])({_NUMBER})(?:st|nd|rd|th)\b", re.IGNORECASE)
 _DECIMAL = re.compile(rf"{_ALONE}({_NUMBER})\.(\d+){_END}")
 _INTEGER = re.compile(rf"{_ALONE}({_NUMBER}){_END}")
 _SENTENCE_START = re.compile(r"\s*(?:$|[A-Z\"'(])")
@@ -224,7 +232,10 @@ def _code(match: re.Match) -> str:
     letters, number = match.group(1), match.group(2)
     if letters in _SPELLED_WORDS:
         return match.group(0)
-    spoken = year(int(number)) if len(number) == 4 and not number.startswith("0") else number
+    value = int(number)
+    # "BA 2049" as a flight number is said like a year; a round thousand ("BA 3000") is "three thousand".
+    four_digits = len(number) == 4 and not number.startswith("0")
+    spoken = (year(value) if value % 1000 else cardinal(value)) if four_digits else number
     return f"{' '.join(letters)} {spoken}"
 
 
@@ -252,6 +263,9 @@ def normalize_english(text: str) -> str:
     text = text.replace("&", " and ")
     text = _PHONE.sub(_phone, text)
     text = _EXTENSION.sub(lambda m: f"extension {_digits(m.group(1))}", text)
+    text = _ISO_DATE.sub(
+        lambda m: f"{_MONTH_NAMES[int(m.group(2)) - 1]} {ordinal(int(m.group(3)))}, {year(int(m.group(1)))}", text,
+    )
     text = _RANGE.sub(_range, text)
     text = _NEGATIVE.sub("minus ", text)
     text = _MONEY.sub(_money, text)
@@ -266,6 +280,6 @@ def normalize_english(text: str) -> str:
     text = _FRACTION.sub(_fraction, text)
     text = _CODE.sub(_code, text)
     text = _YEAR.sub(_year, text)
-    text = _ORDINAL.sub(lambda m: ordinal(int(m.group(1))), text)
+    text = _ORDINAL.sub(lambda m: ordinal(_integer(m.group(1))), text)
     text = _DECIMAL.sub(lambda m: f"{cardinal(_integer(m.group(1)))} point {_digits(m.group(2))}", text)
     return _INTEGER.sub(_number, text)

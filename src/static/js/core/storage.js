@@ -7,7 +7,8 @@
 /** Every localStorage key the UI may use (exactly these). */
 export const KEYS = Object.freeze({
   theme: 'open-speech-theme',              // 'system' | 'light' | 'dark'
-  apiKey: 'open-speech-api-key',           // string
+  apiKey: 'open-speech-api-key',           // an older version's API key: removed at start (core/auth.js)
+  account: 'open-speech-account',          // the id of the account last signed in on this browser
   micDevice: 'open-speech-mic-device',     // opaque deviceId only
   readerSpeed: 'open-speech-reader-speed', // '1.25': the default reading speed for new documents
   readerVoice: 'open-speech-reader-voice', // JSON {model, voice}
@@ -17,6 +18,7 @@ export const KEYS = Object.freeze({
   perf: 'open-speech-perf',                // JSON {[modelId]: {ttfaMs, renderMs, durationS, rtf, at}}
   speak: 'open-speech-speak',              // JSON last Speak setup
   speakDraft: 'open-speech-speak-draft',   // string, the unsent editor text
+  signinNotices: 'open-speech-signin-notices', // JSON string[]: a sign-in's notices, shown after its page reload
 });
 
 const KNOWN = new Set(Object.values(KEYS));

@@ -172,14 +172,14 @@ export function loadingMarkup(what, { rows = 3, kind = 'row' } = {}) {
   return html`<div class="vo-loading vo-loading--${kind}" aria-busy="true"><span class="visually-hidden">Loading ${what}…</span>${Array.from({ length: rows }, () => html`<div class="skeleton skeleton--row vo-skeleton" aria-hidden="true"></div>`)}</div>`;
 }
 
-/** An auth refusal or the wrong-key lockout: the fix is in Settings › Connection, never a retry. */
+/** A sign-in refusal or the sign-in lockout: the fix is signing in, never a retry. */
 export function isAuthError(error) {
   return !!error && (error.kind === 'auth' || error.kind === 'locked' || error.status === 401);
 }
 
 /**
  * The error state of a list that didn't load: plain cause, Retry, and Details; an auth refusal says
- * "API key needed" with [Open Settings] (the shell's banner carries the rest). Call fillDetails() after
+ * "Signed out" with [Open Settings] (the shell's banner carries the rest). Call fillDetails() after
  * rendering it. It sits in a card, like the empty states. Details are `explain().detailText`: the
  * server's message and code, never its JSON envelope, and none when they would only repeat the message.
  * @param {*} error
@@ -190,8 +190,8 @@ export function isAuthError(error) {
 export function loadErrorMarkup(error, { what, list }) {
   const e = explain(error, `Couldn't load ${what}`);
   const auth = isAuthError(error);
-  const title = auth ? 'API key needed' : `Couldn't load ${what}`;
-  const message = auth ? 'Enter the server’s API key in Settings › Connection, then try again.' : (e.message || 'Something went wrong.');
+  const title = auth ? 'Signed out' : `Couldn't load ${what}`;
+  const message = auth ? 'Sign in to continue, then try again.' : (e.message || 'Something went wrong.');
   const detail = auth ? '' : e.detailText;
   return html`<div class="card vo-empty-card vo-state"><div class="empty empty--error">${icon('alert', { className: 'ico empty__icon' })}<h2 class="empty__title">${title}</h2><p class="empty__text">${message}</p>${auth
     ? html`<button type="button" class="btn btn--secondary" data-action="open-settings"><span class="btn__label">Open Settings</span></button>`
@@ -307,7 +307,7 @@ export function createSlots(panel) {
 /**
  * The copy for a failed action: `explain()` with a banner title, and the server's own message kept (it says
  * why, for example "requires an exact reference transcript"). An auth refusal or lockout is titled by its
- * cause ("API key needed") and offers [Open Settings]; Details are `explain().detailText`, the readable
+ * cause ("Signed out") and offers [Open Settings]; Details are `explain().detailText`, the readable
  * server message and code, and none when they would only repeat the message.
  * @returns {{title: string, message: string, detail: string, actions: {label: string, action: string}[]}}
  */
@@ -316,7 +316,7 @@ export function actionError(error, title) {
   const auth = isAuthError(error);
   const message = e.message || String(error?.message || '');
   return {
-    title: auth ? (e.cause || 'API key needed') : (e.title || title),
+    title: auth ? (e.cause || 'Signed out') : (e.title || title),
     message,
     detail: auth ? '' : e.detailText,
     actions: auth ? [{ label: 'Open Settings', action: 'open-settings' }] : [],
@@ -370,6 +370,19 @@ export function focusElement(target) {
  */
 export function cardMenuMarkup(key, label, items) {
   return html`<button type="button" class="icon-btn vo-more" id="vo-${key}-more" data-menu-btn="vo-${key}-menu" aria-label="More actions for ${label}" data-tooltip="More actions">${icon('dots')}</button><div class="menu" id="vo-${key}-menu" role="menu" aria-label="${label}" hidden>${items.map((item) => html`<button type="button" role="menuitem" tabindex="-1" class="menu__item${item.danger ? ' menu__item--danger' : ''}" data-menu-action="${item.action}"${item.disabled ? html` aria-disabled="true" title="${item.disabled}"` : ''}>${icon(item.icon)}<span>${item.label}</span></button>`)}</div>`;
+}
+
+/** The More actions menu of a shared preset or named voice, which only an admin gets. */
+export const SHARED_MENU = Object.freeze([
+  { action: 'delete', label: 'Delete…', icon: 'trash', danger: true },
+]);
+
+/** What deleting a shared preset or named voice says first. */
+export const SHARED_DELETE = 'It is shared: it goes for every account.';
+
+/** Whether the signed-in account is an admin (`account` of the app state). */
+export function isAdminAccount(account) {
+  return !!(account && account.user && account.user.role === 'admin' && !account.mustChange);
 }
 
 /**

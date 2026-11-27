@@ -67,7 +67,7 @@ describe('core/store', () => {
   it('the app store starts with its documented shape', async () => {
     const { app } = await setup();
     const st = app.get();
-    assert.deepEqual(Object.keys(st).sort(), ['auth', 'connection', 'jobs', 'models', 'ops', 'player', 'prefs', 'reading', 'recording', 'resumable', 'route', 'speakVoice'].sort());
+    assert.deepEqual(Object.keys(st).sort(), ['account', 'connection', 'jobs', 'models', 'ops', 'player', 'prefs', 'reading', 'recording', 'resumable', 'route', 'speakVoice'].sort());
     assert.equal(st.connection.state, 'connecting');
     assert.deepEqual(st.route, { view: '', sub: '', id: '', path: '', shot: '' });
     assert.deepEqual(st.speakVoice, { model: '', voice: '', label: '' });
@@ -75,7 +75,7 @@ describe('core/store', () => {
 
   it('emit/on deliver details and refuse unknown event types', async () => {
     const { emit, on, EVENTS } = await setup();
-    assert.deepEqual([...EVENTS].sort(), ['assistants:changed', 'auth:changed', 'history:changed', 'library:changed', 'route:changed', 'voices:changed']);
+    assert.deepEqual([...EVENTS].sort(), ['assistants:changed', 'auth:changed', 'auth:signed-out', 'history:changed', 'library:changed', 'route:changed', 'voices:changed']);
     const got = [];
     const off = on('voices:changed', (detail) => got.push(detail));
     emit('voices:changed', { what: 'named' });

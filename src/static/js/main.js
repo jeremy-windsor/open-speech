@@ -4,6 +4,7 @@
  * theme-boot.js).
  */
 import { boot } from './shell/index.js';
+import { checkRelease } from './shell/view-host.js';
 
 boot().then((ok) => {
   // Speak's voice for the Reader before Speak's view has run: published from Speak's saved setup
@@ -12,5 +13,8 @@ boot().then((ok) => {
   if (!ok) return;
   import('./views/speak/speak-voice.js')
     .then((voice) => { voice.startBootVoice(); })
-    .catch((error) => { if (globalThis.console) globalThis.console.error(error); });
+    .catch((error) => {
+      if (globalThis.console) globalThis.console.error(error);
+      checkRelease().catch(() => {});
+    });
 });

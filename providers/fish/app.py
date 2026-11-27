@@ -476,7 +476,7 @@ _validate_settings()
 runtime = FishRuntime()
 operation_lock = asyncio.Lock()
 restart_task: asyncio.Task[None] | None = None
-app = common.create_app("Open Speech Fish Audio S2 Worker")
+app = common.create_app("Open Speech Fish Audio S2 Worker", max_reference_bytes=MAX_REFERENCE_BYTES)
 
 
 def _restart_pending() -> bool:

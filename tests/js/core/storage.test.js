@@ -14,9 +14,9 @@ describe('core/storage', () => {
   it('KEYS lists exactly the allowed keys', async () => {
     const { KEYS } = await setup();
     assert.deepEqual(Object.values(KEYS).sort(), [
-      'open-speech-api-key', 'open-speech-mic-device', 'open-speech-perf', 'open-speech-prefs', 'open-speech-reader-speed',
-      'open-speech-reader-voice', 'open-speech-reading', 'open-speech-speak', 'open-speech-speak-draft', 'open-speech-theme',
-      'open-speech-voice-favorites',
+      'open-speech-account', 'open-speech-api-key', 'open-speech-mic-device', 'open-speech-perf', 'open-speech-prefs', 'open-speech-reader-speed',
+      'open-speech-reader-voice', 'open-speech-reading', 'open-speech-signin-notices', 'open-speech-speak',
+      'open-speech-speak-draft', 'open-speech-theme', 'open-speech-voice-favorites',
     ]);
     assert.ok(Object.isFrozen(KEYS));
   });

@@ -16,6 +16,7 @@ from src.main import app
 from src.model_manager import ModelManager
 from src.tts.backends.base import TTSLoadedModelInfo, VoiceInfo
 from src.tts.router import TTSRouter
+from tests.conftest import TEST_AUTH_HEADER
 from tests.test_supertonic_backend import fake_package, model_dir  # noqa: F401 (fixtures)
 
 
@@ -63,7 +64,7 @@ def test_an_openai_sdk_request(server):
     client, router, _ = server
     response = client.post("/v1/audio/speech", json={
         "input": "Hello from Supertonic.", "model": "supertonic", "voice": "M1", "response_format": "wav",
-    }, headers={"Authorization": "Bearer sk-anything", "User-Agent": "OpenAI/Python 1.99.0"})
+    }, headers={**TEST_AUTH_HEADER, "User-Agent": "OpenAI/Python 1.99.0"})
     assert response.status_code == 200
     assert response.headers["content-type"] == "audio/wav"
     with wave.open(io.BytesIO(response.content)) as wav:
@@ -316,3 +317,13 @@ def test_registry_entry():
     assert (entry["type"], entry["provider"], entry["size_mb"], entry["gpu_mb"]) == ("tts", "supertonic", 383, 1000)
     assert model_display_name("supertonic") == "Supertonic"
     assert isinstance(TTSLoadedModelInfo(model="supertonic", backend="supertonic", device="cpu", loaded_at=0), TTSLoadedModelInfo)
+
+
+def test_text_whose_spelled_out_form_passes_twice_the_limit_is_a_400(server):
+    client, _router, _manager = server
+    with patch.object(main_module.settings, "tts_max_input_length", 100):
+        response = client.post("/v1/audio/speech", json={
+            "model": "supertonic", "input": "777,777,777,777 " * 6, "voice": "M1", "response_format": "wav",
+        })
+    assert response.status_code == 400, response.text
+    assert "spelled out" in response.json()["error"]["message"]

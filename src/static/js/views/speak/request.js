@@ -91,7 +91,8 @@ export function effectsPayload(effects) {
 export function effectsState(list) {
   const state = emptyEffects();
   for (const item of Array.isArray(list) ? list : []) {
-    const type = typeof item === 'string' ? item : item && item.type;
+    const raw = typeof item === 'string' ? item : item && item.type;
+    const type = typeof raw === 'string' ? raw.trim().toLowerCase() : raw; // as the server reads it
     if (!EFFECT_TYPES.includes(type)) continue;
     if (type === 'reverb') state.reverb = { on: true, room: REVERB_ROOMS.includes(item?.room) ? item.room : 'small' };
     else if (type === 'pitch') state.pitch = { on: true, semitones: clampSemitones(item?.semitones ?? 0) };

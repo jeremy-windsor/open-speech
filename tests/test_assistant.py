@@ -1319,7 +1319,6 @@ def api(assistant_on, no_shared_client, monkeypatch):
     """The configured app (no lifespan: no models) with the assistant on and no API key."""
     import src.main as main_module
 
-    monkeypatch.setattr(assistant_on, "os_api_key", "")
     monkeypatch.setattr(assistant_on, "os_security_headers", True)
     return TestClient(main_module.create_app())
 
@@ -1443,11 +1442,11 @@ class TestApi:
         connection.save({"stream": None})
         assert stream_status() == (False, "default")
 
-    def test_the_routes_need_the_api_key_when_one_is_set(self, api, assistant_on, monkeypatch):
-        monkeypatch.setattr(assistant_on, "os_api_key", "open-speech-key")
-        assert api.get("/api/assistant").status_code == 401
-        assert api.get("/api/assistant/presets").status_code == 401
-        assert api.get("/api/assistant", headers={"Authorization": "Bearer open-speech-key"}).status_code == 200
+    def test_the_routes_need_a_sign_in(self, api):
+        anonymous = {"Authorization": ""}
+        assert api.get("/api/assistant", headers=anonymous).status_code == 401
+        assert api.get("/api/assistant/presets", headers=anonymous).status_code == 401
+        assert api.get("/api/assistant").status_code == 200
 
     def test_every_preset_route(self, api):
         listed = api.get("/api/assistant/presets")
@@ -2279,14 +2278,13 @@ class TestConnectionApi:
         checked = connection_api.post(CHECK, json={})
         assert checked.status_code == 200 and checked.json()["models"] == ["qwen3-30b"], "the .env connection can be checked"
 
-    def test_the_connection_routes_need_the_api_key_when_one_is_set(self, connection_api, connection_on, monkeypatch):
-        monkeypatch.setattr(connection_on, "os_api_key", "open-speech-key")
+    def test_the_connection_routes_need_a_sign_in(self, connection_api, connection_on):
+        anonymous = {"Authorization": ""}
         for method, path, body in (("GET", CONNECTION, None), ("PUT", CONNECTION, {"url": OTHER}),
                                    ("DELETE", CONNECTION, None), ("POST", CHECK, {"url": OTHER})):
-            assert connection_api.request(method, path, json=body).status_code == 401, (method, path)
+            assert connection_api.request(method, path, json=body, headers=anonymous).status_code == 401, (method, path)
         assert not _connection_file(connection_on).exists()
-        authorized = connection_api.get(CONNECTION, headers={"Authorization": "Bearer open-speech-key"})
-        assert authorized.status_code == 200
+        assert connection_api.get(CONNECTION).status_code == 200
 
 
 class TestConnectionCheck:
@@ -2929,7 +2927,6 @@ class TestTheKeyInErrorText:
         monkeypatch.setenv("OS_ASSISTANT_URL", hang_up_url)
         monkeypatch.setenv("OS_ASSISTANT_API_KEY", MADE_UP_KEY + ending)
         started = Settings(_env_file=None)  # what the server reads from its environment at startup
-        monkeypatch.setattr(connection_on, "os_api_key", "")
         monkeypatch.setattr(connection_on, "os_assistant_url", started.os_assistant_url)
         monkeypatch.setattr(connection_on, "os_assistant_api_key", started.os_assistant_api_key)
         no_shared_client.set_client(AssistantClient.from_settings(connection_on))  # what lifespan() does
@@ -3048,12 +3045,11 @@ class TestTheAnswerInErrorText:
     def test_test_and_check_never_answer_an_answer_h11_refuses(
         self, connection_on, no_shared_client, refused_answer_url, monkeypatch, route
     ):
-        """No OS_API_KEY, as a home server may run. Check is sent the listener as a candidate URL, which it doesn't save;
+        """Check is sent the listener as a candidate URL, which it doesn't save;
         Test uses the connection in use."""
         import src.main as main_module
         from src.assistant.client import AssistantClient
 
-        monkeypatch.setattr(connection_on, "os_api_key", "")
         if route == CHECK:
             payload = {"url": refused_answer_url}
         else:
@@ -3391,6 +3387,16 @@ class TestLoneSurrogates:
         assert [preset["id"] for preset in listed.json()["presets"]] == ["voice", "book", "yours"]
         assert "Skipping AI preset 'mine'" in caplog.text
 
+    def test_a_preset_file_nested_too_deep_means_the_built_ins_with_a_warning(self, api, assistant_on, caplog):
+        path = _presets_file(assistant_on)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("[" * 100_000 + "]" * 100_000, encoding="ascii")
+        with caplog.at_level(logging.WARNING, logger="src.assistant.presets"):
+            listed = api.get("/api/assistant/presets")
+        assert listed.status_code == 200, listed.text
+        assert [preset["id"] for preset in listed.json()["presets"]] == ["voice", "book"]
+        assert "Ignoring the unreadable AI preset file" in caplog.text
+
 
 # An answer of JSON nested deeper than Python's json module reads (a few thousand levels,
 # far under the 8 MiB cap) makes json.loads raise RecursionError, not ValueError. It is a bad response like any
@@ -3702,7 +3708,6 @@ def ask_api(assistant_on, no_shared_client, monkeypatch, tts):
     import src.main as main_module
     from src.routes import assistant as assistant_routes
 
-    monkeypatch.setattr(assistant_on, "os_api_key", "")
     monkeypatch.setattr(assistant_on, "tts_enabled", True)
     monkeypatch.setattr(assistant_on, "tts_model", "kokoro")
     monkeypatch.setattr(assistant_on, "tts_voice", "af_heart")
@@ -3907,6 +3912,34 @@ class TestAsk:
         assert error["code"] == "speech_too_long" and "TTS_MAX_INPUT_LENGTH" in error["message"]
         assert "audio" not in response.json() and tts.spoken == []
 
+    def test_a_reply_too_long_once_its_numbers_are_spelled_out_is_not_spoken(self):
+        class SpellingModel(_PausingModel):
+            def get_backend(self, _model):
+                return SimpleNamespace(spoken_text=lambda text: text * 3)  # as Supertonic spells out "777,777"
+
+        router = SpellingModel()
+        reply = "Seven hundred and some numbers. " * 100  # 3,200 characters, under TTS_MAX_INPUT_LENGTH (4,096)
+        _samples, answer = _speak_reply(router, reply)
+
+        assert answer.get("audio_error", {}).get("code") == "speech_too_long", answer
+        assert "spelled out" in answer["audio_error"]["message"] and router.spoken == []
+
+    def test_the_spelled_out_bound_counts_what_the_dictionary_adds(self):
+        class SpellingModel(_PausingModel):
+            def get_backend(self, _model):
+                return SimpleNamespace(spoken_text=lambda text: text)
+
+        class Lengthen:
+            @staticmethod
+            def apply(text):
+                return text.replace("AI", "a very long phrase spoken in place of two letters " * 4)
+
+        router = SpellingModel()
+        _samples, answer = _speak_reply(router, "The AI said hello. " * 150, dictionary=Lengthen())
+
+        assert answer.get("audio_error", {}).get("code") == "speech_too_long", answer
+        assert router.spoken == []
+
     def test_spoken_sentences_keep_a_pause_between_them(self):
         """With TTS_TRIM_SILENCE on (the default), each sentence was trimmed to its first
         and last loud sample and joined to the next with nothing between, so the sentences ran together."""
@@ -4084,11 +4117,10 @@ class TestAsk:
         assert response.status_code == 404 and _error(response)["code"] == "assistant_disabled"
         assert server.requests == []
 
-    def test_it_needs_the_api_key_when_one_is_set(self, ask_api, assistant_on, no_shared_client, monkeypatch):
+    def test_it_needs_a_sign_in(self, ask_api, assistant_on, no_shared_client):
         server = _ai_server(no_shared_client)
-        monkeypatch.setattr(assistant_on, "os_api_key", "open-speech-key")
-        assert ask_api.post(ASK, json={"input": TEXT}).status_code == 401
-        allowed = ask_api.post(ASK, json={"input": TEXT}, headers={"Authorization": "Bearer open-speech-key"})
+        assert ask_api.post(ASK, json={"input": TEXT}, headers={"Authorization": ""}).status_code == 401
+        allowed = ask_api.post(ASK, json={"input": TEXT})
         assert allowed.status_code == 200 and len(server.requests) == 1
 
     def test_before_the_client_has_started_it_is_unavailable(self, ask_api):
@@ -4188,3 +4220,30 @@ class TestAsk:
             assert response.status_code == 422, (body, response.text)
             assert _error(response)["param"] == param, body
         assert server.requests == []
+
+
+async def test_a_reply_with_half_an_emoji_is_repaired_not_a_500():
+    # JSON can carry a lone UTF-16 surrogate ("\ud83d"), which UTF-8 can't encode: it must not reach the speech, the
+    # history or the next request to the AI as such.
+    from src.utils.text import has_lone_surrogate
+
+    body = {"choices": [{"index": 0, "finish_reason": "stop", "message": {
+        "role": "assistant", "content": "Hi \ud83d\ude00 there \ud83d", "reasoning_content": "Hm \udc00",
+    }}]}
+    server = _Server(lambda _request: httpx.Response(200, content=json.dumps(body).encode("ascii")))
+    reply = await _reply(server)
+
+    assert reply.text == "Hi \U0001f600 there \ufffd"
+    assert reply.thinking == "Hm \ufffd"
+    assert not has_lone_surrogate(reply.text + reply.thinking)
+
+
+async def test_the_same_thinking_in_both_fields_appears_once_when_it_holds_half_an_emoji():
+    thinking = "Hm " + chr(0xDC00)
+    body = {"choices": [{"index": 0, "finish_reason": "stop", "message": {
+        "role": "assistant", "content": "Hi.", "reasoning_content": thinking, "reasoning": thinking,
+    }}]}
+    server = _Server(lambda _request: httpx.Response(200, content=json.dumps(body).encode("ascii")))
+    reply = await _reply(server)
+
+    assert reply.thinking == "Hm " + chr(0xFFFD)

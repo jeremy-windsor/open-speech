@@ -87,13 +87,18 @@ def trim_silence(audio: np.ndarray, threshold: float = 0.01) -> np.ndarray:
     return audio[idx[0]: idx[-1] + 1]
 
 
+# Peak normalization raises a quiet clip at most this much (+20 dB): speech peaks far above 0.1, so near-silence
+# (a model's hiss, a breath) stays near silent instead of being raised to full scale.
+MAX_NORMALIZE_GAIN = 10.0
+
+
 def normalize_output(audio: np.ndarray, peak: float = 0.95) -> np.ndarray:
     if len(audio) == 0:
         return audio
     max_val = float(np.max(np.abs(audio)))
     if max_val <= 1e-8:
         return audio
-    return np.clip(audio * (peak / max_val), -1.0, 1.0)
+    return np.clip(audio * min(peak / max_val, MAX_NORMALIZE_GAIN), -1.0, 1.0)
 
 
 def process_tts_chunks(

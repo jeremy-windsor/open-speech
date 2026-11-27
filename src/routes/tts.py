@@ -15,11 +15,11 @@ from src.middleware import (
     WS_CLOSE_FEATURE_OFF,
     WS_CLOSE_KEY,
     WS_CLOSE_ORIGIN,
-    WS_KEY_REFUSED,
+    WS_LOGIN_REFUSED,
     WS_ORIGIN_REFUSED,
     refuse_websocket,
-    verify_ws_api_key,
     verify_ws_origin,
+    verify_ws_signed_in,
 )
 from src.openai_compat import OPENAI_TTS_MODELS, apply_speech_defaults
 from src.services import tts as tts_service
@@ -110,8 +110,8 @@ def create_router(
         if not verify_ws_origin(websocket):
             await refuse_websocket(websocket, WS_CLOSE_ORIGIN, WS_ORIGIN_REFUSED)
             return
-        if not verify_ws_api_key(websocket):
-            await refuse_websocket(websocket, WS_CLOSE_KEY, WS_KEY_REFUSED)
+        if not verify_ws_signed_in(websocket):
+            await refuse_websocket(websocket, WS_CLOSE_KEY, WS_LOGIN_REFUSED)
             return
 
         from src.live_tts.server import live_tts_endpoint

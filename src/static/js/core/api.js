@@ -1,7 +1,7 @@
 /**
- * The only module that calls fetch() or constructs a WebSocket. Every request stays on this origin, carries
- * the API key as an Authorization header, and turns the server's error envelope into an ApiError with
- * plain-language copy.
+ * The only module that calls fetch() or constructs a WebSocket. Every request stays on this origin and carries the
+ * session cookie (never a key: page script can't read the cookie), and turns the server's error envelope into an
+ * ApiError with plain-language copy. A 401 shows the sign-in screen (auth.markSignedOut).
  * @module core/api
  */
 import * as auth from './auth.js';
@@ -40,13 +40,6 @@ export class ApiError extends Error {
 
 const EXEMPT = ['/health', '/web', '/static/', '/v1/reader/media/'];
 const DETAIL_MAX = 4000;
-const PROBE_WAIT_MS = 5000;
-
-// Single flight for a key the server has not answered yet (AU-05): the first non-exempt request carries it
-// and the others wait for its answer (at most 5 s), so a wrong key reaches the server once, not once per
-// request that boot fires together. Every wrong key counts toward OS_AUTH_FAILURE_LIMIT.
-let confirmedKey = '';
-let keyProbe = null;   // {key, done}
 
 function isExempt(pathname) {
   return EXEMPT.some((p) => (p.endsWith('/') ? pathname.startsWith(p) : pathname === p || pathname.startsWith(`${p}/`)));
@@ -148,7 +141,7 @@ export function readableDetail(text) {
   return readablePayload(payload) || raw;
 }
 
-async function errorFor(res, { sentKey = '', ownAuth = false } = {}) {
+async function errorFor(res, { ownAuth = false, anonymous = false } = {}) {
   let text = '';
   try { text = await res.text(); } catch { text = ''; }
   const contentType = res.headers.get('content-type') || '';
@@ -161,26 +154,28 @@ async function errorFor(res, { sentKey = '', ownAuth = false } = {}) {
   const detailText = clip(readablePayload(payload) || text.trim());
   // The parsed body goes along whole, for a caller that reads its fields.
   const base = { status: res.status, statusText: res.statusText || '', detail, detailText, body: payload };
-
-  if (res.status === 401) {
-    if (ownAuth) {
-      // The caller sent its own key (testing one before saving it): the app's key and state are untouched.
-      return new ApiError("The server didn't accept that API key.", { ...base, code: 'unauthorized', kind: 'auth' });
-    }
-    if (sentKey !== auth.getKey()) {
-      // The key changed while this request was out: its 401 says nothing about the key in use now.
-      return new ApiError('The API key changed while this request was running. Try again.', { ...base, code: 'unauthorized', kind: 'auth' });
-    }
-    if (sentKey) auth.markRefused(sentKey);
-    setConnection({ state: 'unauthorized', error: auth.refusalMessage() });
-    return new ApiError(auth.refusalMessage(), { ...base, code: 'unauthorized', kind: 'auth' });
-  }
   const serverMessage = envelopeMessage(payload);
   const code = envelopeCode(payload);
-  if (res.status === 429 && /API key/i.test(serverMessage)) {
+
+  if ((anonymous || ownAuth) && (res.status === 401 || res.status === 403)) {
+    // Signing in, asking who is signed in, or a caller's own token: the answer is the caller's to show.
+    return new ApiError(serverMessage || statusLine(res), { ...base, code: code || 'unauthorized', kind: 'auth' });
+  }
+  if (res.status === 401) {
+    // The session ended (or never began). The sign-in screen shows.
+    auth.markSignedOut();
+    setConnection({ state: 'unauthorized', error: auth.refusalMessage(), signIn: true });
+    return new ApiError(auth.refusalMessage(), { ...base, code: code || 'login_required', kind: 'auth' });
+  }
+  if (res.status === 403 && code === 'password_change_required') {
+    auth.markMustChange();
+    return new ApiError(serverMessage || 'Change your password first.', { ...base, code, kind: 'auth' });
+  }
+  if (res.status === 429 && code === 'auth_locked') {
     const wait = Number.parseInt(res.headers.get('Retry-After') || '', 10);
     const retryAfter = Number.isFinite(wait) && wait >= 0 ? wait : null;
-    const message = `After too many wrong API keys from this address, the server refuses it for ${retryAfter !== null ? `${retryAfter} s` : 'a while'}, even with the right key. Check the key in Settings › Connection, then try again.`;
+    const time = retryAfter !== null ? `${retryAfter} s` : 'a while';
+    const message = `After too many failed sign-ins from this address, the server refuses it for ${time}. Try again then.`;
     const retryInMs = retryAfter !== null ? retryAfter * 1000 : 0;
     setConnection({ state: 'locked', error: message, retryInMs, retryAt: retryInMs ? Date.now() + retryInMs : 0 });
     return new ApiError(message, { ...base, code: 'auth_locked', kind: 'locked', retryAfter });
@@ -203,35 +198,6 @@ async function errorFor(res, { sentKey = '', ownAuth = false } = {}) {
   return new ApiError(serverMessage || statusLine(res), { ...base, code });
 }
 
-/** Wait for `promise` or `ms`, whichever comes first (the timer is cleared either way). */
-function waitAtMost(promise, ms) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
-    promise.then(() => { clearTimeout(timer); resolve(); }, () => { clearTimeout(timer); resolve(); });
-  });
-}
-
-function beginProbe(key) {
-  let resolve;
-  const probe = { key, done: new Promise((r) => { resolve = r; }) };
-  keyProbe = probe;
-  return (confirmed) => {
-    if (confirmed) confirmedKey = key;
-    if (keyProbe === probe) keyProbe = null;
-    resolve();
-  };
-}
-
-/** An answer that passed the server's key check: anything but a 401, or the refusals made before it. */
-function confirms(status) {
-  return status < 400 || ![400, 401, 403, 429].includes(status);
-}
-
-function localRefusal() {
-  setConnection({ state: 'unauthorized', error: auth.refusalMessage() });
-  return new ApiError(auth.refusalMessage(), { status: 401, statusText: 'Unauthorized', code: 'unauthorized', kind: 'auth' });
-}
-
 function networkFailure(error, url) {
   const wasOffline = app.get().connection.state === 'offline';
   setConnection({ state: 'offline', error: "Can't reach the server." });
@@ -249,7 +215,7 @@ function networkFailure(error, url) {
  * @param {*} [options.json] sent as a JSON body with Content-Type: application/json
  * @param {BodyInit} [options.body] any other body (FormData, Blob, string)
  * @param {HeadersInit} [options.headers] a caller's own Authorization header is kept as is (its 401 never
- *   touches the app's key or connection state)
+ *   touches the app's sign-in or connection state)
  * @param {AbortSignal} [options.signal] aborts the request and, for a Response the caller reads itself
  *   (accept 'response', or 'auto' with a non-JSON body), the body download too
  * @param {number} [options.timeoutMs=0] 0 = no timeout; it covers the headers and the body read (for a
@@ -258,39 +224,19 @@ function networkFailure(error, url) {
  *   type, else the Response
  * @param {boolean} [options.history=false] adds X-History: true
  * @param {boolean} [options.keepalive=false]
+ * @param {boolean} [options.anonymous=false] leave the app's sign-in state as it is whatever the answer (signing
+ *   in, asking who is signed in)
  * @returns {Promise<*>} 204 resolves null
  * @throws {ApiError}
  */
 export async function request(path, {
   method = 'GET', json, body, headers = {}, signal, timeoutMs = 0,
-  accept = 'auto', history = false, keepalive = false,
+  accept = 'auto', history = false, keepalive = false, anonymous = false,
 } = {}) {
   const url = sameOrigin(path);
   const h = headerObject(headers);
   const ownAuth = h.has('Authorization');
   const exempt = isExempt(url.pathname);
-  let sentKey = '';
-  let release = null;
-  if (!ownAuth && auth.hasKey()) {
-    if (!exempt) {
-      // An auth-exempt path (/health, static files, signed Reader media) still goes out without the key when
-      // the key is refused, so a refused key never makes the health check look like an outage.
-      let waited = false;
-      for (;;) {
-        if (auth.isRefused() || !auth.isSendable(auth.getKey())) throw localRefusal();
-        const keyNow = auth.getKey();
-        if (keyNow === confirmedKey || waited) break;
-        if (!keyProbe || keyProbe.key !== keyNow) {
-          release = beginProbe(keyNow);
-          break;
-        }
-        await waitAtMost(keyProbe.done, PROBE_WAIT_MS);
-        waited = true;
-      }
-    }
-    for (const [name, value] of Object.entries(auth.authHeaders())) h.set(name, value);
-    if (h.has('Authorization')) sentKey = auth.getKey();
-  }
   let payload = body;
   if (json !== undefined) {
     payload = JSON.stringify(json);
@@ -333,14 +279,7 @@ export async function request(path, {
     });
   } catch (error) {
     cleanup();
-    if (release) release(false);
     throw cancelled(error) || networkFailure(error, url);
-  }
-  // Requests waiting on this one's key go once the answer is known: at once for a success, and for a refusal
-  // only after errorFor() has marked the key refused (so none of them sends it again).
-  if (release && res.ok) {
-    release(true);
-    release = null;
   }
 
   // A Response handed back to the caller keeps following the caller's signal while its body is read (the
@@ -348,12 +287,7 @@ export async function request(path, {
   let handedOver = false;
   try {
     if (!res.ok) {
-      const failure = await errorFor(res, { sentKey, ownAuth });
-      if (release) {
-        release(confirms(res.status));
-        release = null;
-      }
-      throw failure;
+      throw await errorFor(res, { ownAuth, anonymous });
     }
 
     const state = app.get().connection.state;
@@ -396,8 +330,7 @@ export const patch = (p, json, o) => request(p, { ...o, method: 'PATCH', json })
 export const del = (p, o) => request(p, { ...o, method: 'DELETE' });
 
 /**
- * Open a same-origin WebSocket: wss: on https pages, ws: otherwise. With a key set it first fetches a fresh
- * one-time ticket and adds ?ticket= (never the key). Without a key no ticket is requested.
+ * Open a same-origin WebSocket: wss: on https pages, ws: otherwise. The session cookie goes with the handshake.
  * @param {string} path e.g. '/v1/audio/speech/stream'
  * @param {URLSearchParams} [query] copied, not modified
  * @returns {Promise<WebSocket>}
@@ -407,10 +340,6 @@ export async function openSocket(path, query = new URLSearchParams()) {
   const params = new URLSearchParams(query);
   params.delete('api_key');
   params.delete('ticket');
-  if (auth.hasKey()) {
-    const ticket = await auth.wsTicket();
-    if (ticket) params.set('ticket', ticket);
-  }
   const search = params.toString();
   const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
   return new WebSocket(`${scheme}://${location.host}${url.pathname}${search ? `?${search}` : ''}`);
@@ -440,30 +369,14 @@ export function revokeAllMedia() {
 }
 
 /**
- * A URL an <audio> element or a link can use. Without a key, and for signed /v1/reader/media/ URLs, it is
- * the URL itself (revoke is a no-op). With a key the file is fetched with the key into an object URL;
- * revoke() releases it.
+ * A URL an <audio> element or a link can use: the URL itself, since the session cookie goes with it (revoke is a
+ * no-op). Same-origin only.
  * @param {string} url same-origin
  * @returns {Promise<{url: string, revoke: () => void}>}
  */
 export async function mediaUrl(url) {
-  const resolved = sameOrigin(url);
-  if (!auth.hasKey() || resolved.pathname.startsWith('/v1/reader/media/')) {
-    return { url: String(url), revoke() {} };
-  }
-  const blob = await request(url, { accept: 'blob' });
-  const objectUrl = URL.createObjectURL(blob);
-  trackObjectUrl(objectUrl);
-  let revoked = false;
-  return {
-    url: objectUrl,
-    revoke() {
-      if (revoked) return;
-      revoked = true;
-      liveObjectUrls.delete(objectUrl);
-      URL.revokeObjectURL(objectUrl);
-    },
-  };
+  sameOrigin(url);
+  return { url: String(url), revoke() {} };
 }
 
 /** Banner titles per situation (they replace today's message prefixes). */
@@ -485,8 +398,8 @@ export const BANNER_TITLES = Object.freeze({
  * @param {string|{title?: string, notFound?: string}} [context] a BANNER_TITLES key (or any title) for the
  *   banner title, and optionally the 404 message
  * @returns {{title: string, cause: string, message: string, detail: string, detailText: string,
- *   retryable: boolean, action: ''|'open-settings'|'retry'}} `cause` is the generic title ("API key
- *   needed"); `title` is the context's banner title when given, else the cause. `detailText` is what a
+ *   retryable: boolean, action: ''|'open-settings'|'retry'}} `cause` is the generic title ("Signed
+ *   out"); `title` is the context's banner title when given, else the cause. `detailText` is what a
  *   Details disclosure shows: the server's message and code, never its JSON envelope, and ''
  *   when it would only repeat `message`. `detail` stays the raw body, as before (views that parse it keep
  *   working; new code uses `detailText`).
@@ -506,11 +419,12 @@ export function explain(error, context = '') {
     return { title: '', cause: '', message: '', detail: '', detailText: '', retryable: false, action: '' };
   }
   if (e.kind === 'auth' || status === 401) {
-    cause = 'API key needed';
+    // The sign-in screen shows by itself; a view offers Settings › Account instead of a Retry that can't work.
+    cause = e.code === 'password_change_required' ? 'Change your password first' : 'Signed out';
     message = serverMessage || auth.refusalMessage();
     action = 'open-settings';
   } else if (e.kind === 'locked') {
-    cause = 'Too many wrong keys';
+    cause = 'Too many failed sign-ins';
     retryable = true;
     action = 'open-settings';
   } else if (e.kind === 'network') {
@@ -559,7 +473,7 @@ export function explain(error, context = '') {
 }
 
 const CLOSE_COPY = {
-  4001: 'The server refused the API key or ticket. Check Settings › Connection.',
+  4001: 'Sign in to continue.',
   1006: 'The connection to the server dropped.',
 };
 
@@ -569,10 +483,10 @@ const STREAM_NAMES = { live: 'The Live speech stream', transcribe: 'The live tra
  * Copy for a WebSocket close code.
  *
  * The server accepts a socket it refuses, then closes it at once with the code and reason
- * (src/middleware.py WS_*): 4001 a missing or wrong key or ticket, 1008 an Origin not
+ * (src/middleware.py WS_*): 4001 not signed in (or a wrong token or ticket), 4003 not allowed, 1008 an Origin not
  * allowed (or, on Transcribe, a sample rate), 4004 the feature turned off on the server. Such a socket fires
  * `open` first. A refusal the server still answers as HTTP in place of the handshake (an unknown Host, a rate
- * limit or key lockout) reaches the page as close code 1006 with no reason, exactly what an unreachable server
+ * limit or a sign-in lockout) reaches the page as close code 1006 with no reason, exactly what an unreachable server
  * gives. So a socket that never fired `open` and closes with 1006 (or no code) "didn't open"; it never
  * "dropped".
  * @param {number} code
@@ -589,14 +503,14 @@ export function explainClose(code, reason = '', endpoint = '', options = {}) {
     const what = STREAM_NAMES[endpoint] || 'The connection to the server';
     return { message: `${what} didn't open. Check that Open Speech is running and that this page comes from its own address.`, detail: r };
   }
-  if (code === 4001 && !auth.hasKey()) return { message: 'This server needs an API key. Enter it in Settings › Connection.', detail: r };
+  if (code === 4003) return { message: r ? `${r}.` : 'Not allowed.', detail: r };
   if (CLOSE_COPY[code]) return { message: CLOSE_COPY[code], detail: r };
   if (code === 1008 && /origin not allowed/i.test(r)) {
     return { message: "This page's address isn't allowed to connect. Open Open Speech from its own address, or set OS_WS_ALLOWED_ORIGINS.", detail: r };
   }
   // The handshake refusals the server makes before the route runs (src/middleware.py).
-  if (code === 1008 && /api key/i.test(r)) {
-    return { message: 'After too many wrong API keys from this address, the server refuses connections for a while, even with the right key. Check the key in Settings › Connection, then try again.', detail: r };
+  if (code === 1008 && /failed sign-ins/i.test(r)) {
+    return { message: 'After too many failed sign-ins from this address, the server refuses connections for a while. Try again later.', detail: r };
   }
   if (code === 1008 && /rate limit/i.test(r)) return { message: 'Too many requests right now. Try again shortly.', detail: r };
   if (endpoint === 'live') {
@@ -607,23 +521,24 @@ export function explainClose(code, reason = '', endpoint = '', options = {}) {
     if (code === 1008) return { message: "The microphone's sample rate wasn't accepted.", detail: r };
     if (code === 1003) return { message: 'Unsupported audio encoding.', detail: r };
     if (code === 1013) return { message: 'Too many live transcriptions at once. Try again shortly.', detail: r };
+    if (code === 4008) return { message: 'No audio reached the server for a while, so it ended the stream.', detail: r };
   }
   return { message: `Disconnected (code ${code}).`, detail: r };
 }
 
 /**
- * What helps after a WebSocket close, shared by Live, Transcribe and Talk: 'open-settings'
- * for a refused key or ticket (4001, or a key lockout's 1008), '' for a refusal a retry from this page can't change
- * (1008 for an Origin not allowed, 4004 for a feature turned off on the server), 'retry' for anything else (a
- * drop, a socket that didn't open, a busy server, a sample rate).
+ * What helps after a WebSocket close, shared by Live, Transcribe and Talk: '' for a refusal a retry from this page
+ * can't change (4001 signed out, where the sign-in screen takes over; 4003; 1008 for an Origin not allowed or a
+ * sign-in lockout; 4004 for a feature turned off on the server), 'retry' for anything else (a drop, a socket that
+ * didn't open, a busy server, a sample rate).
  * @param {number} code
  * @param {string} [reason]
  * @returns {'open-settings'|'retry'|''}
  */
 export function closeAction(code, reason = '') {
   const r = String(reason || '');
-  if (code === 4001 || (code === 1008 && /api key/i.test(r))) return 'open-settings';
-  if (code === 4004 || (code === 1008 && /origin not allowed/i.test(r))) return '';
+  if (code === 4001 || code === 4003 || code === 4004) return '';
+  if (code === 1008 && /origin not allowed|failed sign-ins/i.test(r)) return '';
   return 'retry';
 }
 
@@ -631,6 +546,4 @@ export function closeAction(code, reason = '') {
 export function __resetForTests() {
   liveObjectUrls = new Set();
   pagehideBound = false;
-  confirmedKey = '';
-  keyProbe = null;
 }

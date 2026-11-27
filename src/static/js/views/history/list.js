@@ -430,7 +430,7 @@ export function createHistoryList(root, ctx = {}) {
     const copy = errorCopy(state.error, "Couldn't load history");
     const actions = copy.auth ? [{ cmd: 'open-settings', label: 'Open Settings' }] : [{ cmd: 'retry', label: 'Retry' }];
     showBanner(el.banner, {
-      title: copy.auth ? 'API key needed' : "Couldn't load history", message: copy.message, detail: copy.detail, actions,
+      title: copy.auth ? 'Signed out' : "Couldn't load history", message: copy.message, detail: copy.detail, actions,
       dismiss: false, prefix: 'hi', role: state.errorByUser ? 'alert' : 'status',
     });
     loadErrorShown = true;

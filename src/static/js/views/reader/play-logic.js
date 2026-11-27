@@ -59,7 +59,7 @@ export function locate(index, parts) {
 
 /**
  * Polling and audio retries (RE-10): network errors, timeouts, 5xx, 408 and 429 are worth retrying; other
- * 4xx are final. A refused or locked-out API key is final too: retrying it would only count more failures.
+ * 4xx are final. A refused sign-in or a lockout is final too: retrying would only count more failures.
  */
 export function isRetryable(error) {
   if (!error) return true;

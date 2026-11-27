@@ -5,8 +5,8 @@
  * - start() runs inside the click: it makes the AudioContext the answers play on and resumes it, opens the
  *   microphone (core/mic.js, owner 'talk', the browser's echo cancellation on) so its context is made inside the
  *   gesture too, and claims a 'live' audio session (core/audio.js; another player starting stops Talk). Then it
- *   makes the voice model ready (models.ensureReady) and opens the socket with api.openSocket (a fresh ticket
- *   when OS_API_KEY is set). No subprotocol, so the session is GA.
+ *   makes the voice model ready (models.ensureReady) and opens the socket with api.openSocket (the session cookie
+ *   signs it in). No subprotocol, so the session is GA.
  * - session.created -> one session.update with the choices (lib sessionUpdate); session.updated -> ready. A
  *   refused update before that stops Talk with the server's reason; later, it reports the reason and keeps what
  *   the server last accepted. A session with no turn detection (the server couldn't load its VAD) turns the
@@ -28,12 +28,15 @@
  *   conversation started over." (the server keeps a conversation per connection). Closes a retry can't fix
  *   (a refused key, Realtime turned off, too many sessions, a first socket that never opened) stop Talk.
  * - Interrupt by talking off: once your turn is committed (input_audio_buffer.committed), a typed question is sent
- *   or an answer starts, the microphone's audio is dropped, not sent (`micHeld`; the microphone stays open), through
- *   the thinking, the phrases and the whole spoken answer. It is sent again once the answer is done and its sound
+ *   or an answer starts, the microphone's audio is dropped, not sent (`micHeld`; the microphone stays open and the
+ *   status chip says "Mic paused"), through the thinking, the phrases and the whole spoken answer. It is sent again
+ *   once the answer is done and its sound
  *   has played, plus HOLD_TAIL_MS; at once after Stop reply, a refused question, an answer that failed with nothing
  *   left to play, Interrupt turned on, or a new connection. A turn being spoken as it starts ends with silence.
  * - Pause (the mini-player, the lock screen, the microphone of another view) suspends the AudioContext, so the
- *   answer's sound waits; Resume (a click) brings it back. Talk's own microphone opening never pauses it.
+ *   answer's sound waits and no microphone audio is sent ("Mic paused"); Resume (a click) brings it back. Talk's own
+ *   microphone opening never pauses it. The Microphone toggle off (setMic) releases the capture: the device's
+ *   microphone indicator goes off.
  * - Stop, another player, leaving the page: the socket closes, the microphone and the AudioContext are released,
  *   every timer and listener goes.
  * - Delete chat: while a conversation runs it is newConversation(); while Talk is stopped clearLog()
@@ -199,7 +202,17 @@ export function createTalkEngine({
     return s ? stateOf(s) : idleState();
   }
 
+  /** The status chip says "Mic paused" while the open microphone's audio is dropped: held while it answers, or paused. */
+  function syncMicPaused(sess) {
+    if (!sess.mic || typeof sess.mic.setPaused !== 'function') return;
+    const paused = !!(sess.held || sess.paused);
+    if (paused === sess.micPaused) return;
+    sess.micPaused = paused;
+    try { sess.mic.setPaused(paused); } catch (error) { logError(error); }
+  }
+
   function publish() {
+    if (s && !s.released) syncMicPaused(s);
     const state = getState();
     if (s && s.handle) {
       const player = `${state.phase}|${state.paused}|${state.reply}|${state.mic}|${state.refusal}`;
@@ -265,7 +278,7 @@ export function createTalkEngine({
       choices: choices(), accepted: null, ctx, ws: null, opened: false, created: false, configured: false,
       everConfigured: false, phase: 'preparing', attempts: 0, retryTimer: null, reconnected: false,
       updates: [], updateSeq: 0, vadUnavailable: false, keepalive: null, lastSentAt: clock(),
-      micState: 'off', mic: null, micWanted: false, micOpening: 0, micOff: null, micToken: 0, resampler: null,
+      micState: 'off', mic: null, micPaused: false, micWanted: false, micOpening: 0, micOff: null, micToken: 0, resampler: null,
       pending: [], pendingLen: 0, micProblem: null, held: false, holdTimer: null,
       handle: null, paused: false, ourSuspend: false, ctxRan: false, refusal: '', fatal: null,
       reply: null, cancelled: new Set(), aiEntries: new Map(), responseErrors: new Set(),
@@ -884,6 +897,7 @@ export function createTalkEngine({
         return;
       }
       sess.mic = m;
+      sess.micPaused = false;
       sess.resampler = createResampler(m.sampleRate, AUDIO_RATE);
       sess.micOff = m.onFrame((frame) => onFrame(sess, frame));
       sess.micState = 'on';
@@ -943,7 +957,8 @@ export function createTalkEngine({
 
   function onFrame(sess, frame) {
     if (!current(sess) || !sess.resampler) return;
-    if (!sess.configured || !sess.ws || sess.ws.readyState !== OPEN || sess.vadUnavailable || sess.held) {
+    // Nothing is heard while paused: a paused conversation sends no microphone audio.
+    if (!sess.configured || !sess.ws || sess.ws.readyState !== OPEN || sess.vadUnavailable || sess.held || sess.paused) {
       sess.pending = [];
       sess.pendingLen = 0;
       return;
@@ -1048,6 +1063,11 @@ export function createTalkEngine({
 
   function pause(sess) {
     if (sess.paused) return;
+    if (sess.hearing && sess.configured) {
+      // As hold() does: a turn being spoken ends with silence, so the server's voice detection isn't left mid-speech.
+      send(sess, appendEvent(new Float32Array(Math.round((AUDIO_RATE * END_TURN_SILENCE_MS) / 1000))));
+      sess.hearing = false;
+    }
     sess.paused = true;
     setCtx(sess, true);
     publish();

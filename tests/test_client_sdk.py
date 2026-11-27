@@ -821,7 +821,11 @@ async def test_async_stream_transcribe_failed_first_connection_leaves_the_source
 # The server accepts a refused /v1/audio/stream socket
 # and closes it at once with 4001 (API key), 1008 (Origin) or 4004 (turned off), where it used to fail the handshake.
 # The client reports that close code and reason as StreamRefusedError, and does not reconnect: a retry cannot fix it.
-_REFUSALS = [(4001, "Invalid or missing API key"), (1008, "Origin not allowed"), (4004, "Live TTS is disabled")]
+_REFUSALS = [
+    (4001, "Sign in to continue"), (1008, "Origin not allowed"), (4004, "Live TTS is disabled"),
+    (1009, "Audio frame too large"),  # a frame of more than 10 s: the same frame would be refused again
+    (4008, "Stream idle timeout"),  # the source sent nothing for the idle timeout
+]
 
 
 def _refused_close(code: int, reason: str) -> ConnectionClosedError:
@@ -1370,7 +1374,7 @@ console.log(JSON.stringify({
 
 def test_js_websocket_helpers_report_a_refused_ticket(tmp_path):
     result = _run_client_js(tmp_path, r"""
-globalThis.fetch = async () => new Response("Invalid or missing API key", { status: 401 });
+globalThis.fetch = async () => new Response("Sign in to continue", { status: 401 });
 const client = new OpenSpeechClient({ baseUrl: "http://speech.test", apiKey: "wrong" });
 const errors = {};
 try { await client.realtimeSession().ready; } catch (error) { errors.realtime = error.message; }
@@ -1470,7 +1474,7 @@ def test_js_stream_transcribe_does_not_retry_a_refused_ticket(tmp_path):
     # failed-auth limit (OS_AUTH_FAILURE_LIMIT); only network and server errors are retried.
     result = _run_client_js(tmp_path, r"""
 let requests = 0;
-globalThis.fetch = async () => { requests++; return new Response("Invalid or missing API key", { status: 401 }); };
+globalThis.fetch = async () => { requests++; return new Response("Sign in to continue", { status: 401 }); };
 const client = new OpenSpeechClient({ baseUrl: "http://speech.test", apiKey: "wrong" });
 let refused = null;
 try { for await (const _event of client.streamTranscribe({}, 2)) { /* none */ } } catch (error) { refused = error.message; }
@@ -1599,3 +1603,122 @@ console.log(JSON.stringify({ allocated_mb: allocated, refused }));
     with pytest.raises(pytest.fail.Exception) as failed:
         run(_ALLOCATE_400_MB + "allocate();\nconsole.log(JSON.stringify({ allocated_mb: allocated }));\n")
     assert "memory cap" in str(failed.value)
+
+
+_SERVER_ENDED = [
+    {"type": "session.begin"},
+    {"type": "error", "message": "Nothing was received for 120 s (OS_STREAM_IDLE_TIMEOUT_S)"},
+    {"type": "session.end", "reason": "idle_timeout"},
+]
+
+
+class _ServerEndedSyncStream(_FakeSyncStream):
+    """The server's own end of a stream, as it sends it: error, session.end, then the close with its code."""
+
+    def __init__(self, code: int, reason: str):
+        super().__init__()
+        self.script = [json.dumps(event) for event in _SERVER_ENDED]
+        self.refusal = (code, reason)
+
+    def send(self, data):
+        self.sent.append(data)
+
+    def recv(self, timeout=None):
+        if self.script:
+            return self.script.pop(0)
+        raise _refused_close(*self.refusal)
+
+
+class _ServerEndedAsyncStream(_FakeAsyncStream):
+    def __init__(self, code: int, reason: str):
+        super().__init__()
+        self.script = [json.dumps(event) for event in _SERVER_ENDED]
+        self.refusal = (code, reason)
+
+    async def send(self, data):
+        self.sent.append(data)
+
+    async def __anext__(self):
+        await asyncio.sleep(0)
+        if self.script:
+            return self.script.pop(0)
+        raise _refused_close(*self.refusal)
+
+
+def _endless_audio():
+    while True:
+        time.sleep(0.01)
+        yield b"\x00\x00" * 160
+
+
+@pytest.mark.parametrize(("code", "reason"), [(4008, "Stream idle timeout"), (1009, "Audio frame too large")])
+def test_a_stream_the_server_ends_itself_raises_its_close_code(monkeypatch, code, reason):
+    from src.client import StreamRefusedError
+
+    record = _patch_sync_connect(monkeypatch, *[_ServerEndedSyncStream(code, reason) for _ in range(3)])
+    with pytest.raises(StreamRefusedError) as caught:
+        list(OpenSpeechClient("http://x").stream_transcribe(_endless_audio(), reconnect_attempts=2))
+    assert record.calls == 1 and caught.value.code == code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("code", "reason"), [(4008, "Stream idle timeout"), (1009, "Audio frame too large")])
+async def test_an_async_stream_the_server_ends_itself_raises_its_close_code(monkeypatch, code, reason):
+    from src.client import StreamRefusedError
+
+    async def audio():
+        while True:
+            await asyncio.sleep(0.01)
+            yield b"\x00\x00" * 160
+
+    record = _patch_async_connect(monkeypatch, *[_ServerEndedAsyncStream(code, reason) for _ in range(3)])
+    with pytest.raises(StreamRefusedError) as caught:
+        async for _event in OpenSpeechClient("http://x").async_stream_transcribe(audio(), reconnect_attempts=2):
+            pass
+    assert record.calls == 1 and caught.value.code == code
+
+
+def test_a_refused_realtime_session_raises_its_close_code_on_the_next_send():
+    from src.client import StreamRefusedError
+
+    ws = MagicMock()
+    ws.recv.side_effect = _refused_close(4001, "Sign in to continue")
+    ws.send.side_effect = _refused_close(4001, "Sign in to continue")
+
+    with patch("websockets.sync.client.connect", return_value=ws):
+        session = OpenSpeechClient("http://x").realtime_session()
+        with pytest.raises(StreamRefusedError) as caught:
+            session.send_audio(b"\x00\x01")
+        session.close()
+
+    assert (caught.value.code, caught.value.reason) == (4001, "Sign in to continue")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_async_realtime_session_raises_its_close_code_on_the_next_send():
+    from src.client import StreamRefusedError
+
+    class RefusedWS:
+        async def send(self, data):
+            raise _refused_close(4001, "Sign in to continue")
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise _refused_close(4001, "Sign in to continue")
+
+        async def close(self):
+            return None
+
+    async def fake_connect(*args, **kwargs):
+        return RefusedWS()
+
+    with patch("websockets.connect", side_effect=fake_connect):
+        session = await OpenSpeechClient("http://x").async_realtime_session()
+        await asyncio.sleep(0.01)
+        with pytest.raises(StreamRefusedError) as caught:
+            await session.commit()
+        await session.close()
+
+    assert caught.value.code == 4001

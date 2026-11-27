@@ -269,30 +269,21 @@ describe('Live controls: status and the Now line', () => {
     env.live.stop();
     await settle(env);
 
-    // A refused ticket points to Settings › Connection; Dismiss hides the banner.
+    // Signed out (4001): the sign-in screen takes over, so no action; Dismiss hides the banner.
     env.click($('spl-start'));
     await settle(env);
-    server(env.sockets[2]).close(4001, 'Invalid or missing API key');
+    server(env.sockets[2]).close(4001, 'Sign in to continue');
     await settle(env);
-    assert.equal($('spl-error-action').hidden, false, 'a refused key gets the one action Start cannot do');
-    assert.equal($('spl-error-actions').hidden, false);
-    assert.equal($('spl-error-action-label').textContent, 'Open Settings');
+    assert.equal($('spl-error').hidden, false);
+    assert.equal($('spl-error-action').hidden, true, 'nothing here can sign in');
     env.click($('spl-error-dismiss'));
-    assert.equal($('spl-error').hidden, true);
-    env.click($('spl-start'));
-    await settle(env);
-    server(env.sockets[3]).close(4001, 'Invalid or missing API key');
-    await settle(env);
-    env.click($('spl-error-action'));
-    await settle(env);
-    assert.equal(env.app.get().route.view, 'settings');
     assert.equal($('spl-error').hidden, true);
 
     // Live turned off on the server: no action that could not help.
     env.app.set({ route: { view: 'speak', sub: 'live', id: '', path: 'speak/live', shot: '' } });
     env.click($('spl-start'));
     await settle(env);
-    server(env.sockets[4]).close(4004, 'Live TTS is disabled');
+    server(env.sockets[3]).close(4004, 'Live TTS is disabled');
     await settle(env);
     assert.equal($('spl-error-msg').textContent, 'Live speech is turned off on this server (TTS_ENABLED or TTS_LIVE_ENABLED).');
     assert.equal($('spl-error-action').hidden, true);

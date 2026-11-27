@@ -20,20 +20,14 @@ const twoConversations = () => studioServer({
 const turnTexts = () => [...t.$('st-turns').querySelectorAll('.st-turn')].map((li) => [li.querySelector('.st-turn__speaker').textContent, li.querySelector('.st-turn__text').textContent]);
 
 describe('pure helpers', () => {
-  it('[REV-29] planReorder re-adds the tail from the first moved position, in its new order, and deletes the old tail', async () => {
-    const { planReorder } = await load('views/studio/conversations.js');
-    const turns = ['a', 'b', 'c', 'd'].map((id) => ({ id, speaker: id.toUpperCase(), text: `${id} text`, profile_id: id === 'b' ? 'p1' : null, effects: [] }));
-    const up = planReorder(turns, 2, 1);
-    assert.equal(up.k, 1);
-    assert.deepEqual(up.order.map((x) => x.id), ['a', 'c', 'b', 'd']);
-    assert.deepEqual(up.readd.map((x) => x.text), ['c text', 'b text', 'd text']);
-    assert.deepEqual(up.readd[1], { speaker: 'B', text: 'b text', profile_id: 'p1', effects: null });
-    assert.deepEqual(up.deleteIds, ['b', 'c', 'd']);
-    const down = planReorder(turns, 0, 1);
-    assert.deepEqual(down.readd.map((x) => x.text), ['b text', 'a text', 'c text', 'd text']);
-    assert.deepEqual(down.deleteIds, ['a', 'b', 'c', 'd']);
-    assert.equal(planReorder(turns, 0, 0).k, -1, 'no move');
-    assert.equal(planReorder(turns, 3, 4).k, -1, 'past the end');
+  it('[REV-29] canMove allows a move to another place inside the script only', async () => {
+    const { canMove } = await load('views/studio/conversations.js');
+    const turns = ['a', 'b', 'c', 'd'].map((id) => ({ id }));
+    assert.equal(canMove(turns, 2, 1), true);
+    assert.equal(canMove(turns, 0, 1), true);
+    assert.equal(canMove(turns, 0, 0), false, 'no move');
+    assert.equal(canMove(turns, 3, 4), false, 'past the end');
+    assert.equal(canMove(turns, 0, -1), false, 'before the start');
   });
 
   it('[ST-06] the render format comes from its path; renderDurationS adds the turns and the pauses between them', async () => {
@@ -49,18 +43,38 @@ describe('pure helpers', () => {
 });
 
 describe('the conversation list', () => {
-  it('[ST-01] loads GET /api/conversations?limit=100&offset=0 and shows one link per conversation, by name', async () => {
+  it('[ST-01] loads GET /api/conversations?limit=200&offset=0 and shows one link per conversation, by name', async () => {
     const server = twoConversations();
     server.state.convs.get('conv-2').name = '';
     t = await studioEnv({ server });
     const [call] = t.calls('GET /api/conversations');
-    assert.equal(call.query.get('limit'), '100');
+    assert.equal(call.query.get('limit'), '200');
     assert.equal(call.query.get('offset'), '0');
     const links = [...t.$('st-list').querySelectorAll('a.row__main')];
     assert.deepEqual(links.map((a) => a.querySelector('.row__title').textContent), ['Untitled conversation', 'The Mad Tea-Party']);
     assert.deepEqual(links.map((a) => a.getAttribute('href')), ['#studio/conversations/conv-2', '#studio/conversations/conv-1']);
     assert.match(links[1].querySelector('.row__meta').textContent, /^Rendered WAV · Edited /);
     assert.equal(t.$('st-list').getAttribute('aria-busy'), 'false');
+  });
+
+  it('a list longer than a page loads page by page; past 1000 it says how many of how many it shows', async () => {
+    const many = (n) => Array.from({ length: n }, (_, i) => ({ id: `c${i}`, name: `Conversation ${i}`, updated_at: new Date(Date.UTC(2026, 0, 1, 0, 0, n - i)).toISOString(), turns: [] }));
+    const paged = (all) => (req) => {
+      const limit = Number(req.query.get('limit'));
+      const offset = Number(req.query.get('offset'));
+      return json(200, { items: all.slice(offset, offset + limit), total: all.length, limit, offset });
+    };
+    let all = many(450);
+    t = await studioEnv({ server: studioServer({ conversations: [] }), routes: { 'GET /api/conversations': (req) => paged(all)(req) } });
+    assert.deepEqual(t.calls('GET /api/conversations').map((c) => c.query.get('offset')), ['0', '200', '400']);
+    assert.equal(t.$('st-list').querySelectorAll('a.row__main').length, 450, 'every conversation the server keeps');
+    assert.equal(t.$('st-list').querySelector('.st-list-partial'), null);
+    t.env.restore();
+    all = many(1250);
+    t = await studioEnv({ server: studioServer({ conversations: [] }), routes: { 'GET /api/conversations': (req) => paged(all)(req) } });
+    assert.equal(t.calls('GET /api/conversations').length, 5, 'pages of 200 up to 1000');
+    assert.equal(t.$('st-list').querySelectorAll('a.row__main').length, 1000);
+    assert.equal(t.$('st-list').querySelector('.st-list-partial').textContent, 'Showing the newest 1000 of 1250 conversations.');
   });
 
   it('[BUG-16] an empty list says "No conversations yet" and offers New conversation; there is no Load or Delete for a selection', async () => {
@@ -288,7 +302,7 @@ describe('new conversations and turns', () => {
 });
 
 describe('reordering', () => {
-  it('[REV-29] Move up re-adds the moved tail first, then deletes the old tail, reloads and keeps focus on the moved turn', async () => {
+  it('[REV-29] Move up is one request with the new position; the script reloads and focus stays on the moved turn', async () => {
     const server = twoConversations();
     t = await studioEnv({ server, path: 'studio/conversations/conv-1' });
     t.env.fetch.reset();
@@ -296,15 +310,8 @@ describe('reordering', () => {
     assert.equal(up.getAttribute('aria-label'), 'Move turn 3 up');
     up.focus();
     await t.click(up);
-    const writes = t.env.fetch.calls.filter((c) => c.method !== 'GET').map((c) => `${c.method} ${c.path}${c.json ? ` ${c.json.speaker}` : ''}`);
-    assert.deepEqual(writes, [
-      'POST /api/conversations/conv-1/turns March Hare',
-      'POST /api/conversations/conv-1/turns Alice',
-      'DELETE /api/conversations/conv-1/turns/t-b',
-      'DELETE /api/conversations/conv-1/turns/t-c',
-    ], 'add first, then delete: an interruption can duplicate a turn but never lose one');
-    const readded = t.calls('POST /api/conversations/:id/turns')[1].json;
-    assert.deepEqual(readded, { speaker: 'Alice', text: 'You should learn not to make personal remarks.\nIt’s very rude.', profile_id: 'p2', effects: null });
+    const writes = t.env.fetch.calls.filter((c) => c.method !== 'GET').map((c) => `${c.method} ${c.path} ${JSON.stringify(c.json)}`);
+    assert.deepEqual(writes, ['POST /api/conversations/conv-1/turns/t-c/move {"position":1}'], 'one request, whatever the script\u2019s length');
     assert.deepEqual(turnTexts().map((x) => x[0]), ['Hatter', 'March Hare', 'Alice']);
     sameNode(document.activeElement, t.$('st-turn-1-up'), 'focus follows the moved turn');
   });
@@ -316,18 +323,16 @@ describe('reordering', () => {
     assert.equal(t.$('st-turn-0-down').disabled, false);
   });
 
-  it('[REV-29] an interrupted reorder reloads the script and warns that turns may appear twice; no text is lost', async () => {
+  it('[REV-29] a move the server refuses reloads the script as the server keeps it, every turn once', async () => {
     const server = twoConversations();
-    t = await studioEnv({ server, path: 'studio/conversations/conv-1', routes: { 'DELETE /api/conversations/:id/turns/:tid': () => server.envelope(500, 'database is locked') } });
+    t = await studioEnv({ server, path: 'studio/conversations/conv-1', routes: { 'POST /api/conversations/:id/turns/:tid/move': () => server.envelope(500, 'database is locked') } });
     await t.click(t.$('st-turn-0-down'));
     const banner = t.$('st-editor-banner');
     assert.equal(banner.hidden, false);
-    assert.equal(banner.querySelector('.banner__title').textContent, 'Reordering was interrupted');
-    assert.equal(banner.querySelector('.banner__msg').textContent, 'Some turns may appear twice; check the script.');
+    assert.equal(banner.querySelector('.banner__title').textContent, "Couldn't move the turn");
+    assert.equal(banner.querySelector('.banner__msg').textContent, 'The script shows the order the server keeps.');
     assert.equal(banner.querySelector('.banner').getAttribute('role'), 'alert');
-    const speakers = turnTexts().map((x) => x[0]);
-    for (const name of ['Hatter', 'Alice', 'March Hare']) assert.ok(speakers.includes(name), `${name} is still in the script`);
-    assert.equal(speakers.length, 6, 'the re-added tail landed after the old one');
+    assert.deepEqual(turnTexts().map((x) => x[0]), ['Hatter', 'Alice', 'March Hare'], 'nothing moved, nothing doubled');
   });
 });
 
@@ -396,41 +401,6 @@ describe('render and downloads', () => {
     assert.equal(t.$('st-play').getAttribute('aria-label'), 'Pause render');
   });
 
-  it('[ST-05] the newest Play press wins: a slow render that lands after the listener opened another conversation and played it is dropped; a second press while it loads downloads it once', async () => {
-    const server = studioServer({ conversations: [
-      teaParty({ updated_at: '2026-10-20T10:00:00Z' }),
-      { id: 'conv-b', name: 'Short scene', updated_at: '2026-10-21T10:00:00Z', render_output_path: '/data/conversations/conv-b/render.wav', turns: [{ speaker: 'A', text: 'x', duration_ms: 1000 }] },
-    ] });
-    const audioRoute = server.routes['GET /api/conversations/:id/audio'];
-    t = await studioEnv({
-      server, path: 'studio/conversations/conv-1', seed: { 'open-speech-api-key': 'k-1' },
-      routes: { 'GET /api/conversations/:id/audio': (req) => delay(req.params.id === 'conv-1' ? 2000 : 100, () => audioRoute(req)) },
-    });
-    t.env.click(t.$('st-play'));
-    await t.settle(50);
-    await t.go('studio/conversations/conv-b');
-    t.env.click(t.$('st-play'));
-    await t.settle(300);
-    assert.equal(t.app.get().player.id, 'studio:conv-b');
-    await t.settle(2000);
-    await t.settle();
-    assert.equal(t.app.get().player.id, 'studio:conv-b', 'the render of the conversation left behind never takes the player back');
-    assert.equal(t.app.get().player.playing, true);
-    assert.equal(t.toasts().length, 0);
-
-    await t.go('studio/conversations/conv-1');
-    t.env.fetch.reset();
-    t.env.click(t.$('st-play'));
-    await t.settle(50);
-    t.env.click(t.$('st-play'));
-    await t.settle(2100);
-    await t.settle();
-    assert.equal(t.calls('GET /api/conversations/:id/audio').length, 1, 'one download for two presses');
-    assert.equal(t.app.get().player.id, 'studio:conv-1');
-    assert.equal(t.app.get().player.playing, true);
-    assert.equal(t.$('st-play').getAttribute('aria-label'), 'Pause render');
-  });
-
   it('[ST-09] a conversation deleted while its render still downloads never plays, and its failed download says nothing', async () => {
     const server = twoConversations();
     const audioRoute = server.routes['GET /api/conversations/:id/audio'];
@@ -455,7 +425,7 @@ describe('render and downloads', () => {
     assert.equal(t.$('st-download').textContent.trim(), 'Download WAV');
     await t.click(t.$('st-download'));
     assert.equal(t.calls('POST /api/conversations/:id/render').length, 0);
-    assert.deepEqual(downloads.map((d) => [d.href, d.download]), [['/api/conversations/conv-1/audio', 'conversation-conv-1.wav']]);
+    assert.deepEqual(downloads.map((d) => [d.href, d.download]), [['/api/conversations/conv-1/audio?format=wav', 'conversation-conv-1.wav']]);
   });
 
   it('[ST-06] with MP3 chosen, Download renders MP3 first and then saves conversation-<id>.mp3', async () => {
@@ -472,16 +442,13 @@ describe('render and downloads', () => {
     assert.deepEqual(downloads.map((d) => d.download), ['conversation-conv-1.mp3']);
   });
 
-  it('[ST-06] with an API key the download is fetched with the key and saved from a blob (the link alone could not send it)', async () => {
-    t = await studioEnv({ server: twoConversations(), path: 'studio/conversations/conv-1', seed: { 'open-speech-api-key': 'k-123' } });
+  it('[ST-06] the download is a plain link the session cookie goes with', async () => {
+    t = await studioEnv({ server: twoConversations(), path: 'studio/conversations/conv-1' });
     const downloads = captureDownloads(t.env);
     await t.click(t.$('st-download'));
-    const audio = t.calls('GET /api/conversations/:id/audio').at(-1);
-    assert.equal(audio.headers.authorization, 'Bearer k-123');
     assert.equal(downloads.length, 1);
-    assert.match(downloads[0].href, /^blob:/);
+    assert.match(downloads[0].href, /^\/api\/conversations\/conv-1\/audio/);
     assert.equal(downloads[0].download, 'conversation-conv-1.wav');
-    assert.ok(!downloads[0].href.includes('k-123'));
   });
 
   it('[ST-07] Download stays disabled until a render exists, and again after a turn changes', async () => {
@@ -643,7 +610,7 @@ describe('the view', () => {
   });
 });
 
-/* ───────────── repair pass: work that ends while the user is elsewhere (review of Studio) ───────────── */
+/* ───────────── work that ends while the user is elsewhere ───────────── */
 
 /** The action button of the toast whose message matches. */
 const toastAction = (pattern) => {
@@ -685,8 +652,8 @@ describe('locks belong to one conversation', () => {
 
   it('[REV-29] a reorder that ends while another conversation is open leaves that one editable, its focus and announcements alone', async () => {
     const server = twoConversations();
-    const del = server.routes['DELETE /api/conversations/:id/turns/:tid'];
-    t = await studioEnv({ server, path: 'studio/conversations/conv-1', routes: { 'DELETE /api/conversations/:id/turns/:tid': (req) => delay(1000, () => del(req)) } });
+    const move = server.routes['POST /api/conversations/:id/turns/:tid/move'];
+    t = await studioEnv({ server, path: 'studio/conversations/conv-1', routes: { 'POST /api/conversations/:id/turns/:tid/move': (req) => delay(1000, () => move(req)) } });
     t.env.click(t.$('st-turn-0-down'));
     await t.settle();
     assert.equal(t.$('st-add').getAttribute('aria-disabled'), 'true', 'the script being reordered is locked');
@@ -709,8 +676,8 @@ describe('locks belong to one conversation', () => {
 
   it('[BUG-03] while a turn moves, Delete turn… and Delete conversation… are disabled with the reason, like Add, Move and Render', async () => {
     const server = twoConversations();
-    const del = server.routes['DELETE /api/conversations/:id/turns/:tid'];
-    t = await studioEnv({ server, path: 'studio/conversations/conv-1', routes: { 'DELETE /api/conversations/:id/turns/:tid': (req) => delay(1000, () => del(req)) } });
+    const move = server.routes['POST /api/conversations/:id/turns/:tid/move'];
+    t = await studioEnv({ server, path: 'studio/conversations/conv-1', routes: { 'POST /api/conversations/:id/turns/:tid/move': (req) => delay(1000, () => move(req)) } });
     t.env.click(t.$('st-turn-1-down'));
     await t.settle();
     for (const button of [t.$('st-turn-0-more'), t.$('st-conv-more')]) {
@@ -791,11 +758,11 @@ describe('work that ends while its script is not on screen', () => {
     assert.equal(t.$('st-render-banner').hidden, true, 'told once: it does not come back after it was seen');
   });
 
-  it('[ST-05] an API-key refusal on Render says "API key needed" with Open Settings', async () => {
+  it('[ST-05] an API-key refusal on Render says "Signed out" with Open Settings', async () => {
     t = await studioEnv({ server: twoConversations(), path: 'studio/conversations/conv-1', routes: { 'POST /api/conversations/:id/render': () => json(401, { error: { message: 'Invalid API key' } }) } });
     await t.click(t.$('st-render'));
     const banner = t.$('st-render-banner');
-    assert.equal(banner.querySelector('.banner__title').textContent, 'API key needed');
+    assert.equal(banner.querySelector('.banner__title').textContent, 'Signed out');
     const open = [...banner.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Open Settings');
     assert.ok(open, 'Open Settings is offered');
     assert.equal(open.getAttribute('data-action'), 'open-settings', 'run by the view’s own action map, like any other button');
@@ -955,7 +922,7 @@ describe('Details, banners, menus in cards and a clip’s length', () => {
   });
 });
 
-describe('repair pass: presets, focus, playback and the shortcut', () => {
+describe('presets, focus, playback and the shortcut', () => {
   it('[ST-10] presets that did not load are said under the Preset select, with Retry; turns never look as if they had no preset', async () => {
     const server = twoConversations();
     let fail = true;
@@ -1017,21 +984,14 @@ describe('repair pass: presets, focus, playback and the shortcut', () => {
     assert.equal(miniPlayerState(t.app.get()).visible, true, 'the mini-player takes over elsewhere');
   });
 
-  it('[ST-05][REV-20] with an API key and the iPhone rule (play only inside a gesture), Play render plays: prime() runs inside the click', async () => {
-    const server = twoConversations();
-    const audioRoute = server.routes['GET /api/conversations/:id/audio'];
-    t = await studioEnv({
-      server, path: 'studio/conversations/conv-1', playPolicy: 'gesture', seed: { 'open-speech-api-key': 'k-1' },
-      routes: { 'GET /api/conversations/:id/audio': (req) => delay(300, () => audioRoute(req)) },
-    });
+  it('[ST-05][REV-20] with the iPhone rule (play only inside a gesture), Play render plays: prime() runs inside the click', async () => {
+    t = await studioEnv({ server: twoConversations(), path: 'studio/conversations/conv-1', playPolicy: 'gesture' });
     t.env.click(t.$('st-play'));
     await t.settle(400);
     await t.settle();
     const player = t.app.get().player;
     assert.equal(player.id, 'studio:conv-1');
-    assert.equal(player.playing, true, `plays after the keyed fetch (${player.statusText})`);
-    assert.equal(t.calls('GET /api/conversations/:id/audio').at(-1).headers.authorization, 'Bearer k-1');
-    assert.match(document.getElementById('app-audio').src, /^blob:/, 'the key never goes in the media URL');
+    assert.equal(player.playing, true, `plays (${player.statusText})`);
   });
 
   it('[ST-03] the turn text advertises the shortcut this platform has: Control+Enter, or Meta+Enter on Apple', async () => {

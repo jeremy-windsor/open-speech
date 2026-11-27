@@ -133,7 +133,7 @@ def test_stt_no_header_no_history(tmp_path):
     client = TestClient(app)
     with patch.object(main_module, "backend_router", _mock_stt()):
         files = {"file": ("sample.wav", _wav_bytes(), "audio/wav")}
-        resp = client.post("/v1/audio/transcriptions", files=files, data={"model": "mock", "response_format": "json"})
+        resp = client.post("/v1/audio/transcriptions", files=files, data={"model": "Systran/faster-whisper-tiny", "response_format": "json"})
         assert resp.status_code == 200
 
     listing = client.get("/api/history")
@@ -147,7 +147,7 @@ def test_stt_header_true_logs_history(tmp_path):
     client = TestClient(app)
     with patch.object(main_module, "backend_router", _mock_stt()):
         files = {"file": ("sample.wav", _wav_bytes(), "audio/wav")}
-        resp = client.post("/v1/audio/transcriptions", files=files, data={"model": "mock", "response_format": "json"}, headers={"X-History": "true"})
+        resp = client.post("/v1/audio/transcriptions", files=files, data={"model": "Systran/faster-whisper-tiny", "response_format": "json"}, headers={"X-History": "true"})
         assert resp.status_code == 200
 
     listing = client.get("/api/history")
@@ -162,7 +162,7 @@ def test_stt_header_false_no_history(tmp_path):
     client = TestClient(app)
     with patch.object(main_module, "backend_router", _mock_stt()):
         files = {"file": ("sample.wav", _wav_bytes(), "audio/wav")}
-        resp = client.post("/v1/audio/transcriptions", files=files, data={"model": "mock", "response_format": "json"}, headers={"X-History": "false"})
+        resp = client.post("/v1/audio/transcriptions", files=files, data={"model": "Systran/faster-whisper-tiny", "response_format": "json"}, headers={"X-History": "false"})
         assert resp.status_code == 200
 
     listing = client.get("/api/history")
@@ -181,7 +181,7 @@ def test_history_disabled_ignores_header(tmp_path):
     with patch.object(main_module, "tts_router", _mock_tts()), patch.object(main_module, "backend_router", _mock_stt()):
         client.post("/v1/audio/speech", json=TTS_PAYLOAD, headers={"X-History": "true"})
         files = {"file": ("sample.wav", _wav_bytes(), "audio/wav")}
-        client.post("/v1/audio/transcriptions", files=files, data={"model": "mock", "response_format": "json"}, headers={"X-History": "true"})
+        client.post("/v1/audio/transcriptions", files=files, data={"model": "Systran/faster-whisper-tiny", "response_format": "json"}, headers={"X-History": "true"})
 
     # Re-enable to query
     main_module.settings.os_history_enabled = True
@@ -301,7 +301,7 @@ def test_a_diarized_transcription_is_logged_only_when_diarization_succeeds(histo
         resp = client.post(
             "/v1/audio/transcriptions?diarize=true",
             files={"file": ("sample.wav", _wav_bytes(), "audio/wav")},
-            data={"model": "mock"},
+            data={"model": "Systran/faster-whisper-tiny"},
             headers={"X-History": "true"},
         )
     assert resp.status_code == status, resp.text

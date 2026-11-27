@@ -193,9 +193,9 @@ describe('models/view: on screen', () => {
     assert.equal(banner.hidden, true);
   });
 
-  it('[MD-13] a Refresh refused for the key says "API key needed" with Open Settings (the warning tone), not a Retry that would be refused again', async () => {
+  it('[MD-13] a Refresh refused for the sign-in says "Signed out" with Open Settings (the warning tone), not a Retry that would be refused again', async () => {
     t = await mountModels();
-    t.env.fetch.route('GET /api/models', () => json(401, { error: { message: 'Invalid or missing API key', code: 'unauthorized' } }));
+    t.env.fetch.route('GET /api/models', () => json(401, { error: { message: 'Sign in to continue.', code: 'login_required' } }));
     const refresh = t.$('mo-refresh');
     refresh.focus();
     t.env.click(refresh);
@@ -204,8 +204,8 @@ describe('models/view: on screen', () => {
     const banner = t.$('mo-error');
     const icons = () => banner.querySelectorAll('[data-mo-icon]').filter((svg) => !svg.hasAttribute('hidden')).map((svg) => svg.getAttribute('data-mo-icon'));
     assert.equal(banner.hidden, false);
-    assert.equal(textOf(t.$('mo-error-title')), 'API key needed');
-    assert.equal(textOf(t.$('mo-error-msg')), 'The list refreshes once the server accepts your API key.');
+    assert.equal(textOf(t.$('mo-error-title')), 'Signed out');
+    assert.equal(textOf(t.$('mo-error-msg')), 'The list refreshes once you sign in.');
     assert.doesNotMatch(textOf(banner), /Enter it in Settings/, 'the connection banner carries the details');
     assert.equal(t.$('mo-error-retry').hidden, true);
     assert.equal(t.$('mo-error-settings').hidden, false);
@@ -215,8 +215,6 @@ describe('models/view: on screen', () => {
     assert.equal(t.$('mo-list').hidden, false, 'the cards already shown stay');
     // A lockout: the error tone and the lock.
     t.env.fetch.route('GET /api/models', () => json(429, { error: { message: 'Too many failed API key attempts', code: 'auth_locked' } }, { 'Retry-After': '30' }));
-    const auth = await load('core/auth.js');
-    auth.setKey('another-key');
     t.env.click(refresh);
     await settle(t.env);
     assert.equal(textOf(t.$('mo-error-title')), 'Locked out');
@@ -291,12 +289,12 @@ describe('models/view: on screen', () => {
     assert.equal(toasts(t).length, count);
   });
 
-  it('the "API key needed" state takes the warning tone; "Locked out" the error tone', async () => {
+  it('the "Signed out" state takes the warning tone; "Locked out" the error tone', async () => {
     t = await mountModels({ models: null, routes: { 'GET /api/models': () => json(401, { error: { message: 'unauthorized', code: 'unauthorized' } }) } });
     await settle(t.env);
     const empty = t.$('mo-state').querySelector('.empty');
     assert.ok(empty.classList.contains('mo-empty--warn') && !empty.classList.contains('empty--error'));
-    t.app.set({ connection: { ...t.app.get().connection, state: 'locked', error: 'After too many wrong API keys…' } });
+    t.app.set({ connection: { ...t.app.get().connection, state: 'locked', error: 'After too many failed sign-ins…' } });
     await settle(t.env);
     const locked = t.$('mo-state').querySelector('.empty');
     assert.ok(locked.classList.contains('empty--error') && !locked.classList.contains('mo-empty--warn'));
@@ -337,16 +335,16 @@ describe('models/view: on screen', () => {
     assert.equal(t.doc.activeElement, t.card('kokoro').querySelector('.mo-card__toggle'), 'focus moved from the removed Retry to the first card');
   });
 
-  it('an auth failure says "API key needed" with Open Settings, which goes to Settings › Connection', async () => {
+  it('an auth failure says "Signed out" with Open Settings, which goes to Settings › Account', async () => {
     t = await mountModels({ models: null, routes: { 'GET /api/models': () => json(401, { error: { message: 'unauthorized', code: 'unauthorized' } }) } });
     await settle(t.env);
     assert.equal(t.app.get().connection.state, 'unauthorized');
     const state = t.$('mo-state');
-    assert.match(textOf(state), /API key needed/);
-    assert.match(textOf(state), /The models load once the server accepts your API key\./);
+    assert.match(textOf(state), /Signed out/);
+    assert.match(textOf(state), /The models load once you sign in\./);
     assert.doesNotMatch(textOf(state), /Enter it in Settings/, 'the connection banner carries the details; the state does not repeat them');
     // A lockout says so (the same Open Settings path).
-    t.app.set({ connection: { ...t.app.get().connection, state: 'locked', error: 'After too many wrong API keys…' } });
+    t.app.set({ connection: { ...t.app.get().connection, state: 'locked', error: 'After too many failed sign-ins…' } });
     await settle(t.env);
     assert.match(textOf(state), /Locked out/);
     t.app.set({ connection: { ...t.app.get().connection, state: 'unauthorized', error: '' } });

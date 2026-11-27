@@ -1,6 +1,6 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { setup, settle, playingEl, startPlaying, loadMeta, load, delay, json } from './helpers.js';
+import { setup, settle, playingEl, startPlaying, loadMeta, load, delay, json, makeDoc, ReaderServer } from './helpers.js';
 
 let ctx = null;
 afterEach(() => { ctx?.env.restore(); ctx = null; });
@@ -121,7 +121,24 @@ describe('reader-player/engine transport', () => {
     assert.equal(engine.state.cursor, 2);
   });
 
-  it('[RE-43] seekBy moves from where the element plays, goes to the previous or next paragraph past the part edges, is ignored while waiting, and snaps to a sentence start (never backwards for a forward skip)', async () => {
+  it('Previous sentence from the first sentence of a part lands on the last sentence of the paragraph before', async () => {
+    ctx = await setup();
+    const { engine, env } = ctx;
+    let el = await startPlaying(ctx, { block: 3 });
+    el.__timeupdate(0.5);
+    await settle(env, 1100);
+    assert.deepEqual([engine.state.cursor, engine.state.sentence], [3, 0], 'the first sentence of paragraph 3');
+    engine.skipSentence(-1);
+    await settle(env, 50);
+    el = playingEl();
+    loadMeta(ctx, el);
+    await settle(env, 50);
+    const at = el.dataset.seek != null ? Number(el.dataset.seek) : el.currentTime;
+    assert.equal(engine.state.cursor, 2);
+    assert.equal(at, 2, 'its second (last) sentence starts 2 s into its part');
+  });
+
+  it('[RE-43] seekBy moves from where the element plays, past the part edges on the chapter timeline, is ignored while waiting, and snaps to a sentence start (never backwards for a forward skip)', async () => {
     ctx = await setup();
     const { engine, env, server } = ctx;
     longPart(server, 2, 60);
@@ -141,12 +158,12 @@ describe('reader-player/engine transport', () => {
     el.__timeupdate(5);
     engine.seekBy(-15);
     await settle(env);
-    assert.equal(engine.state.cursor, 1, 'before 0: the previous paragraph');
+    assert.equal(engine.state.cursor, 1, 'before 0: back on the chapter timeline, into the previous paragraph');
     const el2 = playingEl();
     loadMeta(ctx, el2);
     engine.seekBy(30);
     await settle(env);
-    assert.equal(engine.state.cursor, 2, 'past the end: the next paragraph');
+    assert.equal(engine.state.cursor, 2, 'past the end: on along the chapter timeline, into the next paragraph');
     server.pending.set(5, 100);
     engine.jumpTo(5);
     await settle(env, 10);
@@ -154,6 +171,88 @@ describe('reader-player/engine transport', () => {
     engine.seekBy(30);
     assert.equal(engine.state.cursor, 5, 'ignored while waiting');
     ctx.prefs.set({ snapToSentence: false });
+  });
+
+  it('seekBy past a part edge moves by the seconds asked, not to a paragraph start', async () => {
+    const PART_MS = 28000;
+    const doc = makeDoc();
+    const server = new ReaderServer(doc);
+    for (let b = 0; b < doc.blocks.length; b += 1) {
+      server.override.set(b, { duration_ms: PART_MS, sentences: [{ block: b, index: 0, start_ms: 0 }, { block: b, index: 1, start_ms: 14000 }] });
+    }
+    ctx = await setup({ doc, server, prefs: { snapToSentence: false } });
+    const { engine, env } = ctx;
+    // Seconds of audio from the start of the book: every paragraph is one 28 s part here.
+    const at = () => {
+      const el = playingEl();
+      const parked = el.dataset.seek == null ? null : Number(el.dataset.seek);
+      return Number(String(el.dataset.part).slice(1)) * (PART_MS / 1000) + (parked ?? el.currentTime);
+    };
+    let el = await startPlaying(ctx, { block: 2 });
+    el.__loadMetadata(PART_MS / 1000);
+    await settle(env, 1100);   // the next part is preloaded
+    el.currentTime = 20;
+    el.dispatchEvent(new Event('timeupdate'));
+    await settle(env);
+    let before = at();
+    engine.seekBy(30);
+    await settle(env, 50);
+    el = playingEl();
+    if (el) el.__loadMetadata(PART_MS / 1000);
+    await settle(env, 50);
+    assert.ok(Math.abs(at() - before - 30) <= 1, `Forward 30 s moved ${(at() - before).toFixed(1)} s`);
+
+    el.currentTime = 3;
+    el.dispatchEvent(new Event('timeupdate'));
+    await settle(env);
+    before = at();
+    engine.seekBy(-15);
+    await settle(env, 50);
+    el = playingEl();
+    if (el) el.__loadMetadata(PART_MS / 1000);
+    await settle(env, 50);
+    assert.ok(Math.abs(at() - before + 15) <= 1, `Back 15 s moved ${(at() - before).toFixed(1)} s`);
+  });
+
+  it('seekBy past a part edge snaps to the sentence start there when Snap time skips is on', async () => {
+    const PART_MS = 28000;
+    const doc = makeDoc();
+    const server = new ReaderServer(doc);
+    for (let b = 0; b < doc.blocks.length; b += 1) {
+      server.override.set(b, { duration_ms: PART_MS, sentences: [{ block: b, index: 0, start_ms: 0 }, { block: b, index: 1, start_ms: 14000 }] });
+    }
+    ctx = await setup({ doc, server, prefs: { snapToSentence: true } });
+    const { engine, env } = ctx;
+    // Seconds of audio from the start of the book: every paragraph is one 28 s part here.
+    const at = () => {
+      const el = playingEl();
+      const parked = el.dataset.seek == null ? null : Number(el.dataset.seek);
+      return Number(String(el.dataset.part).slice(1)) * (PART_MS / 1000) + (parked ?? el.currentTime);
+    };
+    let el = await startPlaying(ctx, { block: 2 });
+    el.__loadMetadata(PART_MS / 1000);
+    await settle(env, 1100);   // the next part is preloaded
+    el.currentTime = 20;
+    el.dispatchEvent(new Event('timeupdate'));
+    await settle(env);
+    let before = at();
+    engine.seekBy(30);
+    await settle(env, 50);
+    el = playingEl();
+    if (el) el.__loadMetadata(PART_MS / 1000);
+    await settle(env, 50);
+    assert.equal(at(), 3 * 28 + 14, 'p2 at 20 s + 30 s is p3 at 22 s: the sentence there starts at 14 s');
+
+    el.currentTime = 3;
+    el.dispatchEvent(new Event('timeupdate'));
+    await settle(env);
+    before = at();
+    engine.seekBy(-15);
+    await settle(env, 50);
+    el = playingEl();
+    if (el) el.__loadMetadata(PART_MS / 1000);
+    await settle(env, 50);
+    assert.equal(at(), 2 * 28 + 14, 'p3 at 3 s - 15 s is p2 at 16 s: the sentence there starts at 14 s');
   });
 
   it('[RE-44] Back and Forward use the skip prefs (15 and 30 s by default): the buttons say so, and j/l skip the same', async () => {

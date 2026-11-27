@@ -78,6 +78,7 @@ class HealthResponse(BaseModel):
     version: str
     models_loaded: int = 0
     revision: str | None = None
+    assets: str | None = None   # the web app's release: the version in its /static/v/<version>/ script URLs
 
 
 # Rebuild forward refs

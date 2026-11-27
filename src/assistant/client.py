@@ -17,7 +17,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import re
+import ssl
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -38,6 +40,7 @@ from src.assistant.errors import (
 )
 from src.assistant.presets import MODEL_MAX_CHARS
 from src.config import check_assistant_url
+from src.utils.text import is_high_surrogate, repair_surrogates
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +108,15 @@ def display_host(url: str) -> str:
     return f"{host}:{port}" if port else host
 
 
+def _tls_verify(verify_tls: bool) -> bool | ssl.SSLContext:
+    """The certificate check: off, or on with SSL_CERT_FILE / SSL_CERT_DIR from the environment when set (the client
+    reads no other environment setting)."""
+    cafile, capath = os.environ.get("SSL_CERT_FILE") or None, os.environ.get("SSL_CERT_DIR") or None
+    if not verify_tls or not (cafile or capath):
+        return verify_tls
+    return ssl.create_default_context(cafile=cafile, capath=capath)
+
+
 class AssistantClient:
     """One ``httpx.AsyncClient`` for the AI server, built from an effective connection (``.env`` with a saved
     assistant's fields over it; ``src/assistant/connection.py``).
@@ -148,8 +160,12 @@ class AssistantClient:
         # The saved assistant this client is for ("" for .env alone).
         self.assistant_id = ""
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
-        # No redirects: requests go only to the connection's own URL.
-        self._http = httpx.AsyncClient(verify=verify_tls, transport=transport, headers=headers, follow_redirects=False)
+        # No redirects and no proxy from the environment (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY): requests, key included, go only
+        # to the connection's own URL.
+        self._http = httpx.AsyncClient(
+            verify=_tls_verify(verify_tls), transport=transport, headers=headers, follow_redirects=False,
+            trust_env=False,
+        )
 
     @classmethod
     def from_connection(cls, connection, *, transport: httpx.AsyncBaseTransport | None = None) -> AssistantClient:
@@ -394,6 +410,8 @@ class AssistantClient:
         parser = _StreamParser(on_piece)
         size = 0
         pending = b""
+        # The line still open, in the pieces it came in: joined once its line break arrives, not at every chunk.
+        partial: list[bytes] = []
         whole: list[bytes] | None = None
         sniffed = False
         async for chunk in response.aiter_bytes():
@@ -403,8 +421,8 @@ class AssistantClient:
             if whole is not None:
                 whole.append(chunk)
                 continue
-            pending += chunk
             if not sniffed:
+                pending += chunk
                 head = pending.lstrip()
                 if not head:
                     continue
@@ -412,7 +430,12 @@ class AssistantClient:
                 if head[:1] in (b"{", b"["):
                     whole, pending = [pending], b""
                     continue
-            *lines, pending = pending.split(b"\n")
+                chunk, pending = pending, b""
+            if b"\n" not in chunk:
+                partial.append(chunk)
+                continue
+            *lines, rest = b"".join((*partial, chunk)).split(b"\n")
+            partial = [rest] if rest else []
             for line in lines:
                 parser.line(line)
                 if parser.done:
@@ -421,6 +444,7 @@ class AssistantClient:
                 break
         if whole is not None:
             return self._whole_reply(b"".join(whole), on_piece)
+        pending = b"".join(partial)
         if pending and not parser.done:
             parser.line(pending)
         return parser.finish()
@@ -497,16 +521,18 @@ class AssistantClient:
             )
         elif not isinstance(content, str):
             raise AssistantError("The AI server's reply content is not text", ASSISTANT_BAD_RESPONSE)
+        content = repair_surrogates(content)  # half an emoji can't be spoken, sent back or stored
         thoughts: list[str] = []
         for field in ("reasoning_content", "reasoning"):
             value = message.get(field)
-            if isinstance(value, str) and value.strip() and value.strip() not in thoughts:
-                thoughts.append(value.strip())
+            value = repair_surrogates(value.strip()) if isinstance(value, str) else ""
+            if value and value not in thoughts:
+                thoughts.append(value)
         text, tagged = _split_think_tags(content)
         if tagged and tagged.strip():
             thoughts.append(tagged.strip())
         finish_reason = choice.get("finish_reason")
-        finish_reason = finish_reason if isinstance(finish_reason, str) else None
+        finish_reason = repair_surrogates(finish_reason) if isinstance(finish_reason, str) else None
         text = text.strip()
         if not text:
             if finish_reason == "length":
@@ -628,6 +654,9 @@ class _StreamParser:
         # leading <think> block), "lead" (after it, before the answer's first character) or "answer".
         self._state = "start"
         self._held = ""
+        # The first half of a UTF-16 pair that ended a piece, by kind ("thinking", "answer"): the AI server may send
+        # the second half in the next piece.
+        self._split: dict[str, str] = {}
 
     def line(self, raw: bytes) -> None:
         try:
@@ -658,6 +687,11 @@ class _StreamParser:
         """The reply, once the stream has ended. Raises AssistantError as ``_parse`` does for an empty answer, and
         ``assistant_bad_response`` for a stream that ended with neither a finish_reason nor [DONE]."""
         self._dispatch()  # an event with no blank line after it
+        if pending := self._split.pop("thinking", ""):
+            self._reasoning.append(repair_surrogates(pending))
+            self._on_piece("thinking", repair_surrogates(pending))
+        if pending := self._split.pop("answer", ""):
+            self._content(repair_surrogates(pending))
         if self._state == "start" and self._held.strip():
             self._emit_answer(self._held.lstrip())  # it only looked like the start of "<think>"
         elif self._state == "think" and self._held:
@@ -713,6 +747,8 @@ class _StreamParser:
             if not (isinstance(thinking, str) and thinking):
                 thinking = delta.get("reasoning")
             if isinstance(thinking, str) and thinking:
+                thinking = self._whole("thinking", thinking)
+            if isinstance(thinking, str) and thinking:
                 self._reasoning.append(thinking)
                 self._on_piece("thinking", thinking)
             content = delta.get("content")
@@ -721,10 +757,19 @@ class _StreamParser:
             elif content is not None and not isinstance(content, str):
                 raise AssistantError("The AI server's reply content is not text", ASSISTANT_BAD_RESPONSE)
             if content:
+                content = self._whole("answer", content)
+            if content:
                 self._content(content)
         finish_reason = choice.get("finish_reason")
         if isinstance(finish_reason, str) and finish_reason:
-            self._finish_reason = finish_reason
+            self._finish_reason = repair_surrogates(finish_reason)
+
+    def _whole(self, kind: str, text: str) -> str:
+        """A piece of ``kind`` as whole characters: a pair split across pieces joined, a lone half replaced."""
+        text = self._split.pop(kind, "") + text
+        if is_high_surrogate(text[-1]):
+            text, self._split[kind] = text[:-1], text[-1]
+        return repair_surrogates(text)
 
     def _content(self, text: str) -> None:
         """A piece of ``content``: a leading <think> block is thinking, even cut across pieces; the rest is answer."""

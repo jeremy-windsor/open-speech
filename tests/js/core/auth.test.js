@@ -9,79 +9,33 @@ afterEach(() => env?.restore());
 async function setup(options = {}) {
   env = installBrowserEnv(options);
   const auth = await importFresh('core/auth.js');
+  const api = await import('../../../src/static/js/core/api.js');
   const store = await import('../../../src/static/js/core/store.js');
-  return { auth, store };
+  auth.__resetForTests();
+  return { auth, api, store };
 }
 
 describe('core/auth', () => {
-  it('[AU-01] the key lives in localStorage open-speech-api-key, trimmed, and init() reads it', async () => {
-    const { auth, store } = await setup({ seed: { 'open-speech-api-key': '  secret-key \n' } });
+  it('[AU-01][AU-02][AU-03][AU-04][AU-05][AU-06][AU-07][AU-08][AU-09][AU-10][AU-11][AU-12][SE-01] no API key: an older version\'s stored key is removed at start and no request carries a key', async () => {
+    const { auth, api } = await setup({ seed: { 'open-speech-api-key': 'old-secret' }, routes: { 'GET /api/models': () => json(200, { models: [] }) } });
     auth.init();
-    assert.equal(auth.getKey(), 'secret-key');
-    assert.equal(auth.hasKey(), true);
-    assert.deepEqual(store.app.get().auth, { hasKey: true, refused: false });
-    assert.deepEqual(auth.authHeaders(), { Authorization: 'Bearer secret-key' });
-  });
-
-  it('[AU-01] setKey stores the trimmed key, an empty one removes it, and auth:changed fires', async () => {
-    const { auth, store } = await setup();
-    auth.init();
-    const events = [];
-    store.on('auth:changed', (d) => events.push(d));
-    assert.deepEqual(auth.setKey('  abc  '), { ok: true });
-    assert.equal(env.localStorage.__data['open-speech-api-key'], 'abc');
-    assert.deepEqual(auth.setKey(''), { ok: true });
     assert.equal(env.localStorage.__data['open-speech-api-key'], undefined);
-    assert.equal(auth.hasKey(), false);
-    assert.deepEqual(events, [{ hasKey: true }, { hasKey: false }]);
+    await api.get('/api/models');
+    assert.equal(env.fetch.calls[0].headers.authorization, undefined, 'the session cookie signs the request in');
+    assert.equal(typeof auth.setKey, 'undefined');
   });
 
-  it('[AU-07] a key with a character a header cannot carry is stored but never sent, and says why', async () => {
+  it('the account is unknown until GET /api/auth/me answers', async () => {
+    const { auth, store } = await setup({ routes: { 'GET /api/auth/me': () => json(200, { user: { id: 2, username: 'mia', role: 'member' }, must_change_password: false }) } });
+    auth.init();
+    assert.deepEqual(store.app.get().account, { checked: false, user: null, mustChange: false });
+    await auth.loadAccount();
+    assert.deepEqual(store.app.get().account, { checked: true, user: { id: 2, username: 'mia', role: 'member' }, mustChange: false });
+    assert.equal(auth.accountKey(), '2');
+  });
+
+  it('refusalMessage asks to sign in', async () => {
     const { auth } = await setup();
-    auth.init();
-    for (const bad of ['key“quoted”', 'ключ', 'line\nbreak']) {
-      const result = auth.setKey(bad);
-      if (bad.includes('\n')) {
-        // trimmed inner newlines stay; Headers refuses them
-        assert.equal(auth.isSendable(auth.getKey()), false);
-      }
-      assert.deepEqual(result, { ok: false, reason: 'unsendable' });
-      assert.deepEqual(auth.authHeaders(), {});
-      assert.equal(auth.refusalMessage(), "The API key contains a character that can't be sent, such as a curly quote. Check it in Settings › Connection.");
-    }
-    assert.equal(auth.isSendable('plain-ascii_key.123'), true);
-  });
-
-  it('markRefused stops sending the key until a key is entered again', async () => {
-    const { auth, store } = await setup({ seed: { 'open-speech-api-key': 'wrong' } });
-    auth.init();
-    auth.markRefused();
-    assert.equal(auth.isRefused(), true);
-    assert.deepEqual(auth.authHeaders(), {});
-    assert.equal(store.app.get().auth.refused, true);
-    assert.equal(auth.refusalMessage(), "The server didn't accept the API key. Check it in Settings › Connection.");
-    auth.setKey('wrong');
-    assert.equal(auth.isRefused(), false, 'entering a key (even the same one) tries it again');
-    assert.deepEqual(auth.authHeaders(), { Authorization: 'Bearer wrong' });
-  });
-
-  it('refusalMessage without a key points to Settings › Connection', async () => {
-    const { auth } = await setup();
-    auth.init();
-    assert.equal(auth.refusalMessage(), 'This server needs an API key. Enter it in Settings › Connection.');
-  });
-
-  it('wsTicket: null without a key, a fresh POST /api/auth/ws-ticket per call with one', async () => {
-    let n = 0;
-    const { auth } = await setup({ routes: { 'POST /api/auth/ws-ticket': () => json(200, { ticket: `t${(n += 1)}`, expires_in: 60 }) } });
-    auth.init();
-    assert.equal(await auth.wsTicket(), null);
-    assert.equal(env.fetch.calls.length, 0);
-    auth.setKey('k');
-    assert.equal(await auth.wsTicket(), 't1');
-    assert.equal(await auth.wsTicket(), 't2');
-    const calls = env.fetch.callsTo('POST /api/auth/ws-ticket');
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].headers.authorization, 'Bearer k');
+    assert.equal(auth.refusalMessage(), 'Sign in to continue.');
   });
 });

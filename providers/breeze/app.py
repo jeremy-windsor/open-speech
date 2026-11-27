@@ -725,7 +725,7 @@ class BreezeRuntime(common.WorkerRuntime):
 _validate_settings()
 runtime = BreezeRuntime()
 operation_lock = asyncio.Lock()
-app = common.create_app("Open Speech Breeze TTS 2 Worker")
+app = common.create_app("Open Speech Breeze TTS 2 Worker", max_reference_bytes=MAX_REFERENCE_BYTES)
 
 
 def health_payload(*, busy: bool) -> dict[str, Any]:

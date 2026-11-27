@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import mimetypes
 import os
-import time
 from pathlib import Path
 
 from fastapi import APIRouter, Request
@@ -29,19 +30,30 @@ class RevalidatingStaticFiles(StaticFiles):
         return response
 
 
-def asset_version() -> str:
-    """The build's revision, else this start's time: part of the scripts' URLs, so each release loads its own."""
+@functools.lru_cache(maxsize=8)
+def _files_hash(static_dir: Path) -> str:
+    """A short hash of every file under the static folder (paths and contents), computed once per folder."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in Path(static_dir).rglob("*") if p.is_file()):
+        digest.update(path.relative_to(static_dir).as_posix().encode("utf-8") + b"\0")
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:12]
+
+
+def asset_version(static_dir: Path) -> str:
+    """The build's revision, else a hash of the static files: part of the scripts' URLs, so each release loads its
+    own, and a restart of the same files keeps the same URLs."""
     revision = os.getenv("OS_BUILD_REVISION", "")
     if revision and revision != "unknown" and revision.isalnum():
         return revision
-    return str(int(time.time()))
+    return _files_hash(Path(static_dir))
 
 
 def create_router(*, static_dir: Path) -> APIRouter:
     """Include it before the /static mount: its /static/v/... route must match first."""
     router = APIRouter()
     files = RevalidatingStaticFiles(directory=str(static_dir))
-    version = asset_version()
+    version = asset_version(static_dir)
 
     @router.get("/web", response_class=HTMLResponse)
     async def web_ui():
@@ -53,8 +65,12 @@ def create_router(*, static_dir: Path) -> APIRouter:
             return HTMLResponse(html, headers=REVALIDATE)
         return HTMLResponse("<h1>Web UI not found</h1>", status_code=404)
 
-    @router.get("/static/v/{_version}/{path:path}", include_in_schema=False)
-    async def versioned_static(_version: str, path: str, request: Request):
+    @router.api_route("/static/v/{release}/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    async def versioned_static(release: str, path: str, request: Request):
+        # Only this release's files: a page still on an older release gets a 404 for a module it has not loaded
+        # yet (the page then offers Reload), never a newer module next to the older ones it holds.
+        if release != version:
+            return Response(status_code=404, headers=REVALIDATE)
         return await files.get_response(path, request.scope)
 
     @router.get("/favicon.ico")

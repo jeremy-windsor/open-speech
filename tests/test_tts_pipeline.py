@@ -145,3 +145,14 @@ class TestContentType:
 
     def test_unknown_format(self):
         assert get_content_type("xyz") == "application/octet-stream"
+
+
+def test_peak_normalization_does_not_raise_near_silence_to_full_scale():
+    import numpy as np
+
+    from src.audio.postprocessing import MAX_NORMALIZE_GAIN, normalize_output
+
+    hiss = np.full(2400, 0.001, dtype=np.float32)
+    speech = np.full(2400, 0.4, dtype=np.float32)
+    assert float(np.max(np.abs(normalize_output(hiss)))) == pytest.approx(0.001 * MAX_NORMALIZE_GAIN)
+    assert float(np.max(np.abs(normalize_output(speech)))) == pytest.approx(0.95)

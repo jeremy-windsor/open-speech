@@ -46,7 +46,8 @@ def test_converter_closes_temporary_files_before_ffmpeg(monkeypatch):
 @pytest.mark.parametrize(
     "failure", [FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired]
 )
-def test_conversion_failure_returns_original_and_cleans_files(monkeypatch, failure):
+def test_input_no_decoder_accepts_is_refused_and_files_are_cleaned(monkeypatch, failure):
+    # The upload itself never goes on to a model: ffmpeg's refusal is final, and without ffmpeg PyAV refuses it too.
     subprocess_paths = []
 
     def fail(command, **kwargs):
@@ -54,14 +55,123 @@ def test_conversion_failure_returns_original_and_cleans_files(monkeypatch, failu
         if failure is FileNotFoundError:
             raise FileNotFoundError("ffmpeg unavailable")
         if failure is subprocess.TimeoutExpired:
-            # Long uploads can outlast the ffmpeg timeout; the backend can still decode them.
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
         raise subprocess.CalledProcessError(1, command)
 
     monkeypatch.setattr(audio_module.subprocess, "run", fail)
 
-    assert audio_module.convert_to_wav(b"source audio") == b"source audio"
+    with pytest.raises(audio_module.UnsupportedAudioError, match="Invalid or unsupported audio file"):
+        audio_module.convert_to_wav(b"source audio")
     assert all(not path.exists() for path in subprocess_paths)
+
+
+def test_ffmpeg_reads_only_the_allowed_formats_from_a_file(monkeypatch):
+    commands = []
+
+    def ffmpeg(command, **kwargs):
+        commands.append(command)
+        Path(command[-1]).write_bytes(_wav(16000))
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(audio_module.subprocess, "run", ffmpeg)
+    audio_module.convert_to_wav(b"source audio")
+
+    command = commands[0]
+    before_input = command[: command.index("-i")]
+    assert before_input[before_input.index("-format_whitelist") + 1] == audio_module.ALLOWED_INPUT_FORMATS
+    assert before_input[before_input.index("-protocol_whitelist") + 1] == "file"
+    assert "concat" not in audio_module.ALLOWED_INPUT_FORMATS.split(",")
+
+
+def _concat_script(name: str) -> bytes:
+    return f"ffconcat version 1.0\nfile '{name}'\n".encode()
+
+
+DECODERS = [
+    pytest.param(FileNotFoundError, id="pyav"),
+    pytest.param(
+        None, id="ffmpeg", marks=pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+    ),
+]
+
+
+@pytest.mark.parametrize("failure", DECODERS)
+@pytest.mark.parametrize("name", ["input.wav", "input.ogg", "someone.wav", "data/voices/someone.wav"])
+def test_a_concat_script_naming_itself_or_a_server_file_is_refused(monkeypatch, tmp_path, failure, name):
+    # A script naming itself would make a decoder open it again without limit; one naming a file relative to the
+    # working directory would make the server transcribe its own recordings.
+    (tmp_path / "data" / "voices").mkdir(parents=True)
+    for relative in ("someone.wav", "data/voices/someone.wav"):
+        _write_wav(tmp_path / relative, 3.0)
+    monkeypatch.chdir(tmp_path)
+    if failure is not None:
+        _fail_ffmpeg(monkeypatch, failure)
+
+    with pytest.raises(audio_module.UnsupportedAudioError, match="Invalid or unsupported audio file"):
+        audio_module.convert_to_wav(_concat_script(name), suffix=Path(name).suffix)
+
+
+@pytest.mark.parametrize("failure", DECODERS)
+def test_an_image_upload_is_refused_as_audio(monkeypatch, failure):
+    png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
+        b"\x00\x00\x00\rIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    if failure is not None:
+        _fail_ffmpeg(monkeypatch, failure)
+
+    with pytest.raises(audio_module.UnsupportedAudioError, match="Invalid or unsupported audio file"):
+        audio_module.convert_to_wav(png, suffix=".wav")
+
+
+def test_ffmpeg_stopped_by_a_signal_is_the_servers_failure_not_bad_audio(monkeypatch):
+    def killed(command, **kwargs):
+        raise subprocess.CalledProcessError(-9, command)
+
+    monkeypatch.setattr(audio_module.subprocess, "run", killed)
+
+    with pytest.raises(RuntimeError, match="signal 9"):
+        audio_module.convert_to_wav(b"source audio")
+
+
+_CONTAINERS = [  # (suffix, ffmpeg output options) for a sample in each allowed container
+    (".wav", ["-c:a", "pcm_s16le"]), (".mp3", ["-c:a", "libmp3lame"]), (".ogg", ["-c:a", "libvorbis"]),
+    (".opus", ["-c:a", "libopus"]), (".flac", ["-c:a", "flac"]), (".m4a", ["-c:a", "aac"]),
+    (".webm", ["-c:a", "libopus"]), (".aac", ["-c:a", "aac", "-f", "adts"]), (".ac3", ["-c:a", "ac3"]),
+    (".ts", ["-c:a", "mp2", "-f", "mpegts"]), (".aiff", ["-c:a", "pcm_s16be"]), (".wma", ["-c:a", "wmav2"]),
+]
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+@pytest.mark.parametrize("failure", DECODERS)
+@pytest.mark.parametrize(("suffix", "options"), _CONTAINERS, ids=[suffix for suffix, _ in _CONTAINERS])
+def test_each_allowed_container_converts_to_16_khz_mono(monkeypatch, tmp_path, failure, suffix, options):
+    sample = tmp_path / f"sample{suffix}"
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=44100",
+         *options, str(sample)],
+        capture_output=True, check=True, timeout=60,
+    )
+    if failure is not None:
+        _fail_ffmpeg(monkeypatch, failure)
+
+    assert 0.9 < _seconds(audio_module.convert_to_wav(sample.read_bytes(), suffix=suffix)) < 1.2
+
+
+def test_without_ffmpeg_audio_is_converted_in_process_to_16_khz_mono(monkeypatch):
+    _fail_ffmpeg(monkeypatch, FileNotFoundError)
+    source = io.BytesIO()
+    with wave.open(source, "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(2)
+        wav.setframerate(24000)
+        wav.writeframes(b"\x00\x10\x00\x10" * 2400)
+
+    converted = audio_module.convert_to_wav(source.getvalue(), suffix=".wav")
+
+    with wave.open(io.BytesIO(converted), "rb") as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
+        assert abs(wav.getnframes() - 1600) <= 32
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
@@ -222,26 +332,33 @@ def _fail_ffmpeg(monkeypatch, failure) -> None:
     monkeypatch.setattr(audio_module.subprocess, "run", fail)
 
 
-@pytest.mark.parametrize(
-    "failure", [FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired]
-)
+def _flac_seconds(seconds: float) -> float:
+    return math.ceil(seconds * 8000 / 65535) * 65535 / 8000  # _silent_flac's whole blocks
+
+
+def _seconds(wav_bytes: bytes) -> float:
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wav:
+        assert (wav.getframerate(), wav.getnchannels(), wav.getsampwidth()) == (16000, 1, 2)
+        return wav.getnframes() / wav.getframerate()
+
+
+@pytest.mark.parametrize("failure", [FileNotFoundError, subprocess.TimeoutExpired])
 def test_audio_longer_than_the_limit_is_rejected_when_ffmpeg_cannot_convert_it(monkeypatch, failure):
-    # The original bytes then reach faster-whisper, which decodes all of them into one
-    # 16 kHz float32 array: 100 hours of silent FLAC is 657 KB, but 23 GB decoded.
+    # PyAV then decodes in-process: 100 hours of silent FLAC is 657 KB, but 23 GB decoded.
     _fail_ffmpeg(monkeypatch, failure)
 
     with pytest.raises(audio_module.UnsupportedAudioError, match="longer than 60 seconds"):
         audio_module.convert_to_wav(_silent_flac(10 * 60), suffix=".flac", max_seconds=60)
 
     short = _silent_flac(30)
-    assert audio_module.convert_to_wav(short, suffix=".flac", max_seconds=60) == short
+    assert _seconds(audio_module.convert_to_wav(short, suffix=".flac", max_seconds=60)) == pytest.approx(_flac_seconds(30))
 
 
 def test_default_limit_accepts_an_hour_and_rejects_hours_of_audio(monkeypatch):
     _fail_ffmpeg(monkeypatch, FileNotFoundError)
-    hour = _silent_flac(60 * 60)
 
-    assert audio_module.convert_to_wav(hour, suffix=".flac") == hour
+    hour = audio_module.convert_to_wav(_silent_flac(60 * 60), suffix=".flac")
+    assert _seconds(hour) == pytest.approx(_flac_seconds(60 * 60))
     with pytest.raises(audio_module.UnsupportedAudioError, match="longer than"):
         audio_module.convert_to_wav(_silent_flac(5 * 60 * 60), suffix=".flac")
 

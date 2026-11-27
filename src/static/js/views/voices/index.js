@@ -11,6 +11,8 @@
  * view was hidden. Loads use request tokens. Hand-offs to Speak are intents: apply-preset,
  * edit-preset, new-preset, edit-named-voice, use-named-voice and use-recording.
  *
+ * Recordings ends with Shared recordings for admins (shared-recordings.js).
+ *
  * Screenshot states (?shot=…): named-menu, transcript-sheet, with-clone-models, and load-error, empty and
  * loading (for the list shown); in the wizard clone-recording, clone-draft, clone-verify, clone-save and
  * clone-error.
@@ -27,6 +29,7 @@ import { openConnectionSettings } from '../../shell/status-chip.js';
 import { createLists, clearBanner, focusElement, searchSummary } from './shared.js';
 import { createVoiceList } from './list.js';
 import { createRecordings } from './recordings.js';
+import { createSharedRecordings } from './shared-recordings.js';
 import { createWizard } from './clone.js';
 import { createDesignWizard } from './design.js';
 
@@ -101,6 +104,8 @@ export function createVoicesView(root) {
 
   const list = createVoiceList(el.panels.voices, ctx);
   const recordings = createRecordings(el.panels.recordings, el.sheet, ctx);
+  const sharedRecordings = createSharedRecordings(el.panels.recordings, ctx);
+  offs.push(() => sharedRecordings.destroy());
   /** Show the Voices list with focus on a named voice's card (a search that hides it is cleared). */
   async function showNamed(id) {
     await navigate('voices', { focus: 'keep' });
@@ -237,7 +242,7 @@ export function createVoicesView(root) {
         data.seq += 1;   // a load still in flight can't overwrite the state
         data.items = [];
         data.at = shot === 'empty' ? Date.now() : 0;
-        data.status = { 'load-error': 'error', empty: 'ready', loading: 'loading' }[shot];
+        data.status = shot === 'load-error' ? 'error' : shot === 'empty' ? 'ready' : 'loading';
         data.error = shot === 'load-error' ? new ApiError("Can't reach the server.", { status: 0, code: 'network', kind: 'network' }) : null;
       }
       renderList(sub);
@@ -278,6 +283,7 @@ export function createVoicesView(root) {
     },
     ...list.actions,
     ...recordings.actions,
+    ...sharedRecordings.actions,
     ...wizard.actions,
     ...designWizard.actions,
   };
@@ -369,7 +375,7 @@ export function createVoicesView(root) {
 
   return {
     show(route, nav = {}) {
-      const next = route && route.sub && PANEL_FOR[route.sub] ? route.sub : 'voices';
+      const next = route && route.sub && Object.prototype.hasOwnProperty.call(PANEL_FOR, route.sub) ? route.sub : 'voices';
       const was = sub;
       shown = true;
       if (WIZARDS.includes(was) && next !== was) wizards[was].hide();
@@ -392,6 +398,8 @@ export function createVoicesView(root) {
       editing = false;
       if (WIZARDS.includes(next)) wizards[next].show();
       else renderList(next);
+      if (next === 'recordings') sharedRecordings.show();
+      else sharedRecordings.hide();
       const loads = loadNeeded({ all: !everShown || (nav && nav.reason === 'auth') });
       everShown = true;
       if (route && route.shot) applyShot(route.shot, loads).catch(() => {});
@@ -403,6 +411,7 @@ export function createVoicesView(root) {
       list.stopSample();
       recordings.stopPreview();
       recordings.closeSheets();
+      sharedRecordings.hide();
       announceSearch.cancel();
     },
     /** Test hooks. */

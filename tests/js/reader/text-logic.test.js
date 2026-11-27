@@ -171,7 +171,7 @@ describe('views/reader/text-logic: library', () => {
     assert.equal(t.libraryErrorCopy({ kind: 'network', message: 'Failed to fetch' }).detail, '');
     assert.equal(t.libraryErrorCopy({ kind: 'timeout' }).text, "The server didn't answer. It may be busy; try again.");
     // The shell's connection banner carries the refusal (and a lockout's countdown): the state never repeats it.
-    const auth = { title: 'API key needed', text: 'Your library shows here once the server accepts the key.', detail: '', action: 'open-settings' };
+    const auth = { title: 'Signed out', text: 'Your library shows here once you sign in.', detail: '', action: 'open-settings' };
     assert.deepEqual(t.libraryErrorCopy({ kind: 'auth', status: 401, message: 'This server needs an API key.' }), auth);
     assert.deepEqual(t.libraryErrorCopy({ kind: 'locked', status: 429, message: 'Too many wrong API keys. Try again in 52 s.' }), auth);
   });

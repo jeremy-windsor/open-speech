@@ -52,23 +52,20 @@ describe('transcribe recorder: starting a session', () => {
     assert.equal(ws.binaryType, 'arraybuffer');
   });
 
-  it('[TR-06] with an API key every session gets its own one-time ticket; the key never goes in the URL', async () => {
-    t = await mountView({ env: { seed: { 'open-speech-api-key': 'sk-secret-key' } } });
-    const auth = await load('core/auth.js');
-    auth.init();
+  it('[TR-06] every session opens its own socket, signed in by the session cookie: no ticket, no key in the URL', async () => {
+    t = await mountView();
     const ws1 = await startRecording(t);
     t.env.click(t.$('tr-record'));   // Stop
     ws1.serverSend({ type: 'session.end' });
     await settle(t.env);
     const ws2 = await startRecording(t);
-    const tickets = t.env.fetch.callsTo('POST /api/auth/ws-ticket');
-    assert.equal(tickets.length, 2);
-    assert.equal(tickets[0].headers.authorization, 'Bearer sk-secret-key');
-    const q1 = new URL(ws1.url).searchParams;
-    const q2 = new URL(ws2.url).searchParams;
-    assert.ok(q1.get('ticket') && q2.get('ticket') && q1.get('ticket') !== q2.get('ticket'));
-    assert.ok(!ws1.url.includes('sk-secret-key') && !ws2.url.includes('sk-secret-key'));
-    assert.equal(q1.has('api_key'), false);
+    assert.notEqual(ws1, ws2);
+    assert.equal(t.env.fetch.callsTo('POST /api/auth/ws-ticket').length, 0);
+    for (const ws of [ws1, ws2]) {
+      const query = new URL(ws.url).searchParams;
+      assert.equal(query.has('ticket'), false);
+      assert.equal(query.has('api_key'), false);
+    }
   });
 
   it('[TR-06] the model is made ready (downloaded, then loaded) before the socket opens, and the chip-job shows', async () => {
@@ -768,7 +765,7 @@ describe('transcribe recorder: errors and close codes', () => {
       [1008, 'bad rate', "The microphone's sample rate wasn't accepted."],
       [1003, 'Unsupported encoding', 'Unsupported audio encoding.'],
       [1013, 'Too many concurrent streams', 'Too many live transcriptions at once. Try again shortly.'],
-      [4001, 'Invalid ticket', 'This server needs an API key. Enter it in Settings › Connection.'],
+      [4001, 'Invalid ticket', 'Sign in to continue.'],
       [4999, 'odd', 'Disconnected (code 4999).'],
     ];
     for (const [code, reason, copy] of cases) {
@@ -814,15 +811,15 @@ describe('transcribe recorder: errors and close codes', () => {
     await settle(t.env);
     lastSocket(t.env).serverClose(4001, 'Invalid or expired ticket');
     await settle(t.env);
-    assert.match(recError(), /The server refused the API key or ticket\. Check Settings › Connection\./);
+    assert.match(recError(), /Sign in to continue\./);
   });
 
   // The server's refusals as a browser sees them (src/routes/streaming.py
   // and src/streaming.py: accepted, then closed with the code and reason at once). Each says why, and offers what
   // helps: Open Settings for a key, no Retry for an address that isn't allowed (it would be refused again).
-  it('a refused stream (opened, then closed with the server\'s code and reason) says why: the key with Open Settings, the address with no Retry, the sample rate with Retry', async () => {
+  it('a refused stream (opened, then closed with the server\'s code and reason) says why: signing in with Open Settings, the address with no Retry, the sample rate with Retry', async () => {
     const cases = [
-      [4001, 'Invalid or missing API key', 'This server needs an API key. Enter it in Settings › Connection.', 'open-settings'],
+      [4001, 'Sign in to continue', 'Sign in to continue.', 'open-settings'],
       [1008, 'Origin not allowed. List it in OS_WS_ALLOWED_ORIGINS to allow it.', "This page's address isn't allowed to connect. Open Open Speech from its own address, or set OS_WS_ALLOWED_ORIGINS.", ''],
       [1008, 'Invalid sample_rate: must be 8000-192000', "The microphone's sample rate wasn't accepted.", 'record-retry'],
     ];

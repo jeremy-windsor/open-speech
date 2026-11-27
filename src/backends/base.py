@@ -39,3 +39,9 @@ class STTBackend(Protocol):
         temperature: float = 0.0,
         prompt: str | None = None,
     ) -> dict[str, Any]: ...
+
+
+class ModelFetchRunningError(RuntimeError):
+    """The cache can't be deleted while a fetch is writing to it."""
+
+    code = "model_fetching"

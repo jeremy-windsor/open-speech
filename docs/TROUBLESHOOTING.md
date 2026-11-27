@@ -1,6 +1,7 @@
 # Troubleshooting
 
 - [The server log](#the-server-log)
+- [Signing in](#signing-in)
 - [`400 Host not allowed`](#400-host-not-allowed), [An app refuses the certificate](#an-app-refuses-the-certificate)
 - [Nothing transcribed?](#nothing-transcribed)
 - [A voice worker is offline or can't run](#a-voice-worker-is-offline-or-cant-run),
@@ -17,13 +18,37 @@ for the plain CPU launch only; for the `docker-compose.cpu.yml` launch it is
 `-f docker-compose.voice-models.yml --profile qwen3` (your workers' profiles) when you use them. A bare
 `docker compose up -d` recreates any other launch from `docker-compose.yml` alone, unless `COMPOSE_FILE` in `.env`
 names the files ([Docker Compose](CONFIGURATION.md#docker-compose)): a GPU server as the CPU image
-without the voice workers, and a `docker-compose.cpu.yml` server with Wyoming on `0.0.0.0`, where it has no
-authentication, the Turbo STT model and a two-model cap. DEBUG lines can
-hold what was said (transcript text), so set it back to `INFO` afterwards. No level logs the API key or a WebSocket ticket from Open Speech's own code, and uvicorn's
-request lines show the values of `api_key`, `ticket`, `exp` and `sig` in a query string as `***` at every
-level. A reverse proxy's logs and browser history keep a `?api_key=`, so prefer the `Authorization`
-header or a ticket to the deprecated `?api_key=`. At `DEBUG`, httpx, httpcore, urllib3, websockets and other
+without the voice workers, and a `docker-compose.cpu.yml` server with Wyoming on (it has no authentication;
+published on `OS_WYOMING_HOST`, `127.0.0.1` by default) and a two-model cap. DEBUG lines can
+hold what was said (transcript text), so set it back to `INFO` afterwards. No level logs a password, an API token, a session or a WebSocket ticket from Open Speech's own code,
+and uvicorn's request lines show the values of `api_key`, `ticket`, `exp` and `sig` in a query string as `***` at
+every level. At `DEBUG`, httpx, httpcore, urllib3, websockets and other
 chatty libraries stay at `INFO`.
+
+## Signing in
+
+- **`admin` / `admin` is refused** like a wrong password. The default password works only straight from this
+  machine or the local network (not through a reverse proxy), on an address that is an IP, `localhost`, a `.local`
+  or a one-word name, and for 24 hours after the first start; the server log says which rule refused it. Set a
+  password from the shell: `docker compose exec -u openspeech open-speech python -m src.auth reset-password admin`
+  ([Accounts](SECURITY.md#accounts)).
+- **`403 https_required`.** A session is only issued over HTTPS, or over plain HTTP to `localhost`. Keep
+  `OS_SSL_ENABLED=true`, or behind a TLS proxy set `OS_TRUST_PROXY=true`
+  ([Reverse proxies](SECURITY.md#reverse-proxies)).
+- **`429 login_delayed` or `auth_locked`.** Too many wrong passwords: wait the seconds in `Retry-After`. Behind a
+  reverse proxy without `OS_TRUST_PROXY=true` every client counts as one address.
+- **Signed in, but saving anything answers `403`** behind a reverse proxy: the proxy rewrites `Host`, so the
+  browser's `Origin` no longer matches. Pass `Host` through ([Reverse proxies](SECURITY.md#reverse-proxies)).
+- **A script or app gets `401 login_required`.** `OS_API_KEY` is no longer used: make an API token in
+  **Settings › Account › API tokens** and send it as `Authorization: Bearer TOKEN`
+  ([API tokens](SECURITY.md#api-tokens)).
+- **A WebSocket closes with `4001`.** It isn't signed in, its token or ticket is wrong, or its session or token
+  ended while it was open ([Refused WebSockets](API.md#refused-websockets)).
+- **A lost phone or security key.** Sign in with a recovery code, or have an admin reset your two-step sign-in in
+  **Settings › Users**; a sole admin makes another admin with `python -m src.auth create-admin`
+  ([Two-step sign-in](SECURITY.md#two-step-sign-in)).
+- **A forgotten password.** An admin sets a new one in **Settings › Users**, which the account changes at its
+  next sign-in, or `python -m src.auth reset-password NAME` sets one from the shell.
 
 ## `400 Host not allowed`
 

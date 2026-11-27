@@ -746,6 +746,8 @@
   .pill--error { box-shadow: inset 0 0 0 1px var(--danger); }
   .pill--error .pill__dot { background: var(--danger); }
   .pill--rec .pill__dot { background: var(--rec); animation: rec-pulse 1.2s var(--ease-in-out) infinite alternate; }
+  /* An open microphone that sends nothing: two still bars, not the recording dot. */
+  .pill--paused .pill__dot { border-radius: 1px; background: linear-gradient(90deg, var(--text-2) 0 35%, transparent 35% 65%, var(--text-2) 65%); }
 
   /* The two looping animations allowed: the spinner while busy and the recording dot. */
   /* A faint full ring with a quarter arc: spinning it reads as busy; still (reduced motion, a capture) it reads

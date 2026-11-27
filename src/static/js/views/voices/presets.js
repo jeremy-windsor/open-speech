@@ -6,7 +6,8 @@
  * [Edit] (the `edit-preset` intent: Speak applies it and shows its editing bar), a "Default in Speak"
  * aria-pressed toggle (POST /api/profiles/{id}/default: Speak opens with that preset; its label never changes with
  * its state), [Rename] and a
- * menu with Rename… (PUT with the full payload, which the server requires) and Delete….
+ * menu with Rename… (PUT with the full payload, which the server requires) and Delete…. A shared preset (imported
+ * for every account) has a "Shared" badge, [Use in Speak] and "Default in Speak" only: nobody changes it.
  * @module views/voices/presets
  */
 import { html, setBusy } from '../../core/dom.js';
@@ -17,7 +18,7 @@ import { toast } from '../../core/toast.js';
 import { setIntent } from '../../core/store.js';
 import { describeVoice, isBlend, parseBlend } from '../../core/voices.js';
 import { speed as speedText } from '../../core/format.js';
-import { idPart, modelName, cardMenuMarkup } from './shared.js';
+import { idPart, modelName, cardMenuMarkup, SHARED_MENU, SHARED_DELETE } from './shared.js';
 
 export const NAME_CONFLICT = 'A preset with this name already exists. Choose another name.';
 export const NAME_MAX = 100;
@@ -101,20 +102,21 @@ const ROW_MENU = Object.freeze([
  * One preset: a row on its named voice's card (`identity`), or a card of its own (`card`) in the group of presets
  * without a named voice. Its name is an h3 either way (under the voice's h2 or the group's).
  * @param {object} preset a /api/profiles row
- * @param {{isDefault?: boolean, named?: object[], identity?: object|null, card?: boolean}} [options]
+ * @param {{isDefault?: boolean, named?: object[], identity?: object|null, card?: boolean, admin?: boolean}} [options]
+ *   admin: the account is an admin, who may delete a shared preset
  */
-export function presetItemMarkup(preset, { isDefault = false, named = [], identity = null, card = false } = {}) {
+export function presetItemMarkup(preset, { isDefault = false, named = [], identity = null, card = false, admin = false } = {}) {
   const key = `preset-${idPart(preset.id)}`;
   const inner = html`<div class="vo-preset__main">
-      <div class="vo-preset__head"><h3 class="vo-preset__name" id="vo-${key}-title" tabindex="-1">${preset.name}</h3>${isDefault ? html`<span class="badge badge--accent vo-preset__badge">Default</span>` : ''}</div>
+      <div class="vo-preset__head"><h3 class="vo-preset__name" id="vo-${key}-title" tabindex="-1">${preset.name}</h3>${isDefault ? html`<span class="badge badge--accent vo-preset__badge">Default</span>` : ''}${preset.shared ? html`<span class="badge vo-preset__badge">Shared</span>` : ''}</div>
       <p class="vo-preset__meta">${presetSummary(preset, named, { identity })}</p>
     </div>
     <div class="vo-preset__actions">
       <button type="button" class="btn btn--secondary btn--sm" id="vo-${key}-use" data-action="preset-use" data-id="${preset.id}" aria-label="Use in Speak: ${preset.name}"><span class="btn__label">Use in Speak</span></button>
-      <button type="button" class="btn btn--secondary btn--sm" id="vo-${key}-edit" data-action="preset-edit" data-id="${preset.id}" aria-label="Edit: ${preset.name}">${icon('edit')}<span class="btn__label">Edit</span></button>
+      ${preset.shared ? '' : html`<button type="button" class="btn btn--secondary btn--sm" id="vo-${key}-edit" data-action="preset-edit" data-id="${preset.id}" aria-label="Edit: ${preset.name}">${icon('edit')}<span class="btn__label">Edit</span></button>`}
       <button type="button" class="chip vo-default" id="vo-${key}-default" data-action="preset-default" data-id="${preset.id}" aria-pressed="${isDefault ? 'true' : 'false'}" aria-label="Default in Speak: ${preset.name}" data-tooltip="${DEFAULT_HINT}">${icon('check', { className: 'ico chip__check' })}<span>Default in Speak</span></button>
-      <button type="button" class="btn btn--ghost btn--sm" id="vo-${key}-rename" data-action="preset-rename" data-id="${preset.id}" aria-label="Rename: ${preset.name}"><span class="btn__label">Rename</span></button>
-      ${cardMenuMarkup(key, preset.name, ROW_MENU)}
+      ${preset.shared ? (admin ? cardMenuMarkup(key, preset.name, SHARED_MENU) : '') : html`<button type="button" class="btn btn--ghost btn--sm" id="vo-${key}-rename" data-action="preset-rename" data-id="${preset.id}" aria-label="Rename: ${preset.name}"><span class="btn__label">Rename</span></button>
+      ${cardMenuMarkup(key, preset.name, ROW_MENU)}`}
     </div>
     <div class="vo-slot vo-preset__error" id="vo-${key}-error" hidden></div>`;
   if (card) return html`<li class="vo-grid__item"><article class="card vo-card vo-card--preset vo-preset" id="vo-${key}" aria-labelledby="vo-${key}-title">${inner}</article></li>`;
@@ -236,7 +238,7 @@ export function createPresets(ctx) {
     const isDefault = list().defaultId === id;
     const ok = await confirm({
       title: `Delete preset “${preset.name}”?`,
-      message: isDefault ? 'It is the default preset, so Speak will open with your last setup instead.' : 'Named voices and recordings it uses are kept.',
+      message: `${preset.shared ? `${SHARED_DELETE} ` : ''}${isDefault ? 'It is the default preset, so Speak will open with your last setup instead.' : 'Named voices and recordings it uses are kept.'}`,
       confirmLabel: 'Delete',
       danger: true,
     });
@@ -263,7 +265,7 @@ export function createPresets(ctx) {
     const key = (button.id.match(/^vo-preset-(.+)-more$/) || [])[1];
     const preset = (list().items || []).find((p) => idPart(p.id) === key);
     if (!preset) return;
-    const run = action === 'rename' ? rename(preset.id, button) : action === 'delete' ? remove(preset.id, button) : null;
+    const run = action === 'rename' && !preset.shared ? rename(preset.id, button) : action === 'delete' ? remove(preset.id, button) : null;
     if (run) run.catch((error) => toast(error?.message || String(error), { kind: 'error' }));
   }
 

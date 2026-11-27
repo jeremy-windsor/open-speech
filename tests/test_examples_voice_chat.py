@@ -86,8 +86,8 @@ def test_insecure_accepts_the_self_signed_certificate_only_for_wss(chat):
     assert chat.tls_context("ws://localhost:8100/v1/realtime", True) is None  # no TLS at all
 
 
-def test_the_api_key_goes_in_a_bearer_header(chat):
-    assert chat.auth_headers("my-secret-key") == {"Authorization": "Bearer my-secret-key"}
+def test_the_api_token_goes_in_a_bearer_header(chat):
+    assert chat.auth_headers("os_my-token") == {"Authorization": "Bearer os_my-token"}
     assert chat.auth_headers("") == {} and chat.auth_headers(None) == {}
 
 
@@ -330,20 +330,20 @@ def test_a_streamed_reply_prints_one_ai_line_that_grows_as_its_sentences_arrive_
 
 
 def test_the_command_line_defaults(chat, monkeypatch):
-    monkeypatch.setenv("OS_API_KEY", "from-the-shell")
+    monkeypatch.setenv("OPEN_SPEECH_TOKEN", "from-the-shell")
     args = chat.parse_args([])
     assert args.url == chat.DEFAULT_URL
     assert args.interrupt is True and args.insecure is False
     assert args.preset is None and args.voice is None and args.model is None
-    assert args.api_key == "from-the-shell"
+    assert args.token == "from-the-shell"
 
 
 def test_the_command_line_options(chat, monkeypatch):
-    monkeypatch.delenv("OS_API_KEY", raising=False)
+    monkeypatch.delenv("OPEN_SPEECH_TOKEN", raising=False)
     args = chat.parse_args(["--url", "https://speech.lan:8100", "--preset", "short-answers", "--voice", "af_heart",
-                            "--no-interrupt", "--insecure", "--api-key", "k"])
+                            "--no-interrupt", "--insecure", "--token", "k"])
     assert (args.url, args.preset, args.voice) == ("https://speech.lan:8100", "short-answers", "af_heart")
-    assert args.interrupt is False and args.insecure is True and args.api_key == "k"
+    assert args.interrupt is False and args.insecure is True and args.token == "k"
 
 
 def test_the_help_gives_the_headphones_advice(chat, capsys):
@@ -409,7 +409,7 @@ def _run_main(chat, monkeypatch, error) -> SystemExit:
 
 
 @pytest.mark.parametrize(("code", "hint"), [
-    (4001, "--api-key"),
+    (4001, "--token"),
     (1008, "OS_WS_ALLOWED_ORIGINS"),
     (4004, "OS_REALTIME_ENABLED"),
 ])
@@ -417,7 +417,7 @@ def test_a_refused_socket_ends_with_its_close_code_and_reason_not_a_traceback(ch
     from src import middleware
 
     reason = {
-        middleware.WS_CLOSE_KEY: middleware.WS_KEY_REFUSED,
+        middleware.WS_CLOSE_KEY: middleware.WS_LOGIN_REFUSED,
         middleware.WS_CLOSE_ORIGIN: middleware.WS_ORIGIN_REFUSED,
         middleware.WS_CLOSE_FEATURE_OFF: "Realtime API is disabled",  # src/routes/realtime.py
     }[code]
@@ -474,7 +474,7 @@ def _stream_refusals():
     from src.streaming import MAX_SAMPLE_RATE, MIN_SAMPLE_RATE
 
     return [
-        (middleware.WS_CLOSE_KEY, middleware.WS_KEY_REFUSED, "--api-key"),
+        (middleware.WS_CLOSE_KEY, middleware.WS_LOGIN_REFUSED, "--token"),
         (middleware.WS_CLOSE_ORIGIN, middleware.WS_ORIGIN_REFUSED, "OS_WS_ALLOWED_ORIGINS"),
         (middleware.WS_CLOSE_ORIGIN, f"Invalid sample_rate: must be {MIN_SAMPLE_RATE}-{MAX_SAMPLE_RATE}",
          "--sample-rate"),
@@ -525,7 +525,7 @@ def test_local_listener_guide_quotes_the_refused_lines_listen_prints(listen, mon
 
     from src import middleware
 
-    key_line = printed[middleware.WS_KEY_REFUSED]
+    key_line = printed[middleware.WS_LOGIN_REFUSED]
     assert any(key_line.startswith(line) and "close code 4001" in line for line in quoted), (
         f"docs/LOCAL-LISTENER.md doesn't quote the wrong-key line {key_line!r}"
     )

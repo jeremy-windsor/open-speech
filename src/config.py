@@ -167,7 +167,6 @@ _DEPRECATED_ENV_MAP: dict[str, str] = {
     # Harness/shared transport settings
     "OS_PORT": "STT_PORT",
     "OS_HOST": "STT_HOST",
-    "OS_API_KEY": "STT_API_KEY",
     "OS_CORS_ORIGINS": "STT_CORS_ORIGINS",
     "OS_TRUST_PROXY": "STT_TRUST_PROXY",
     "OS_MAX_UPLOAD_MB": "STT_MAX_UPLOAD_MB",
@@ -224,6 +223,10 @@ def log_deprecation_warnings(warnings: dict[str, str]) -> None:
 
 # Map: removed env name -> why setting it does nothing
 _OBSOLETE_ENV_VARS: dict[str, str] = {
+    "OS_API_KEY": "OS_API_KEY is no longer used; sign in and create an API token in Settings › Account",
+    "STT_API_KEY": "OS_API_KEY is no longer used; sign in and create an API token in Settings › Account",
+    "OS_AUTH_MODE": "signing in is always required",
+    "OS_AUTH_REQUIRED": "signing in is always required",
     "OS_HISTORY_RETAIN_AUDIO": "history entries never store audio files",
     "OS_HISTORY_MAX_MB": "history entries never store audio files; OS_HISTORY_MAX_ENTRIES bounds history",
 }
@@ -251,8 +254,10 @@ class Settings(BaseSettings):
     # ── Harness / transports (OS_ prefix) ────────────────────────────────────
     os_port: int = 8100
     os_host: str = "0.0.0.0"
-    os_api_key: str = ""
-    os_auth_required: bool = False
+    os_auth_db_path: str = ""  # Empty = auth.db next to OS_STUDIO_DB_PATH
+    os_auth_key_path: str = ""  # Empty = auth.key next to the accounts database
+    os_session_idle_days: int = Field(30, ge=1)
+    os_session_max_days: int = Field(90, ge=1)
     os_auth_failure_limit: int = 10  # Wrong API keys per IP per minute before a 60 s lockout; 0 = off
     os_cors_origins: str = ""  # Empty = same-origin only; "*" or a comma list reopens CORS
     os_ws_allowed_origins: str = ""  # Browser Origins besides this server's own; "*" = any
@@ -349,6 +354,16 @@ class Settings(BaseSettings):
             raise ValueError("OS_LOG_LEVEL must be one of DEBUG, INFO, WARNING or ERROR, in any case")
         return level
 
+    @property
+    def auth_db_path(self) -> Path:
+        """OS_AUTH_DB_PATH, else auth.db in OS_STUDIO_DB_PATH's folder."""
+        return Path(self.os_auth_db_path or Path(self.os_studio_db_path).with_name("auth.db"))
+
+    @property
+    def auth_key_path(self) -> Path:
+        """OS_AUTH_KEY_PATH, else auth.key next to the accounts database."""
+        return Path(self.os_auth_key_path or self.auth_db_path.with_suffix(".key"))
+
     @field_validator("os_gpu_max_big_models")
     @classmethod
     def _gpu_max_big_models(cls, value: str) -> str:
@@ -410,6 +425,8 @@ class Settings(BaseSettings):
     os_stream_chunk_ms: int = 100
     os_stream_endpointing_ms: int = 300
     os_stream_max_connections: int = 10
+    # Close a /v1/audio/stream socket that sends nothing for this many seconds; 0 = never.
+    os_stream_idle_timeout_s: int = 120
 
     # ── VAD (Voice Activity Detection) ───────────────────────────────────────
     stt_vad_enabled: bool = True
@@ -435,6 +452,8 @@ class Settings(BaseSettings):
     tts_voice: str = "af_heart"
     tts_device: str | None = None
     tts_max_input_length: int = 4096
+    # Speech requests one provider holds at once, running and waiting (HTTP speech); more get 429. 0 = no limit.
+    tts_max_queued: int = 16
     tts_default_format: str = "mp3"
     tts_speed: float = 1.0
     tts_preload_models: str = ""
@@ -449,21 +468,22 @@ class Settings(BaseSettings):
     tts_normalize_output: bool = True
     tts_pronunciation_dict: str = ""
     tts_live_enabled: bool = True
-    tts_live_max_connections: int = 1
-    tts_live_idle_timeout_s: int = 300
-    tts_live_max_buffer_chars: int = 8192
-    tts_live_max_pending_segments: int = 3
-    tts_live_max_unacked_seconds: float = 15.0
-    tts_live_audio_frame_ms: int = 50
-    tts_live_segment_idle_ms: int = 250
-    tts_live_max_segment_chars: int = 200
-    tts_live_max_segment_words: int = 20
-    tts_live_sentence_idle_ms: int = 1500
-    tts_live_sentence_max_chars: int = 500
-    tts_live_sentence_max_words: int = 80
-    tts_live_max_pause_s: int = 900
-    tts_live_playback_stall_timeout_s: int = 30
-    tts_live_shutdown_timeout_s: int = 5
+    # Out-of-range values stop startup with a message naming the setting (a frame of 0 ms would divide by zero).
+    tts_live_max_connections: int = Field(1, ge=1)
+    tts_live_idle_timeout_s: int = Field(300, ge=1)
+    tts_live_max_buffer_chars: int = Field(8192, ge=1)
+    tts_live_max_pending_segments: int = Field(3, ge=1)
+    tts_live_max_unacked_seconds: float = Field(15.0, gt=0, allow_inf_nan=False)
+    tts_live_audio_frame_ms: int = Field(50, ge=10, le=1000)
+    tts_live_segment_idle_ms: int = Field(250, ge=0)
+    tts_live_max_segment_chars: int = Field(200, ge=1)
+    tts_live_max_segment_words: int = Field(20, ge=1)
+    tts_live_sentence_idle_ms: int = Field(1500, ge=0)
+    tts_live_sentence_max_chars: int = Field(500, ge=1)
+    tts_live_sentence_max_words: int = Field(80, ge=1)
+    tts_live_max_pause_s: int = Field(900, ge=1)
+    tts_live_playback_stall_timeout_s: int = Field(30, ge=1)
+    tts_live_shutdown_timeout_s: int = Field(5, ge=0)
 
     # ── Reader (books and documents read aloud) ──────────────────────────────
     reader_enabled: bool = True
@@ -509,10 +529,6 @@ class Settings(BaseSettings):
     @property
     def stt_host(self) -> str:
         return self.os_host
-
-    @property
-    def stt_api_key(self) -> str:
-        return self.os_api_key
 
     @property
     def stt_cors_origins(self) -> str:

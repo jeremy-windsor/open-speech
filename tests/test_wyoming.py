@@ -900,16 +900,13 @@ class TestTTSHandler:
         mock_tts_router.synthesize.assert_not_called()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("failing", ["_pronunciation_dict", "_tts_cache"])
-    async def test_failure_before_synthesis_sends_error_event(self, mock_tts_router, monkeypatch, failing):
-        # The dictionary and the cache lookup run before synthesis; a failure there must
-        # still end the request with an error event, or the client waits on a silent socket.
+    async def test_failure_before_synthesis_sends_error_event(self, mock_tts_router, monkeypatch):
+        # The dictionary runs before synthesis; a failure there must still end the request with an
+        # error event, or the client waits on a silent socket.
         from src.wyoming import tts_handler
-        monkeypatch.setattr(tts_handler, "settings", _make_mock_settings(tts_cache_enabled=True))
         broken = MagicMock()
         broken.apply.side_effect = RuntimeError("bad replacement template")
-        broken.get.side_effect = PermissionError(13, "Permission denied")
-        monkeypatch.setattr(tts_handler, failing, broken)
+        monkeypatch.setattr(tts_handler, "_pronunciation_dict", broken)
         events: list[Event] = []
 
         async def capture(event):
@@ -970,109 +967,41 @@ def _constant_router(sample_rate: int, seconds: float = 1.0):
     return router
 
 
-class TestTTSCache:
-    @pytest.fixture
-    def cache(self, tmp_path, monkeypatch):
-        from src.cache.tts_cache import TTSCache
+class TestNoRecord:
+    """Wyoming has no sign-in, so what it says is kept nowhere: not in the speech cache, even with
+    TTS_CACHE_ENABLED on, and not in History."""
+
+    @pytest.mark.asyncio
+    async def test_a_synthesis_writes_nothing_to_the_speech_cache_and_reads_nothing_from_it(self, tmp_path, monkeypatch):
+        from src import main as main_module
         from src.wyoming import tts_handler
 
-        cache = TTSCache(str(tmp_path / "tts-cache"), 50, enabled=True)
-        monkeypatch.setattr(tts_handler, "_tts_cache", cache)
         monkeypatch.setattr(tts_handler, "settings", _make_mock_settings(
-            tts_cache_enabled=True, tts_model="piper/test",
-            tts_trim_silence=True, tts_normalize_output=True,
+            tts_cache_enabled=True, tts_model="piper/test", tts_trim_silence=True, tts_normalize_output=True,
         ))
-        return cache
-
-    @pytest.mark.asyncio
-    async def test_native_rate_audio_is_cached_as_24khz_pcm(self, cache):
-        from src.wyoming import tts_handler
-
-        await tts_handler.handle_synthesize(
-            text="hello", voice="v1", tts_router=_constant_router(22050),
-            write_event=AsyncMock(),
-        )
-
-        cached = cache.get(text="hello", voice="v1", speed=1.0, fmt="pcm", model="piper/test")
-        assert cached is not None
-        assert len(cached) // 2 == 24000  # one second of 24 kHz PCM16
-
-    @pytest.mark.asyncio
-    async def test_cache_hit_plays_cached_pcm_as_24khz(self, cache):
-        from src.wyoming import tts_handler
-
-        one_second_24k = np.full(24000, 8000, dtype=np.int16).tobytes()
-        cache.set(text="hello", voice="v1", speed=1.0, fmt="pcm", model="piper/test", audio=one_second_24k)
+        cache = main_module.tts_cache
+        monkeypatch.setattr(cache, "enabled", True)
+        monkeypatch.setattr(cache, "cache_dir", tmp_path / "tts-cache")
+        (tmp_path / "tts-cache").mkdir()
+        cache.set(text="hello", voice="v1", speed=1.0, fmt="pcm", model="piper/test",
+                  audio=np.full(24000, 8000, dtype=np.int16).tobytes())
+        before = sorted(p.name for p in (tmp_path / "tts-cache").rglob("*"))
+        assert before, "the speech cache holds an entry Wyoming could have played"
         router = _constant_router(22050)
-        events: list[Event] = []
 
-        async def capture(event):
-            events.append(event)
+        await tts_handler.handle_synthesize(text="hello", voice="v1", tts_router=router, write_event=AsyncMock())
+        await tts_handler.handle_synthesize(text="goodbye", voice="v1", tts_router=router, write_event=AsyncMock())
 
-        await tts_handler.handle_synthesize(
-            text="hello", voice="v1", tts_router=router, write_event=capture,
-        )
+        assert router.synthesize.call_count == 2, "a cached entry is not played either"
+        assert sorted(p.name for p in (tmp_path / "tts-cache").rglob("*")) == before
 
-        router.synthesize.assert_not_called()
-        samples = sum(
-            len(AudioChunk.from_event(e).audio) // 2 for e in events if AudioChunk.is_type(e.type)
-        )
-        assert samples == 16000  # one second at Wyoming's 16 kHz
+    def test_the_wyoming_code_keeps_no_cache_or_history(self):
+        import pathlib
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("setting", ["tts_trim_silence", "tts_normalize_output"])
-    async def test_cache_entry_is_keyed_by_post_processing_settings(self, cache, monkeypatch, setting):
-        # A restart with another TTS_TRIM_SILENCE or TTS_NORMALIZE_OUTPUT must not replay
-        # audio shaped the old way.
-        from src.wyoming import tts_handler
-
-        router = _constant_router(22050)
-        await tts_handler.handle_synthesize(
-            text="hello", voice="v1", tts_router=router, write_event=AsyncMock(),
-        )
-        monkeypatch.setattr(tts_handler.settings, setting, False)
-        await tts_handler.handle_synthesize(
-            text="hello", voice="v1", tts_router=router, write_event=AsyncMock(),
-        )
-
-        assert router.synthesize.call_count == 2
-
-    def test_speech_pcm_cache_hit_after_wyoming_synthesis_is_24khz(self, tmp_path, monkeypatch):
-        from fastapi.testclient import TestClient
-
-        from src import main as main_module
-        from src.cache.tts_cache import TTSCache
-        from src.wyoming import tts_handler
-
-        # Production: both transports read one settings object and one TTS_CACHE_DIR.
-        cache_dir = str(tmp_path / "tts-cache")
-        monkeypatch.setattr(tts_handler, "_tts_cache", TTSCache(cache_dir, 50, enabled=True))
-        monkeypatch.setattr(main_module, "tts_cache", TTSCache(cache_dir, 50, enabled=True))
-        monkeypatch.setattr(main_module.settings, "tts_cache_enabled", True)
-        monkeypatch.setattr(main_module.settings, "tts_model", "piper/test")
-        router = _constant_router(22050)
-        monkeypatch.setattr(main_module, "tts_router", router)
-
-        asyncio.run(asyncio.wait_for(tts_handler.handle_synthesize(
-            text="hello", voice="v1", tts_router=router, write_event=AsyncMock(),
-        ), timeout=30))
-        response = TestClient(main_module.app).post("/v1/audio/speech", json={
-            "model": "piper/test", "input": "hello", "voice": "v1", "response_format": "pcm",
-        })
-
-        assert response.status_code == 200
-        assert response.headers.get("x-cache") == "HIT"
-        assert len(response.content) // 2 == 24000  # one second at 24 kHz
-
-    def test_wyoming_and_speech_share_one_cache_instance(self):
-        # One TTSCache per directory: its lock orders every write and eviction, and two
-        # instances on one directory evict under each other's renames.
-        from src import main as main_module
-        from src.cache.tts_cache import get_shared_tts_cache
-        from src.wyoming import tts_handler
-
-        assert tts_handler._tts_cache is main_module.tts_cache
-        assert main_module.tts_cache is get_shared_tts_cache(main_module.settings.tts_cache_dir)
+        folder = pathlib.Path(__file__).resolve().parents[1] / "src" / "wyoming"
+        for name in ("server.py", "stt_handler.py", "tts_handler.py"):
+            source = (folder / name).read_text(encoding="utf-8")
+            assert "tts_cache" not in source and "history" not in source.lower(), name
 
 
 # ---------------------------------------------------------------------------
@@ -1212,14 +1141,55 @@ class TestEventHandler:
         assert "voice not available" in Error.from_event(events[0]).text
 
     @pytest.mark.asyncio
+    async def test_audio_start_begins_a_new_stream_without_audio_left_from_an_abandoned_one(
+        self, mock_stt_router, mock_tts_router,
+    ):
+        import numpy as np
+
+        mock_stt_router.transcribe.return_value = {"text": "one second"}
+        handler = self._make_handler(mock_stt_router, mock_tts_router, tts_enabled=False)
+        three_seconds = np.full(48000, 1000, dtype="<i2").tobytes()
+        one_second = np.full(16000, 1000, dtype="<i2").tobytes()
+
+        await handler.handle_event(Transcribe().event())
+        await handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
+        await handler.handle_event(AudioChunk(rate=16000, width=2, channels=1, audio=three_seconds).event())
+        # abandoned: no audio-stop; a new stream starts
+        await handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
+        await handler.handle_event(AudioChunk(rate=16000, width=2, channels=1, audio=one_second).event())
+        await handler.handle_event(AudioStop().event())
+
+        assert mock_stt_router.transcribe.call_count == 1
+        wav = mock_stt_router.transcribe.call_args.kwargs["audio"]
+        import io
+        import wave
+
+        with wave.open(io.BytesIO(wav), "rb") as decoded:
+            assert decoded.getnframes() <= 16000  # the one second, not four
+
+    @pytest.mark.asyncio
+    async def test_chunks_of_one_stream_in_two_formats_are_refused(self, mock_stt_router, mock_tts_router):
+        handler = self._make_handler(mock_stt_router, mock_tts_router, tts_enabled=False)
+        await handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
+        await handler.handle_event(AudioChunk(rate=16000, width=2, channels=1, audio=b"\x10\x00" * 1600).event())
+        keep_open = await handler.handle_event(
+            AudioChunk(rate=8000, width=2, channels=1, audio=b"\x10\x00" * 800).event()
+        )
+
+        assert keep_open is False
+        error = Error.from_event(handler.write_event.call_args_list[-1][0][0])
+        assert error.code == "unsupported_audio" and "share one rate" in error.text
+        mock_stt_router.transcribe.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_transcribe_failure_sends_error_event_and_ends_connection(
         self, mock_stt_router, mock_tts_router,
     ):
         # An empty transcript would read as "nothing recognized"; HTTP STT answers 5xx.
-        mock_stt_router.transcribe.side_effect = RuntimeError("model 'missing/model' failed to load")
+        mock_stt_router.transcribe.side_effect = RuntimeError("model 'Systran/faster-whisper-tiny' failed to load")
         handler = self._make_handler(mock_stt_router, mock_tts_router, tts_enabled=False)
 
-        await handler.handle_event(Transcribe(name="missing/model").event())
+        await handler.handle_event(Transcribe(name="Systran/faster-whisper-tiny").event())
         await handler.handle_event(AudioStart(rate=16000, width=2, channels=1).event())
         await handler.handle_event(AudioChunk(rate=16000, width=2, channels=1, audio=b"\x10\x00" * 1600).event())
         assert await handler.handle_event(AudioStop().event()) is False
@@ -2000,11 +1970,27 @@ class TestFirstUseFetch:
         first_use_router.release.set()
 
         async with _tcp_server(first_use_router.router, mock_tts_router) as port:
-            received = await _exchange(port, _voice_command("//attacker/share/model"))
+            received = await _exchange(port, _voice_command(_UNCACHED_WHISPER))
 
         assert [(e.type, e.data.get("code")) for e in received] == [("error", "ValueError")]
         assert "is not allowed" in Error.from_event(received[0]).text
         assert first_use_router.downloads == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("model", ["someone-on-the-lan/any-repo-they-like", "//attacker/share/model", "large-v3"])
+    async def test_a_model_the_server_does_not_offer_is_refused_and_never_fetched(
+        self, first_use_router, mock_tts_router, model,
+    ):
+        # Wyoming has no authentication: a name outside the registry, STT_MODEL and the loaded models must not make
+        # the server download or load anything.
+        first_use_router.release.set()
+
+        async with _tcp_server(first_use_router.router, mock_tts_router) as port:
+            received = await _exchange(port, _voice_command(model))
+
+        assert [(e.type, e.data.get("code")) for e in received] == [("error", "unknown_model")]
+        assert first_use_router.downloads == []
+        assert not first_use_router.router.is_model_loaded(model)
 
 
 # ---------------------------------------------------------------------------

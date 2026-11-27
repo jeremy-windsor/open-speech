@@ -46,6 +46,7 @@
   <link rel="modulepreload" href="/static/js/core/format.js">
   <link rel="modulepreload" href="/static/js/core/icons.js">
   <link rel="modulepreload" href="/static/js/core/models.js">
+  <link rel="modulepreload" href="/static/js/core/passkeys.js">
   <link rel="modulepreload" href="/static/js/core/pcm.js">
   <link rel="modulepreload" href="/static/js/core/prefs.js">
   <link rel="modulepreload" href="/static/js/core/router.js">
@@ -64,6 +65,7 @@
   <link rel="modulepreload" href="/static/js/shell/more-sheet.js">
   <link rel="modulepreload" href="/static/js/shell/nav.js">
   <link rel="modulepreload" href="/static/js/shell/shortcuts-sheet.js">
+  <link rel="modulepreload" href="/static/js/shell/signin.js">
   <link rel="modulepreload" href="/static/js/shell/status-chip.js">
   <link rel="modulepreload" href="/static/js/shell/view-host.js">
   <!-- preload:end -->
@@ -114,6 +116,7 @@
       <svg class="ico banner__icon" data-icon="offline" aria-hidden="true" focusable="false" hidden><use href="/static/icons/sprite.svg#i-offline"></use></svg>
       <svg class="ico banner__icon" data-icon="key" aria-hidden="true" focusable="false" hidden><use href="/static/icons/sprite.svg#i-key"></use></svg>
       <svg class="ico banner__icon" data-icon="lock" aria-hidden="true" focusable="false" hidden><use href="/static/icons/sprite.svg#i-lock"></use></svg>
+      <svg class="ico banner__icon" data-icon="refresh" aria-hidden="true" focusable="false" hidden><use href="/static/icons/sprite.svg#i-refresh"></use></svg>
       <div class="banner__content" id="app-conn-banner-content"></div>
     </div>
     <div id="app-boot-error" class="banner banner--error" role="alert" hidden></div>
@@ -153,6 +156,67 @@
     </ul>
   </nav>
 </div>
+
+<!-- Sign-in (js/shell/signin.js): shown over the app while nobody is signed in, or while the
+     account must change its password; the app behind it is inert. -->
+<section class="signin" id="app-signin" aria-labelledby="app-signin-title" hidden>
+  <div class="card signin__card">
+    <h2 class="signin__title" id="app-signin-title" tabindex="-1">Sign in to Open Speech</h2>
+    <form class="signin__form" id="app-signin-form" novalidate>
+      <div class="field">
+        <label class="field__label" for="app-signin-user">User name</label>
+        <input class="input" id="app-signin-user" name="username" type="text" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="64">
+      </div>
+      <div class="field">
+        <label class="field__label" for="app-signin-password">Password</label>
+        <input class="input" id="app-signin-password" name="password" type="password" autocomplete="current-password" maxlength="128">
+      </div>
+      <p class="field__error" id="app-signin-error" hidden></p>
+      <button type="submit" class="btn btn--primary btn--block" id="app-signin-submit"><span class="btn__label">Sign in</span></button>
+    </form>
+    <form class="signin__form" id="app-signin-change" novalidate hidden>
+      <p class="signin__text" id="app-signin-change-text">Choose a new password before you go on. It needs 12 to 128 characters; a few words make a good one.</p>
+      <div class="field">
+        <label class="field__label" for="app-signin-current">Current password</label>
+        <input class="input" id="app-signin-current" type="password" autocomplete="current-password" maxlength="128">
+      </div>
+      <div class="field">
+        <label class="field__label" for="app-signin-new">New password</label>
+        <input class="input" id="app-signin-new" type="password" autocomplete="new-password" maxlength="128" aria-describedby="app-signin-change-text">
+      </div>
+      <div class="field">
+        <label class="field__label" for="app-signin-repeat">Repeat the new password</label>
+        <input class="input" id="app-signin-repeat" type="password" autocomplete="new-password" maxlength="128">
+      </div>
+      <p class="field__error" id="app-signin-change-error" hidden></p>
+      <div class="signin__actions">
+        <button type="submit" class="btn btn--primary" id="app-signin-change-submit"><span class="btn__label">Change password</span></button>
+        <button type="button" class="btn btn--ghost" id="app-signin-change-signout"><span class="btn__label">Sign out</span></button>
+      </div>
+    </form>
+    <form class="signin__form" id="app-signin-second" novalidate hidden>
+      <p class="signin__text" id="app-signin-second-text">Enter the 6-digit code from your authenticator app.</p>
+      <div class="field" id="app-signin-code-field">
+        <label class="field__label" for="app-signin-code">Code</label>
+        <input class="input" id="app-signin-code" type="text" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" maxlength="10" aria-describedby="app-signin-second-text">
+      </div>
+      <div class="field" id="app-signin-recovery-field" hidden>
+        <label class="field__label" for="app-signin-recovery">Recovery code</label>
+        <input class="input" id="app-signin-recovery" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="32">
+      </div>
+      <p class="signin__text" id="app-signin-passkey-note" hidden></p>
+      <p class="field__error" id="app-signin-second-error" hidden></p>
+      <div class="signin__actions">
+        <button type="submit" class="btn btn--primary" id="app-signin-second-submit"><span class="btn__label">Continue</span></button>
+        <button type="button" class="btn btn--secondary" id="app-signin-passkey" hidden><span class="btn__label">Use a passkey</span></button>
+      </div>
+      <div class="signin__actions">
+        <button type="button" class="btn btn--ghost" id="app-signin-use-recovery"><span class="btn__label">Use a recovery code</span></button>
+        <button type="button" class="btn btn--ghost" id="app-signin-second-back"><span class="btn__label">Start over</span></button>
+      </div>
+    </form>
+  </div>
+</section>
 
 <dialog class="sheet" id="app-more-sheet" aria-labelledby="app-more-title">
   <div class="sheet__head"><h2 id="app-more-title">More</h2><button type="button" class="icon-btn" data-close aria-label="Close"><svg class="ico" aria-hidden="true" focusable="false"><use href="/static/icons/sprite.svg#i-x"></use></svg></button></div>

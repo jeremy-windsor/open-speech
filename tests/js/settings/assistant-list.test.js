@@ -13,8 +13,8 @@ afterEach(() => t?.env?.restore());
 
 const FIELDS = ['url', 'api_key', 'model', 'verify_tls', 'template_kwargs', 'max_tokens_field', 'extra_body', 'stream'];
 const DEFAULTS = Object.freeze({ url: '', api_key: '', model: '', verify_tls: true, template_kwargs: false, max_tokens_field: 'max_tokens', extra_body: {}, stream: true });
-const HERMES = 'http://hermes.lan:8642/v1';
-const STRATA = 'http://strata.lan:9000/v1';
+const LAPTOP = 'http://laptop.lan:8081/v1';
+const OFFICE = 'http://office.lan:9000/v1';
 const TUNABLE = [
   'model', 'system_prompt', 'user_template', 'thinking', 'reasoning_effort', 'thinking_budget', 'show_thinking',
   'max_tokens', 'temperature', 'top_p', 'timeout_s', 'history_turns', 'fillers', 'filler_after_ms',
@@ -97,7 +97,7 @@ function fakeServer({ env = {}, assistants = [], active = null, locked = false, 
     'GET /api/assistant/connection': () => json(200, usedView()),
     'POST /api/assistant/connection/check': (req) => {
       state.connChecks.push(req.json);
-      return json(200, { reachable: true, status: 200, models: ['hermes-agent'], listed: true, elapsed_ms: 12 });
+      return json(200, { reachable: true, status: 200, models: ['laptop-agent'], listed: true, elapsed_ms: 12 });
     },
     'GET /api/assistant/assistants': () => json(200, {
       active: state.locked ? null : state.active, locked: state.locked,
@@ -151,15 +151,15 @@ function fakeServer({ env = {}, assistants = [], active = null, locked = false, 
       state.checks.push({ id: req.params.id, body: req.json });
       if (!find(req.params.id)) return missing();
       if (state.checkAnswer) return state.checkAnswer(req.params.id);
-      return json(200, { reachable: true, status: 200, models: ['hermes-agent', 'qwen3'], listed: true, elapsed_ms: 42 });
+      return json(200, { reachable: true, status: 200, models: ['laptop-agent', 'qwen3'], listed: true, elapsed_ms: 42 });
     },
   };
   return { routes, state };
 }
 
 const TWO = Object.freeze([
-  { id: 'a-hermes', name: 'Hermes', saved: { url: HERMES, model: 'hermes-agent', api_key: 'sk-hermes' } },
-  { id: 'a-strata', name: 'Strata', saved: { url: STRATA, model: 'strata-1' } },
+  { id: 'a-laptop', name: 'Laptop', saved: { url: LAPTOP, model: 'laptop-agent', api_key: 'sk-laptop' } },
+  { id: 'a-office', name: 'Office', saved: { url: OFFICE, model: 'office-1' } },
 ]);
 
 async function mountList(options = {}) {
@@ -211,37 +211,37 @@ describe('saved assistants: pure parts', () => {
   it('core/assistants: the list answer keeps well-formed assistants and marks the one in use; hostOf; a preset uses its own while saved, else the one in use', async () => {
     installBrowserEnv();
     const A = await importFresh('core/assistants.js');
-    const list = A.normalizeList({ active: 'b', locked: false, assistants: [{ id: 'a', name: 'Hermes', active: true }, { id: 'b', name: 'Strata' }, { name: 'no id' }, null] });
+    const list = A.normalizeList({ active: 'b', locked: false, assistants: [{ id: 'a', name: 'Laptop', active: true }, { id: 'b', name: 'Office' }, { name: 'no id' }, null] });
     assert.deepEqual(list.assistants.map((a) => [a.id, a.active]), [['a', false], ['b', true]], '`active` names the one in use');
     assert.equal(list.active, 'b');
     assert.equal(A.normalizeList({ active: 'gone', assistants: [{ id: 'a', name: 'A', active: true }] }).active, 'a', 'an unknown id falls back to the flag');
     assert.deepEqual(A.normalizeList(null), { active: null, locked: false, assistants: [], env: null });
-    assert.deepEqual(A.normalizeList({ assistants: [], env: { url: HERMES } }).env, { url: HERMES }, 'the .env connection when given');
-    assert.equal(A.hostOf(HERMES), 'hermes.lan:8642');
+    assert.deepEqual(A.normalizeList({ assistants: [], env: { url: LAPTOP } }).env, { url: LAPTOP }, 'the .env connection when given');
+    assert.equal(A.hostOf(LAPTOP), 'laptop.lan:8081');
     assert.equal(A.hostOf('ftp://x/y'), '');
     assert.equal(A.hostOf(''), '');
-    assert.equal(A.assistantForPreset(list, 'a').name, 'Hermes');
-    assert.equal(A.assistantForPreset(list, '').name, 'Strata', '"" is the one in use');
-    assert.equal(A.assistantForPreset(list, 'gone').name, 'Strata', 'one no longer saved: the one in use');
+    assert.equal(A.assistantForPreset(list, 'a').name, 'Laptop');
+    assert.equal(A.assistantForPreset(list, '').name, 'Office', '"" is the one in use');
+    assert.equal(A.assistantForPreset(list, 'gone').name, 'Office', 'one no longer saved: the one in use');
     assert.equal(A.assistantForPreset(null, 'a'), null, 'nothing saved');
   });
 
   it('connection logic: a new assistant\'s Check sends every field (untouched ones null); Revert nulls only the saved fields; the .env values from the list; the name offered; the row\'s line; a 422 on the name', async () => {
     installBrowserEnv();
     const C = await importFresh('views/settings/assistant-connection-logic.js');
-    const base = { url: HERMES, model: '', verify_tls: true, template_kwargs: false, max_tokens_field: 'max_tokens', extra_body: {}, stream: true, api_key_set: false, sources: {} };
-    const values = { ...C.viewValues(base), model: 'hermes-agent' };
+    const base = { url: LAPTOP, model: '', verify_tls: true, template_kwargs: false, max_tokens_field: 'max_tokens', extra_body: {}, stream: true, api_key_set: false, sources: {} };
+    const values = { ...C.viewValues(base), model: 'laptop-agent' };
     assert.deepEqual(C.candidateBody(base, values, ' sk-1 '), {
-      model: 'hermes-agent', api_key: 'sk-1', url: null, verify_tls: null, template_kwargs: null, max_tokens_field: null, extra_body: null, stream: null,
+      model: 'laptop-agent', api_key: 'sk-1', url: null, verify_tls: null, template_kwargs: null, max_tokens_field: null, extra_body: null, stream: null,
     });
     assert.equal(C.candidateBody(base, C.viewValues(base), '').api_key, null, 'no key typed: the .env key');
     assert.deepEqual(C.revertBody({ sources: { url: 'saved', model: 'env', api_key: 'saved' } }), { url: null, api_key: null });
-    assert.equal(C.suggestName({ model: 'hermes-agent', url: HERMES }, []), 'hermes-agent');
-    assert.equal(C.suggestName({ model: '', url: HERMES }, []), 'hermes.lan:8642');
+    assert.equal(C.suggestName({ model: 'laptop-agent', url: LAPTOP }, []), 'laptop-agent');
+    assert.equal(C.suggestName({ model: '', url: LAPTOP }, []), 'laptop.lan:8081');
     assert.equal(C.suggestName({ model: '', url: '' }, []), 'Assistant');
-    assert.equal(C.suggestName({ model: 'Hermes' }, ['hermes', 'HERMES 2']), 'Hermes 3', 'unique ignoring case');
+    assert.equal(C.suggestName({ model: 'Laptop' }, ['laptop', 'LAPTOP 2']), 'Laptop 3', 'unique ignoring case');
     assert.equal(C.suggestName({ model: 'x'.repeat(80) }, []).length, 60);
-    assert.equal(C.assistantMeta({ url: HERMES, model: 'hermes-agent' }), 'hermes.lan:8642 · hermes-agent');
+    assert.equal(C.assistantMeta({ url: LAPTOP, model: 'laptop-agent' }), 'laptop.lan:8081 · laptop-agent');
     assert.equal(C.assistantMeta({ url: '', model: '' }), 'No server URL · the AI server picks the model');
     assert.deepEqual(C.fieldProblem('name', 'name must be 1 to 60 characters'), { field: 'name', text: 'Name must be 1 to 60 characters.' });
     assert.equal(C.NAME_MAX_CHARS, 60);
@@ -250,22 +250,22 @@ describe('saved assistants: pure parts', () => {
   it('a preset\'s assistant ("" is the one in use): a save sends it only when changed, to a server whose presets have it; a copy keeps it; Test never sends it; the status names the one in use', async () => {
     installBrowserEnv();
     const L = await importFresh('views/settings/assistant-logic.js');
-    const view = { id: 'mine', name: 'Mine', builtin: false, inherited: [...TUNABLE], assistant: 'a-strata' };
+    const view = { id: 'mine', name: 'Mine', builtin: false, inherited: [...TUNABLE], assistant: 'a-office' };
     const values = L.presetValues(view);
-    assert.equal(values.assistant, 'a-strata');
+    assert.equal(values.assistant, 'a-office');
     assert.equal(L.presetValues({ id: 'x' }).assistant, '');
     assert.equal(L.isDirty(view, values), false);
     assert.equal(L.isDirty(view, { ...values, assistant: '' }), true);
     assert.equal('assistant' in L.saveBody(view, values), false, 'unchanged: left out');
     assert.equal(L.saveBody(view, { ...values, assistant: '' }).assistant, '', 'back to the one in use');
-    assert.equal(L.saveBody(view, values, { copy: true }).assistant, 'a-strata', 'a copy keeps it');
+    assert.equal(L.saveBody(view, values, { copy: true }).assistant, 'a-office', 'a copy keeps it');
     const { assistant: _gone, ...older } = view;
-    assert.equal('assistant' in L.saveBody(older, { ...values, assistant: 'a-hermes' }), false, 'an older server has no such field');
+    assert.equal('assistant' in L.saveBody(older, { ...values, assistant: 'a-laptop' }), false, 'an older server has no such field');
     assert.equal('assistant' in L.testBody('mine', '', values).overrides, false, 'not to a server without it');
-    assert.equal(L.testBody('mine', '', values, { assistant: true }).overrides.assistant, 'a-strata');
+    assert.equal(L.testBody('mine', '', values, { assistant: true }).overrides.assistant, 'a-office');
     assert.equal(L.testBody('mine', '', { ...values, assistant: '' }, { assistant: true }).overrides.assistant, null, 'the one in use');
     assert.equal(L.FIELD_LABELS.assistant, 'Assistant');
-    const on = { enabled: true, host: 'hermes.lan:8642', model: 'hermes-agent', assistant: { id: 'a-hermes', name: 'Hermes' } };
+    const on = { enabled: true, host: 'laptop.lan:8081', model: 'laptop-agent', assistant: { id: 'a-laptop', name: 'Laptop' } };
     assert.deepEqual(L.statusFacts(on, { brief: true }).map((f) => f.term), ['Status', 'Assistant in use', 'AI server', 'Default model']);
     assert.deepEqual(L.statusFacts({ ...on, assistant: null }, { brief: true }).map((f) => f.term), ['Status', 'AI server', 'Default model']);
   });
@@ -280,20 +280,20 @@ describe('settings/assistant-list: the list', () => {
     const section = $('se-assistant-title').closest('section');
     assert.deepEqual(section.querySelectorAll('#se-ai-assts, #se-ai-conn, #se-ai-editor').map((el) => el.id), ['se-ai-assts', 'se-ai-conn', 'se-ai-editor']);
     assert.deepEqual(rows(), [
-      { id: 'a-hermes', name: 'Hermes', badges: ['In use', 'Editing'], meta: 'hermes.lan:8642 · hermes-agent', actions: ['Edit', 'Check', 'Delete'] },
-      { id: 'a-strata', name: 'Strata', badges: [], meta: 'strata.lan:9000 · strata-1', actions: ['Use', 'Edit', 'Check', 'Delete'] },
+      { id: 'a-laptop', name: 'Laptop', badges: ['In use', 'Editing'], meta: 'laptop.lan:8081 · laptop-agent', actions: ['Edit', 'Check', 'Delete'] },
+      { id: 'a-office', name: 'Office', badges: [], meta: 'office.lan:9000 · office-1', actions: ['Use', 'Edit', 'Check', 'Delete'] },
     ]);
-    assert.equal(button('a-strata', 'ai-asst-use').getAttribute('aria-label'), 'Use Strata');
-    assert.equal(button('a-hermes', 'ai-asst-delete').getAttribute('aria-label'), 'Delete Hermes');
+    assert.equal(button('a-office', 'ai-asst-use').getAttribute('aria-label'), 'Use Office');
+    assert.equal(button('a-laptop', 'ai-asst-delete').getAttribute('aria-label'), 'Delete Laptop');
     assert.equal(shown('se-ai-assts-empty'), false);
     assert.equal(shown('se-ai-conn-name-field'), true);
-    assert.equal($('se-ai-conn-name').value, 'Hermes');
-    assert.equal($('se-ai-conn-url').value, HERMES);
-    assert.equal(textOf($('se-ai-conn-target')), 'Editing “Hermes”, the assistant in use.');
+    assert.equal($('se-ai-conn-name').value, 'Laptop');
+    assert.equal($('se-ai-conn-url').value, LAPTOP);
+    assert.equal(textOf($('se-ai-conn-target')), 'Editing “Laptop”, the assistant in use.');
     assert.equal(textOf($('se-ai-conn-key-state')), 'Set');
     assert.equal(shown('se-ai-conn-cancel'), false);
     assert.equal($('se-ai-conn-save').getAttribute('aria-disabled'), 'true');
-    assert.equal(facts()['Assistant in use'], 'Hermes');
+    assert.equal(facts()['Assistant in use'], 'Laptop');
     assert.equal(t.server.checks.length + t.server.connChecks.length, 0, 'loading checks nothing');
     assert.equal(t.env.fetch.callsTo('GET /api/assistant/connection').length, 0, 'the list holds the connection');
     assertAccessibleNames($('se-ai-assts'));
@@ -305,15 +305,15 @@ describe('settings/assistant-list: the list', () => {
     let told = 0;
     const off = store.on('assistants:changed', () => { told += 1; });
     const before = t.env.fetch.callsTo('GET /api/assistant').length;
-    await press(button('a-strata', 'ai-asst-use'));
+    await press(button('a-office', 'ai-asst-use'));
     off();
-    assert.deepEqual(t.server.activates, ['a-strata']);
-    assert.deepEqual(rows().map((r) => [r.name, r.badges]), [['Hermes', ['Editing']], ['Strata', ['In use']]]);
-    assert.equal(textOf($('se-ai-conn-target')), 'Editing “Hermes”.', 'the form still edits Hermes');
-    assert.deepEqual(toasts(t), [{ kind: 'success', text: '“Strata” is in use' }]);
+    assert.deepEqual(t.server.activates, ['a-office']);
+    assert.deepEqual(rows().map((r) => [r.name, r.badges]), [['Laptop', ['Editing']], ['Office', ['In use']]]);
+    assert.equal(textOf($('se-ai-conn-target')), 'Editing “Laptop”.', 'the form still edits Laptop');
+    assert.deepEqual(toasts(t), [{ kind: 'success', text: '“Office” is in use' }]);
     assert.ok(t.env.fetch.callsTo('GET /api/assistant').length > before, 'the status loads again');
-    assert.equal(facts()['Assistant in use'], 'Strata');
-    assert.equal(t.doc.activeElement, button('a-strata', 'ai-asst-edit'));
+    assert.equal(facts()['Assistant in use'], 'Office');
+    assert.equal(t.doc.activeElement, button('a-office', 'ai-asst-edit'));
     assert.equal(told, 1, 'the other views hear of it');
   });
 
@@ -321,7 +321,7 @@ describe('settings/assistant-list: the list', () => {
     await mountList({ assistants: TWO });
     const lists = t.env.fetch.callsTo('GET /api/assistant/assistants').length;
     const statuses = t.env.fetch.callsTo('GET /api/assistant').length;
-    await press(button('a-strata', 'ai-asst-use'));
+    await press(button('a-office', 'ai-asst-use'));
     for (let i = 0; i < 3; i += 1) await settle(t.env);
     assert.equal(t.env.fetch.callsTo('GET /api/assistant/assistants').length - lists, 1);
     assert.equal(t.env.fetch.callsTo('GET /api/assistant').length - statuses, 1);
@@ -329,23 +329,23 @@ describe('settings/assistant-list: the list', () => {
 
   it('Edit fills the form with that assistant and focuses its Name; Save sends only what changed (a new name too) to PUT …/{id}; a name another has is refused on the Name field', async () => {
     await mountList({ assistants: TWO });
-    await press(button('a-strata', 'ai-asst-edit'));
-    assert.equal($('se-ai-conn-name').value, 'Strata');
-    assert.equal($('se-ai-conn-url').value, STRATA);
-    assert.equal(textOf($('se-ai-conn-target')), 'Editing “Strata”.');
+    await press(button('a-office', 'ai-asst-edit'));
+    assert.equal($('se-ai-conn-name').value, 'Office');
+    assert.equal($('se-ai-conn-url').value, OFFICE);
+    assert.equal(textOf($('se-ai-conn-target')), 'Editing “Office”.');
     assert.equal(textOf($('se-ai-conn-key-state')), 'Not set');
     assert.equal(t.doc.activeElement, $('se-ai-conn-name'));
     assert.deepEqual(rows().map((r) => r.badges), [['In use'], ['Editing']]);
-    t.env.input($('se-ai-conn-model'), 'strata-2');
-    t.env.input($('se-ai-conn-name'), 'Strata AI');
+    t.env.input($('se-ai-conn-model'), 'office-2');
+    t.env.input($('se-ai-conn-name'), 'Office AI');
     assert.equal(shown('se-ai-conn-dirty'), true);
     await press($('se-ai-conn-save'));
-    assert.deepEqual(t.server.puts, [{ id: 'a-strata', body: { model: 'strata-2', name: 'Strata AI' } }]);
-    assert.deepEqual(toasts(t), [{ kind: 'success', text: 'Saved “Strata AI”' }]);
-    assert.equal(rows()[1].name, 'Strata AI');
-    assert.equal(rows()[1].meta, 'strata.lan:9000 · strata-2');
+    assert.deepEqual(t.server.puts, [{ id: 'a-office', body: { model: 'office-2', name: 'Office AI' } }]);
+    assert.deepEqual(toasts(t), [{ kind: 'success', text: 'Saved “Office AI”' }]);
+    assert.equal(rows()[1].name, 'Office AI');
+    assert.equal(rows()[1].meta, 'office.lan:9000 · office-2');
     assert.equal(shown('se-ai-conn-dirty'), false);
-    t.env.input($('se-ai-conn-name'), 'hermes');
+    t.env.input($('se-ai-conn-name'), 'laptop');
     await press($('se-ai-conn-save'));
     const name = $('se-ai-conn-name');
     assert.equal(name.getAttribute('aria-invalid'), 'true');
@@ -360,50 +360,50 @@ describe('settings/assistant-list: the list', () => {
   it('Edit over unsaved changes asks first: Keep editing keeps them, Discard shows the other one', async () => {
     await mountList({ assistants: TWO });
     t.env.input($('se-ai-conn-model'), 'edited');
-    t.env.click(button('a-strata', 'ai-asst-edit'));
+    t.env.click(button('a-office', 'ai-asst-edit'));
     await answerConfirm(false);
     assert.equal($('se-ai-conn-model').value, 'edited');
-    assert.equal($('se-ai-conn-name').value, 'Hermes');
-    t.env.click(button('a-strata', 'ai-asst-edit'));
+    assert.equal($('se-ai-conn-name').value, 'Laptop');
+    t.env.click(button('a-office', 'ai-asst-edit'));
     await answerConfirm(true);
-    assert.equal($('se-ai-conn-name').value, 'Strata');
-    assert.equal($('se-ai-conn-model').value, 'strata-1');
+    assert.equal($('se-ai-conn-name').value, 'Office');
+    assert.equal($('se-ai-conn-model').value, 'office-1');
   });
 
   it('Check on a row checks that assistant as saved (POST …/{id}/check {}) and says how it went in the list\'s status line; a failure is a banner', async () => {
     await mountList({ assistants: TWO });
-    await press(button('a-strata', 'ai-asst-check'));
-    assert.deepEqual(t.server.checks, [{ id: 'a-strata', body: {} }]);
-    assert.equal(textOf($('se-ai-assts-status')), '“Strata”: Reachable in 42 ms: 2 models');
+    await press(button('a-office', 'ai-asst-check'));
+    assert.deepEqual(t.server.checks, [{ id: 'a-office', body: {} }]);
+    assert.equal(textOf($('se-ai-assts-status')), '“Office”: Reachable in 42 ms: 2 models');
     assert.equal(t.server.connChecks.length, 0);
-    t.server.checkAnswer = () => json(502, { error: { message: "Couldn't connect to strata.lan:9000", code: 'assistant_unreachable' }, reachable: false, elapsed_ms: 300 });
-    await press(button('a-strata', 'ai-asst-check'));
-    assert.equal(textOf($('se-ai-assts-status')), '“Strata”: Failed after 300 ms');
-    assert.equal(textOf($('se-ai-assts-banner').querySelector('.banner__title')), "Couldn't reach the AI server: “Strata”");
-    assert.equal(button('a-strata', 'ai-asst-check').hasAttribute('aria-busy'), false);
+    t.server.checkAnswer = () => json(502, { error: { message: "Couldn't connect to office.lan:9000", code: 'assistant_unreachable' }, reachable: false, elapsed_ms: 300 });
+    await press(button('a-office', 'ai-asst-check'));
+    assert.equal(textOf($('se-ai-assts-status')), '“Office”: Failed after 300 ms');
+    assert.equal(textOf($('se-ai-assts-banner').querySelector('.banner__title')), "Couldn't reach the AI server: “Office”");
+    assert.equal(button('a-office', 'ai-asst-check').hasAttribute('aria-busy'), false);
   });
 
   it('the form\'s Check of a saved assistant goes to …/{id}/check with what changed on screen', async () => {
     await mountList({ assistants: TWO });
-    t.env.input($('se-ai-conn-model'), 'hermes-2');
+    t.env.input($('se-ai-conn-model'), 'laptop-2');
     await press($('se-ai-conn-check'));
-    assert.deepEqual(t.server.checks, [{ id: 'a-hermes', body: { model: 'hermes-2' } }]);
+    assert.deepEqual(t.server.checks, [{ id: 'a-laptop', body: { model: 'laptop-2' } }]);
     assert.equal(textOf($('se-ai-conn-status')), 'Reachable in 42 ms: 2 models');
   });
 
   it('Delete asks first; deleting the one in use puts the next in use and the form edits it; focus goes to Add assistant', async () => {
     await mountList({ assistants: TWO });
-    t.env.click(button('a-hermes', 'ai-asst-delete'));
+    t.env.click(button('a-laptop', 'ai-asst-delete'));
     await settle(t.env);
-    assert.match(textOf($('app-confirm-msg')), /It's in use: “Strata” takes over\./);
+    assert.match(textOf($('app-confirm-msg')), /It's in use: “Office” takes over\./);
     await answerConfirm(false);
     assert.deepEqual(t.server.deletes, []);
-    t.env.click(button('a-hermes', 'ai-asst-delete'));
+    t.env.click(button('a-laptop', 'ai-asst-delete'));
     await answerConfirm(true);
-    assert.deepEqual(t.server.deletes, ['a-hermes']);
-    assert.deepEqual(rows().map((r) => [r.name, r.badges]), [['Strata', ['In use', 'Editing']]]);
-    assert.equal($('se-ai-conn-name').value, 'Strata');
-    assert.deepEqual(toasts(t), [{ kind: 'success', text: 'Deleted “Hermes”' }]);
+    assert.deepEqual(t.server.deletes, ['a-laptop']);
+    assert.deepEqual(rows().map((r) => [r.name, r.badges]), [['Office', ['In use', 'Editing']]]);
+    assert.equal($('se-ai-conn-name').value, 'Office');
+    assert.deepEqual(toasts(t), [{ kind: 'success', text: 'Deleted “Laptop”' }]);
     assert.equal(t.doc.activeElement, $('se-ai-asst-add'));
   });
 
@@ -432,7 +432,7 @@ describe('settings/assistant-list: the list', () => {
     t.env.input($('se-ai-conn-name'), 'Third');
     await press($('se-ai-conn-save'));
     assert.deepEqual(t.server.posts, [{ name: 'Third', url: 'http://third.lan:8080/v1', model: 'third-model' }]);
-    assert.deepEqual(rows().map((r) => [r.name, r.badges]), [['Hermes', ['In use']], ['Strata', []], ['Third', ['Editing']]]);
+    assert.deepEqual(rows().map((r) => [r.name, r.badges]), [['Laptop', ['In use']], ['Office', []], ['Third', ['Editing']]]);
     assert.equal($('se-ai-conn-name').value, 'Third');
     assert.equal(textOf($('se-ai-conn-target')), 'Editing “Third”.');
     assert.deepEqual(toasts(t), [{ kind: 'success', text: 'Saved “Third”' }]);
@@ -440,17 +440,17 @@ describe('settings/assistant-list: the list', () => {
     t.env.input($('se-ai-conn-model'), 'never');
     t.env.click($('se-ai-conn-cancel'));
     await answerConfirm(true);
-    assert.equal($('se-ai-conn-name').value, 'Hermes', 'back to the one in use');
+    assert.equal($('se-ai-conn-name').value, 'Laptop', 'back to the one in use');
     assert.equal(t.server.posts.length, 1);
   });
 
   it('a new assistant saved with no name typed gets the name offered', async () => {
     await mountList({ assistants: TWO });
     await press($('se-ai-asst-add'));
-    t.env.input($('se-ai-conn-model'), 'Hermes');
-    assert.equal($('se-ai-conn-name').getAttribute('placeholder'), 'Hermes 2', 'names are unique ignoring case');
+    t.env.input($('se-ai-conn-model'), 'Laptop');
+    assert.equal($('se-ai-conn-name').getAttribute('placeholder'), 'Laptop 2', 'names are unique ignoring case');
     await press($('se-ai-conn-save'));
-    assert.deepEqual(t.server.posts, [{ name: 'Hermes 2', model: 'Hermes' }]);
+    assert.deepEqual(t.server.posts, [{ name: 'Laptop 2', model: 'Laptop' }]);
   });
 
   it('Enter in the Name field saves', async () => {
@@ -461,33 +461,33 @@ describe('settings/assistant-list: the list', () => {
     t.env.key('Enter');
     await settle(t.env);
     await settle(t.env);
-    assert.deepEqual(t.server.puts, [{ id: 'a-hermes', body: { name: 'Home server' } }]);
+    assert.deepEqual(t.server.puts, [{ id: 'a-laptop', body: { name: 'Home server' } }]);
   });
 
   it('a switch made elsewhere (assistants:changed) shows over unsaved edits: the In use badge, Use and the preset\'s Assistant choices follow; the edits stay', async () => {
     await mountList({ assistants: TWO });
     t.env.input($('se-ai-conn-model'), 'edited');
-    t.env.change($('se-ai-assistant'), 'a-strata');
-    t.server.active = 'a-strata';
+    t.env.change($('se-ai-assistant'), 'a-office');
+    t.server.active = 'a-office';
     t.server.list.push({ id: 'a-lab', name: 'Lab', saved: { url: 'http://lab.lan/v1' } });
     const store = await load('core/store.js');
     store.emit('assistants:changed');
     await settle(t.env);
     await settle(t.env);
     assert.deepEqual(rows().map((r) => [r.name, r.badges, r.actions.includes('Use')]), [
-      ['Hermes', ['Editing'], true], ['Strata', ['In use'], false], ['Lab', [], true],
+      ['Laptop', ['Editing'], true], ['Office', ['In use'], false], ['Lab', [], true],
     ]);
     assert.equal($('se-ai-conn-model').value, 'edited', 'the unsaved edit stays');
-    assert.equal(textOf($('se-ai-conn-target')), 'Editing “Hermes”.');
-    assert.deepEqual($('se-ai-assistant').querySelectorAll('option').map((o) => o.value), ['', 'a-hermes', 'a-strata', 'a-lab']);
-    assert.equal($('se-ai-assistant').value, 'a-strata', 'the choice on screen stays');
-    assert.equal(facts()['Assistant in use'], 'Strata');
+    assert.equal(textOf($('se-ai-conn-target')), 'Editing “Laptop”.');
+    assert.deepEqual($('se-ai-assistant').querySelectorAll('option').map((o) => o.value), ['', 'a-laptop', 'a-office', 'a-lab']);
+    assert.equal($('se-ai-assistant').value, 'a-office', 'the choice on screen stays');
+    assert.equal(facts()['Assistant in use'], 'Office');
     // Settings shown again over unsaved edits takes the new list too.
     t.server.list = t.server.list.filter((a) => a.id !== 'a-lab');
     t.ctl.show(t.route, { focus: 'none', scrolled: false, reason: 'route' });
     await settle(t.env);
     await settle(t.env);
-    assert.deepEqual(rows().map((r) => r.name), ['Hermes', 'Strata']);
+    assert.deepEqual(rows().map((r) => r.name), ['Laptop', 'Office']);
     assert.equal($('se-ai-conn-model').value, 'edited');
   });
 
@@ -495,33 +495,33 @@ describe('settings/assistant-list: the list', () => {
     await mountList({ assistants: TWO, env: { url: 'http://env.lan/v1' } });
     t.env.click($('se-ai-conn-revert'));
     await settle(t.env);
-    assert.equal(textOf($('app-confirm-title')), 'Revert “Hermes” to .env?');
+    assert.equal(textOf($('app-confirm-title')), 'Revert “Laptop” to .env?');
     await answerConfirm(true);
-    assert.deepEqual(t.server.puts, [{ id: 'a-hermes', body: { url: null, api_key: null, model: null } }]);
+    assert.deepEqual(t.server.puts, [{ id: 'a-laptop', body: { url: null, api_key: null, model: null } }]);
     assert.equal($('se-ai-conn-url').value, 'http://env.lan/v1');
-    assert.equal($('se-ai-conn-name').value, 'Hermes');
-    assert.deepEqual(toasts(t), [{ kind: 'success', text: '“Hermes” follows .env again' }]);
+    assert.equal($('se-ai-conn-name').value, 'Laptop');
+    assert.deepEqual(toasts(t), [{ kind: 'success', text: '“Laptop” follows .env again' }]);
   });
 
   it('with none saved the list says the connection comes from .env; the form is a new one, its name offered, and Save keeps it as the first assistant, in use', async () => {
-    await mountList({ env: { url: HERMES, model: 'hermes-agent' } });
+    await mountList({ env: { url: LAPTOP, model: 'laptop-agent' } });
     assert.equal(shown('se-ai-assts'), true);
     assert.equal(shown('se-ai-assts-empty'), true);
     assert.equal(shown('se-ai-assts-list'), false);
     assert.equal(shown('se-ai-conn-target'), false);
     assert.equal(shown('se-ai-conn-cancel'), false, 'nothing to go back to');
-    assert.equal($('se-ai-conn-url').value, HERMES, 'the .env connection');
-    assert.equal($('se-ai-conn-name').getAttribute('placeholder'), 'hermes-agent');
+    assert.equal($('se-ai-conn-url').value, LAPTOP, 'the .env connection');
+    assert.equal($('se-ai-conn-name').getAttribute('placeholder'), 'laptop-agent');
     assert.equal($('se-ai-conn-save').getAttribute('aria-disabled'), 'true');
-    t.env.input($('se-ai-conn-key'), 'sk-hermes');
+    t.env.input($('se-ai-conn-key'), 'sk-laptop');
     await press($('se-ai-conn-save'));
-    assert.deepEqual(t.server.posts, [{ name: 'hermes-agent', api_key: 'sk-hermes' }], 'the untouched fields keep following .env');
-    assert.deepEqual(rows().map((r) => [r.name, r.badges]), [['hermes-agent', ['In use', 'Editing']]]);
+    assert.deepEqual(t.server.posts, [{ name: 'laptop-agent', api_key: 'sk-laptop' }], 'the untouched fields keep following .env');
+    assert.deepEqual(rows().map((r) => [r.name, r.badges]), [['laptop-agent', ['In use', 'Editing']]]);
     assert.equal(shown('se-ai-assts-empty'), false);
   });
 
   it('locked: no list, the .env connection read-only with the locked note', async () => {
-    await mountList({ assistants: TWO, locked: true, env: { url: HERMES } });
+    await mountList({ assistants: TWO, locked: true, env: { url: LAPTOP } });
     assert.equal(shown('se-ai-assts'), false);
     assert.equal(shown('se-ai-conn-locked'), true);
     assert.equal(shown('se-ai-conn-form'), false);
@@ -529,7 +529,7 @@ describe('settings/assistant-list: the list', () => {
   });
 
   it('a server without saved assistants keeps the single connection: no list, no Name', async () => {
-    const fake = fakeServer({ env: { url: HERMES } });
+    const fake = fakeServer({ env: { url: LAPTOP } });
     delete fake.routes['GET /api/assistant/assistants'];
     t = await mountSettings({ routes: fake.routes });
     await settle(t.env);
@@ -548,30 +548,30 @@ describe('settings/assistant: a preset\'s Assistant', () => {
     await mountList({ assistants: TWO });
     const pick = $('se-ai-assistant');
     assert.equal(shown('se-ai-assistant-field'), true);
-    assert.deepEqual(pick.querySelectorAll('option').map((o) => [o.value, textOf(o)]), [['', 'The one in use'], ['a-hermes', 'Hermes'], ['a-strata', 'Strata']]);
+    assert.deepEqual(pick.querySelectorAll('option').map((o) => [o.value, textOf(o)]), [['', 'The one in use'], ['a-laptop', 'Laptop'], ['a-office', 'Office']]);
     assert.equal(pick.value, '');
-    assert.equal(textOf($('se-ai-model-hint')), "Empty uses the server's default, hermes-agent.");
-    t.env.change(pick, 'a-strata');
+    assert.equal(textOf($('se-ai-model-hint')), "Empty uses the server's default, laptop-agent.");
+    t.env.change(pick, 'a-office');
     await settle(t.env);
-    assert.equal(textOf($('se-ai-model-hint')), 'Empty uses the model of “Strata”, strata-1.');
+    assert.equal(textOf($('se-ai-model-hint')), 'Empty uses the model of “Office”, office-1.');
     assert.equal($('se-ai-dirty').hidden, false);
     await press($('se-ai-save'));
     assert.equal(t.server.presetPuts.length, 1);
-    assert.equal(t.server.presetPuts[0].assistant, 'a-strata');
+    assert.equal(t.server.presetPuts[0].assistant, 'a-office');
     t.env.change(pick, '');
     await press($('se-ai-test'));
     assert.equal(t.server.tests.at(-1).overrides.assistant, null, 'Test uses the one on screen: the one in use');
-    t.env.change(pick, 'a-strata');
+    t.env.change(pick, 'a-office');
     await settle(t.env);
-    assert.equal(pick.value, 'a-strata', 'as saved');
+    assert.equal(pick.value, 'a-office', 'as saved');
     assert.equal($('se-ai-dirty').hidden, true);
   });
 
   it('a preset that names an assistant shows it; with none saved the field is hidden and nothing is sent for it', async () => {
-    await mountList({ assistants: TWO, presetAssistant: { voice: 'a-strata' } });
-    assert.equal($('se-ai-assistant').value, 'a-strata');
+    await mountList({ assistants: TWO, presetAssistant: { voice: 'a-office' } });
+    assert.equal($('se-ai-assistant').value, 'a-office');
     t.env.restore();
-    await mountList({ env: { url: HERMES } });
+    await mountList({ env: { url: LAPTOP } });
     assert.equal(shown('se-ai-assistant-field'), false);
     t.env.input($('se-ai-system'), 'Be very brief.');
     await press($('se-ai-save'));

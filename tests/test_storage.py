@@ -1,5 +1,6 @@
 """studio.db's one shared connection, used at once by many worker threads."""
 
+import contextvars
 import sqlite3
 import threading
 import time
@@ -59,10 +60,11 @@ class _Worker(threading.Thread):
         self._stop_others = stop
         self.result = None
         self.error: Exception | None = None
+        self._context = contextvars.copy_context()   # the test's account, which the stores work for
 
     def run(self):
         try:
-            self.result = self._target_call()
+            self.result = self._context.run(self._target_call)
         except Exception as exc:  # noqa: BLE001 - reported by _finish()
             self.error = exc
             if self._stop_others is not None:
@@ -117,7 +119,7 @@ def test_a_read_in_another_thread_never_sees_an_open_transaction(studio_db):
     def write_then_roll_back():
         try:
             with storage.transaction() as db:
-                db.execute("INSERT INTO voice_identities VALUES ('open-id', 'Uncommitted', '2026-01-01')")
+                db.execute("INSERT INTO voice_identities (id, name, created_at, owner_id) VALUES ('open-id', 'Uncommitted', '2026-01-01', 0)")
                 db.execute(
                     "INSERT INTO profiles (id, name, backend, voice, created_at, updated_at) "
                     "VALUES ('open-preset', 'Uncommitted', 'kokoro', 'af_heart', '2026-01-01', '2026-01-01')"
@@ -341,7 +343,7 @@ def test_a_statements_rows_are_fixed_when_it_returns(studio_db):
     def write_then_roll_back():
         try:
             with storage.transaction() as db:
-                db.execute("INSERT INTO voice_identities VALUES ('open-id', 'Uncommitted', '2026-01-01')")
+                db.execute("INSERT INTO voice_identities (id, name, created_at, owner_id) VALUES ('open-id', 'Uncommitted', '2026-01-01', 0)")
                 in_transaction.set()
                 finish_transaction.wait(JOIN_S)
                 raise RuntimeError("roll back")
@@ -360,12 +362,12 @@ def test_a_statements_rows_are_fixed_when_it_returns(studio_db):
 
 def test_a_write_outside_a_transaction_is_not_undone_by_another_threads_rollback(studio_db):
     studio_db()
-    storage.get_db().execute("INSERT INTO voice_identities VALUES ('stray-id', 'Stray', '2026-01-01')")
+    storage.get_db().execute("INSERT INTO voice_identities (id, name, created_at, owner_id) VALUES ('stray-id', 'Stray', '2026-01-01', 0)")
 
     def roll_back():
         try:
             with storage.transaction() as db:
-                db.execute("INSERT INTO voice_identities VALUES ('other-id', 'Other', '2026-01-01')")
+                db.execute("INSERT INTO voice_identities (id, name, created_at, owner_id) VALUES ('other-id', 'Other', '2026-01-01', 0)")
                 raise RuntimeError("roll back")
         except RuntimeError:
             return "rolled back"
@@ -470,3 +472,81 @@ def test_a_save_waits_out_a_long_reader_import(production_studio_db, monkeypatch
 
     assert _finish(saver) == [saved]
     assert created and library.get_document(document_id, include_blocks=False)["title"] == "Long book"
+
+
+def _fresh_studio_db(tmp_path, monkeypatch):
+    old = (storage._conn, storage._shared, storage._opened, storage._reader, storage._reader_for)
+    storage._conn = storage._shared = storage._opened = storage._reader = storage._reader_for = None
+    monkeypatch.setattr(storage.settings, "os_studio_db_path", str(tmp_path / "studio.db"))
+    storage.init_db()
+
+    def restore():
+        storage.close()
+        storage._conn, storage._shared, storage._opened, storage._reader, storage._reader_for = old
+
+    return restore
+
+
+def test_reads_answer_while_a_save_waits_out_another_connections_write(tmp_path, monkeypatch):
+    # The Reader's own connection holds studio.db's write lock for a whole import; a save waits for it inside
+    # SQLite, and reads of presets and history go on meanwhile (WAL: a reader never waits for a writer).
+    restore = _fresh_studio_db(tmp_path, monkeypatch)
+    importer = sqlite3.connect(str(tmp_path / "studio.db"), check_same_thread=False, timeout=30)
+    try:
+        importer.execute("BEGIN IMMEDIATE")
+        writer = threading.Thread(target=contextvars.copy_context().run, args=(HistoryManager().log_stt, "m", "a.wav", "hello"))
+        writer.start()
+        time.sleep(0.5)
+        done = threading.Event()
+        listing = contextvars.copy_context()
+        threading.Thread(target=lambda: listing.run(lambda: (ProfileManager().list_all(), done.set())), daemon=True).start()
+        answered = done.wait(5.0)
+        importer.rollback()
+        writer.join(30)
+        assert answered, "a read waited behind a save that was waiting for another connection's write lock"
+        assert len(HistoryManager().list_entries()["items"]) == 1
+    finally:
+        importer.close()
+        restore()
+
+
+def test_a_snapshot_sees_one_state_while_another_thread_writes(tmp_path, monkeypatch):
+    restore = _fresh_studio_db(tmp_path, monkeypatch)
+    try:
+        with storage.transaction() as db:
+            db.execute("INSERT INTO preset_imports (name) VALUES ('one')")
+        with storage.snapshot() as db:
+            before = db.execute("SELECT COUNT(*) FROM preset_imports").fetchone()[0]
+            thread = threading.Thread(target=lambda: storage.get_db().execute(
+                "INSERT INTO preset_imports (name) VALUES ('two')"))
+            thread.start()
+            thread.join(10)
+            after = db.execute("SELECT COUNT(*) FROM preset_imports").fetchone()[0]
+        assert (before, after) == (1, 1)
+        assert storage.get_db().execute("SELECT COUNT(*) FROM preset_imports").fetchone()[0] == 2
+    finally:
+        restore()
+
+
+def test_a_write_transaction_inside_a_snapshot_is_refused(tmp_path, monkeypatch):
+    restore = _fresh_studio_db(tmp_path, monkeypatch)
+    try:
+        with storage.snapshot():
+            with pytest.raises(RuntimeError, match="inside snapshot"):
+                with storage.transaction():
+                    pass
+    finally:
+        restore()
+
+
+def test_no_source_line_holds_a_line_break_turned_into_spaces():
+    """A line continuation that an editing tool turned into a run of spaces leaves code such as
+    ``[...]                     if ... else []`` on one line."""
+    import re
+    from pathlib import Path
+
+    collapsed = re.compile(r"[])}] {8,}(if|else|and|or|for) ")
+    root = Path(storage.__file__).resolve().parent
+    found = [f"{path.relative_to(root)}:{number}" for path in sorted(root.rglob("*.py"))
+             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if collapsed.search(line)]
+    assert not found

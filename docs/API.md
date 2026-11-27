@@ -14,15 +14,14 @@ see [AI-AGENTS.md](AI-AGENTS.md).
   [Health and web app](#health-and-web-app)
 - [Wyoming](#wyoming), [Python client](#python-client)
 
-API endpoints use Bearer auth (`Authorization: Bearer KEY`) when `OS_API_KEY` is set. `/health`,
-`/openapi.json`, `/web`, the web UI's static files, the signed Reader audio links under
-`/v1/reader/media/`, and `/docs` and `/redoc` when they are on, need no key. WebSocket endpoints also accept a one-time `?ticket=` from
-`POST /api/auth/ws-ticket`, for browsers that cannot set headers on a WebSocket. The server also
-accepts a deprecated `?api_key=KEY` query parameter as well, and logs a warning each time. Open Speech's
-own log shows the values of `api_key`, `ticket`, `exp` and `sig` in a query string as `***` (in uvicorn's
-request lines, at every `OS_LOG_LEVEL`), but a reverse proxy's logs and browser history still keep the key,
-so prefer the header or a ticket. See [Security](SECURITY.md) for
-the Host, Origin, lockout, and rate-limit checks that run before a route.
+Every request needs a signed-in account: the web app's session cookie, or an API token sent as
+`Authorization: Bearer TOKEN` ([API tokens](SECURITY.md#api-tokens)). The examples here read the token from
+`OPEN_SPEECH_TOKEN`. `/health`, `/openapi.json`, `/web`, the web UI's static files, the signed Reader audio links
+under `/v1/reader/media/`, and `/docs` and `/redoc` when they are on, need neither. WebSocket endpoints also
+accept a one-time `?ticket=` from `POST /api/auth/ws-ticket`, for browsers that cannot set headers on a WebSocket.
+Open Speech's own log shows the values of `api_key`, `ticket`, `exp` and `sig` in a query string as `***` (in
+uvicorn's request lines, at every `OS_LOG_LEVEL`). See [Security](SECURITY.md) for the Host, Origin, lockout,
+and rate-limit checks that run before a route.
 
 Errors are JSON: `{"error": {"message": "...", "code": "..."}}`. Request validation errors are `422`
 with code `validation_error`; refusals from the security checks may carry only `message`. A `422`'s
@@ -32,26 +31,62 @@ request holds at most 500 conversation `turns`, 64 composer `tracks`, and 16 `ef
 request, a preset, a turn or a track; a longer list is one `too_long` error. The AI assistant's routes
 also name the field in `param`.
 The OpenAPI schema is at `/openapi.json`. The interactive pages, Swagger UI at `/docs` and ReDoc at
-`/redoc`, are off by default because they load scripts from a CDN on the server's own origin, where the web
-UI keeps its API key; set `OS_API_DOCS=true` to serve them.
+`/redoc`, are off by default because they load scripts from a CDN on the server's own origin, where you are
+signed in; set `OS_API_DOCS=true` to serve them.
 
 ## Authentication
 
 | Method | Path | Description |
 |---|---|---|
 | `POST` | `/api/auth/ws-ticket` | Returns `{"ticket": "...", "expires_in": 60}` for one WebSocket connection |
+| `GET` | `/api/auth/me` | `{user, via, must_change_password, reauth_required}`: `user` is `{id, username, role}`, `via` is `session`, `token` or `ticket`; `{user: null}` when signed out. Public |
+| `POST` | `/api/auth/login` | `{username, password}` sets the session cookie and answers as `/api/auth/me`. With two-step sign-in it answers `{user: null, second_step_required: true, methods, passkey_note}` (`methods` from `totp`, `passkey`, `recovery`) and sets a 5-minute pending sign-in cookie instead. `401 invalid_credentials` for a wrong name or password alike, `429 login_delayed` while the account waits, `403 https_required` over plain HTTP except to `localhost` |
+| `POST` | `/api/auth/second-step` | `{code}`, `{recovery_code}` or `{passkey}` (a WebAuthn credential as JSON): with the pending sign-in, sets the session cookie and answers as `/api/auth/me` (plus `recovery_codes_left` after a recovery code, and `notices` when there are some). `401 wrong_code`, `code_used`, `wrong_passkey`, `passkey_expired`, or `second_step_expired` (sign in again); `429` as for the password, or `totp_locked` past 10 wrong authenticator codes in an hour; `503 key_unavailable` when the server can't read its two-step key (a recovery code or a passkey still works). Public |
+| `POST` | `/api/auth/second-step/passkey-options` | With the pending sign-in: the options for `navigator.credentials.get()`. `409 passkey_unavailable` on an IP address or plain HTTP. Public |
+| `POST` | `/api/auth/logout` | Ends this session and clears the cookie (`204`) |
+| `POST` | `/api/auth/password` | `{current, new}`: change your password; your other sessions end. `403 wrong_password`, `422 weak_password` |
+| `POST` | `/api/auth/reauth` | `{password}`: enter it again for the actions that answer `403 reauth_required`; with two-step sign-in add `code`, `recovery_code` or `passkey`, else `403 second_step_required` (with `methods`) |
+| `POST` | `/api/auth/passkeys/assert-options` | The options for `navigator.credentials.get()`, for `reauth` and turning two-step sign-in off with a passkey |
+| `GET` | `/api/auth/two-step` | Your two-step sign-in: `enabled`, `totp`, `recovery_codes_left`, `passkeys` (`id`, `name`, `host`, `created_at`, `last_used_at`, `here`), `passkeys_available`, `passkeys_note` |
+| `POST` | `/api/auth/two-step/totp` | `{password}`, and `code`, `recovery_code` or `passkey` when two-step sign-in is on (else `403 second_step_required`): starts setting up an authenticator app, `{secret, uri, qr_svg}`. Needs a session; `409 already_on` |
+| `POST` | `/api/auth/two-step/totp/confirm` | `{code}` turns it on: the status, plus `recovery_codes` (shown once) when it is the first second step; your other sessions end. `422 wrong_code` |
+| `POST` | `/api/auth/two-step/recovery-codes` | `{password}` and `code`, `recovery_code` or `passkey`: 10 new recovery codes in place of the old (`recovery_codes`, shown once) |
+| `POST` | `/api/auth/two-step/off` | `{password}` and `code`, `recovery_code` or `passkey`: turns it off; the status. `403 wrong_password`, `second_step_required`, `wrong_code` |
+| `POST` | `/api/auth/passkeys/register-options` | `{password}`, and `code`, `recovery_code` or `passkey` when two-step sign-in is on: the options for `navigator.credentials.create()`. `409 passkey_unavailable` on an IP address, plain HTTP or a host the server doesn't serve |
+| `POST` | `/api/auth/passkeys` | `{name, passkey}` adds the passkey made for those options (`201`): the status, `passkey`, and `recovery_codes` when it is the first second step. `422 passkey_refused` (another origin, relying party or challenge), `409 passkey_expired` |
+| `PATCH` | `/api/auth/passkeys/{id}` | `{name}` renames one of your passkeys; `404 passkey_not_found` |
+| `DELETE` | `/api/auth/passkeys/{id}` | Deletes one (`204`); `409 last_method` for your only second step |
+| `GET` | `/api/auth/sessions` | Your sessions: `id`, `created_at`, `last_seen_at`, `expires_at`, `user_agent`, `ip`, `current`; and `devices`, your known browsers: `id`, `created_at`, `last_used_at`, `user_agent`, `current` |
+| `DELETE` | `/api/auth/sessions` | Ends your other sessions and forgets your other known browsers: `{ended}` |
+| `DELETE` | `/api/auth/sessions/{id}` | Ends one of your sessions (`204`) |
+| `DELETE` | `/api/auth/devices/{id}` | Forgets one of your known browsers (`204`, `404` for none) |
+| `GET` | `/api/auth/tokens` | Your API tokens, newest first: `id`, `name`, `prefix`, `user_id`, `username`, `created_at`, `last_used_at`, `expires_at`; never the token |
+| `POST` | `/api/auth/tokens` | `{name, expires_days?}` (1 to 3650; none = no expiry): `201` with the same fields plus `token`, shown only in this answer. Needs a session (`400 not_a_session` with a token) and a recent password (`403 reauth_required`); `409 too_many_tokens` past 50 |
+| `DELETE` | `/api/auth/tokens/{id}` | Revokes one of your tokens, or anyone's for an admin in a browser session (`204`); `404 token_not_found` |
+| `GET` | `/api/auth/users/{id}/tokens` | Admin: that account's API tokens |
+| `GET` | `/api/auth/users` | Admin: every account: `id`, `username`, `role`, `disabled`, `must_change_password`, `two_step`, `created_at`, `password_changed_at` |
+| `POST` | `/api/auth/users` | Admin: `{username, password, role?, must_change_password?}` (`role` `member` and a forced change by default); `409 username_taken` |
+| `PATCH` | `/api/auth/users/{id}` | Admin: `{role?, disabled?, password?}`; a new password forces a change at the next sign-in and revokes the account's API tokens, and it or disabling ends the account's sessions. `409 last_admin` when no enabled admin would be left |
+| `DELETE` | `/api/auth/users/{id}` | Admin: deletes an account other than your own and everything it saved (`204`); `409 last_admin` |
+| `DELETE` | `/api/auth/users/{id}/two-step` | Admin, in a browser session with a recent sign-in: turns off another account's two-step sign-in and ends its sessions (`204`); its API tokens keep working. `409 own_account` |
 
-The endpoint itself needs the API key. Connect within 60 seconds with `?ticket=TICKET` on any
+A route needs a signed-in account or an API token unless it is public (`401 login_required`), and admin routes
+answer a member `403 admin_required`; until an account changes a password it must change, other routes answer
+`403 password_change_required`. The user routes and making a token answer `403 reauth_required` when the password
+was last entered over 15 minutes ago. Adding, changing and deleting users, and revoking another account's token, need
+a browser session: an API token gets `403 session_required`.
+
+The ticket endpoint itself needs a signed-in account or an API token; a ticket carries who it was issued to. Connect within 60 seconds with `?ticket=TICKET` on any
 WebSocket endpoint; a ticket works once and lives in the server's memory, so a restart discards it.
-Fetch a new ticket for every connection, reconnects included. A socket without a valid ticket or
-key is opened and then closed at once with `4001 Invalid or missing API key`
-([Refused WebSockets](#refused-websockets)). A wrong, expired, or reused ticket or key also counts toward the
-[failed-auth lockout](SECURITY.md#api-key); a handshake that sends no credentials does not. A page on another
+Fetch a new ticket for every connection, reconnects included. A socket without a session, a valid token or a
+valid ticket is opened and then closed at once with `4001 Sign in to continue`
+([Refused WebSockets](#refused-websockets)). A wrong, expired, or reused ticket or token also counts toward the
+[failed-sign-in lockout](SECURITY.md#accounts); a handshake that sends no credentials does not. A page on another
 origin also needs that origin in `OS_CORS_ORIGINS`, because its ticket request is a cross-site write
 (see [Browser origins](SECURITY.md#browser-origins)).
 
 ```bash
-curl -sk -X POST -H "Authorization: Bearer my-secret-key" https://localhost:8100/api/auth/ws-ticket
+curl -sk -X POST -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" https://localhost:8100/api/auth/ws-ticket
 # {"ticket":"TICKET","expires_in":60}  ->  wss://localhost:8100/v1/audio/stream?ticket=TICKET
 ```
 
@@ -62,8 +97,9 @@ included, gets the close code and the reason:
 
 | Close code | Reason | When |
 |---|---|---|
-| `4001` | `Invalid or missing API key` | `OS_API_KEY` is set, and the socket has no key, a wrong one, or a used, expired or unknown `?ticket=` |
-| `1008` | `Origin not allowed. List it in OS_WS_ALLOWED_ORIGINS to allow it.` | The page's `Origin` isn't allowed ([Browser origins](SECURITY.md#browser-origins)) |
+| `4001` | `Sign in to continue` | The socket has no signed-in session, a wrong, revoked or expired token, or a used, expired or unknown `?ticket=`; or, on an open socket, its session or token has ended or its account was disabled, deleted or given another role |
+| `4003` | `Change your password first` or `Only an admin can do this` | The account must change its password, or the route is an admin's |
+| `1008` | `Origin not allowed. List it in OS_WS_ALLOWED_ORIGINS to allow it.` | The page's `Origin` isn't allowed ([Browser origins](SECURITY.md#browser-origins)); with the session cookie, only this server's own |
 | `4004` | `Live TTS is disabled` | `/v1/audio/speech/stream` with `TTS_ENABLED` or `TTS_LIVE_ENABLED` false |
 | `4004` | `Realtime API is disabled` | `/v1/realtime` with `OS_REALTIME_ENABLED=false` |
 
@@ -77,11 +113,11 @@ handshake gives a browser only close code `1006`, with no reason, and other clie
 therefore read the close code after the socket opens.
 
 Two refusals answer the handshake with HTTP, before any route runs: a `Host` that isn't accepted gets `400`
-(`OS_ALLOWED_HOSTS`, [Host names](SECURITY.md#host-names)), and the rate limit or the failed-auth lockout gets `429` with
-`Retry-After` ([Rate limiting](SECURITY.md#rate-limiting), [API key](SECURITY.md#api-key)).
+(`OS_ALLOWED_HOSTS`, [Host names](SECURITY.md#host-names)), and the rate limit or the failed-sign-in lockout gets `429` with
+`Retry-After` ([Rate limiting](SECURITY.md#rate-limiting), [Accounts](SECURITY.md#accounts)).
 
 The Python client's `stream_transcribe` and `async_stream_transcribe` raise `src.client.StreamRefusedError` (a
-`RuntimeError` with `.code` and `.reason`) on a `4001`, `1008` or `4004` close, and don't reconnect. The
+`RuntimeError` with `.code` and `.reason`) on a `4001`, `1008`, `1009`, `4004` or `4008` close, and don't reconnect. The
 JavaScript SDK does the same with its own `StreamRefusedError` (`client-js/README.md`, "Refused sockets").
 `examples/listen.py` and `examples/voice_chat.py` print one `[refused]` line with the code, the reason and what to do.
 
@@ -104,9 +140,9 @@ Apps and SDKs written for OpenAI's audio API can use Open Speech without code ch
 | Setting | Value |
 |---|---|
 | Base URL | `https://HOST:8100/v1` |
-| API key | Any non-empty string. If `OS_API_KEY` is set on the server, use that key. |
+| API key | An API token ([API tokens](SECURITY.md#api-tokens)) |
 | TTS model | `tts-1`, `tts-1-hd`, and `gpt-4o-mini-tts` use the configured `TTS_MODEL` (default `kokoro`). An Open Speech ID such as `kokoro` or `piper/en_US-lessac-medium` picks that model. |
-| STT model | `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, or no model at all use the configured `STT_MODEL` (translations use `STT_TRANSLATE_MODEL` when it is set: [which models translate](#post-v1audiotranslations)). An Open Speech ID such as `deepdml/faster-whisper-large-v3-turbo-ct2` picks that model. |
+| STT model | `whisper-1`, `gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, or no model at all use the configured `STT_MODEL` (translations use `STT_TRANSLATE_MODEL` when it is set: [which models translate](#post-v1audiotranslations)). An Open Speech ID such as `deepdml/faster-whisper-large-v3-turbo-ct2` picks that model; a name that is not an STT model of `GET /api/models`, `STT_MODEL`, `STT_TRANSLATE_MODEL` or a loaded model gets `404 unknown_model` (on `/v1/audio/stream`, close code `1008`; on Wyoming and `/v1/realtime`, an `unknown_model` error). |
 | Realtime model | `gpt-realtime`, `gpt-4o-realtime-preview`, and `gpt-4o-mini-realtime-preview` (with any `-...` suffix, such as a date) speak with `TTS_MODEL` on `/v1/realtime`. |
 | Voice | Kokoro maps OpenAI voice names to its own voices (see below). Other models need their own voice IDs. |
 
@@ -206,6 +242,7 @@ Send `X-History: true` to log the transcription in `/api/history` (when `OS_HIST
 
 ```bash
 curl -sk https://localhost:8100/v1/audio/transcriptions \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -F "file=@audio.wav" \
   -F "model=deepdml/faster-whisper-large-v3-turbo-ct2" \
   -F "response_format=json"
@@ -227,6 +264,7 @@ or `Systran/faster-whisper-large-v3` (3.0 GB); it loads next to `STT_MODEL` whil
 
 ```bash
 curl -sk https://localhost:8100/v1/audio/translations \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -F "file=@spanish.wav" \
   -F "model=Systran/faster-whisper-medium"
 ```
@@ -236,7 +274,7 @@ curl -sk https://localhost:8100/v1/audio/translations \
 Multipart form with up to 20 `file` parts, each up to `OS_MAX_UPLOAD_MB` and together up to
 `OS_BATCH_MAX_TOTAL_MB` (`413` otherwise), plus `model`, `language`, `response_format`, and
 `temperature` as above. It answers with `job_id`, `status: "queued"`, `file_count`, and `created_at`,
-or with `429` while `OS_BATCH_MAX_PENDING` jobs are queued or running. Queued uploads wait on disk until their
+or with `429` while `OS_BATCH_MAX_PENDING` of your jobs are queued or running. Queued uploads wait on disk until their
 job ends. A restart fails every queued or running job with the reason
 `Server restarted before batch processing completed` and deletes their uploads.
 
@@ -278,8 +316,12 @@ auto-detect. Parakeet, which is English only, reports any other language the sam
 English. Send `{"type":"config","sample_rate":N}` to change the rate and `{"type":"stop"}` to end;
 the server answers with `session.end` and closes the socket with `1000 Stream ended`. A server failure
 during the stream also sends `session.end`, then closes with `1011 Streaming session failed`. An utterance
-is finalized after 30 seconds at most (about 24 s for Parakeet). Above
-`OS_STREAM_MAX_CONNECTIONS` streams, a new one is closed with `1013`. A missing or wrong key closes the socket
+is finalized after 30 seconds at most (about 24 s for Parakeet). A stream that sends nothing for `OS_STREAM_IDLE_TIMEOUT_S` (120 s) gets an `error` event and close code
+`4008 Stream idle timeout`. One binary frame holds at most 10 seconds of audio
+at the stream's sample rate; a larger one gets an `error` event and close code `1009 Audio frame too large`. Interim
+results come from one decode at a time of the newest audio: while the model is behind, interim passes are skipped,
+never queued, and the final transcript of an utterance always covers all of it. Above
+`OS_STREAM_MAX_CONNECTIONS` streams, a new one is closed with `1013`. A socket not signed in is closed
 with `4001`, and a page's `Origin` that isn't allowed with `1008`, right after it opens
 ([Refused WebSockets](#refused-websockets)).
 
@@ -321,7 +363,8 @@ JSON body.
 
 **Fields:**
 - `model`
-- `input` — up to `TTS_MAX_INPUT_LENGTH` characters (`400 Input too long. Max: N characters`)
+- `input` — up to `TTS_MAX_INPUT_LENGTH` characters (`400 Input too long. Max: N characters`); on Supertonic,
+  also at most twice that once numbers and symbols are spelled out (`400`)
 - `voice` — voice ID string or an object with `id`; named-voice UUIDs resolve their model realization
 - `speed` — 0.25–4.0
 - `response_format` = `mp3 | opus | aac | flac | wav | pcm | m4a`
@@ -342,8 +385,8 @@ JSON body.
 - `steps`, `cfg_scale`, `temperature` *(model-gated)* — the model's own options, each sent only to a model whose
   `capabilities.options` declares it (Supertonic `steps`; Breeze TTS 2 `cfg_scale` and `temperature`) and held to
   its `min` and `max` (`400`); other models ignore them
-- `effects` — at most 16 (`422`); not with streaming (`400`); invalid parameters get `400`; skipped
-  when `OS_EFFECTS_ENABLED=false`
+- `effects` — at most 16 (`422`); not with streaming (`400`); an unknown `type` or invalid parameters get
+  `400`; skipped when `OS_EFFECTS_ENABLED=false`
 
 **Query params:** `stream`, `cache`
 
@@ -357,13 +400,18 @@ sends audio as the backend produces it, except `wav`, which is sent as one compl
 ends (use `pcm` for the lowest latency); it is never peak-normalized, and only its edges are trimmed.
 The on-disk cache (`TTS_CACHE_ENABLED=true`; `?cache=false` skips it) serves only non-streamed
 requests without effects, instructions, voice design, or reference audio. Send `X-History: true` to
-log the request in `/api/history`.
+log the request in `/api/history`. Text with nothing to speak (only punctuation) answers `200` with audio
+of no samples on a model that takes it (Supertonic answers `400 Input text is empty`), which is not cached.
 
 Errors: with no TTS provider installed, speech, clone, voice-list, capability, and model load/unload
 requests get `503` with code `provider_missing`. An isolated worker that cannot be reached gets `503`.
+More than `TTS_MAX_QUEUED` speech requests for one model's provider, running and waiting, get `429 tts_queue_full`
+with `Retry-After`; a request whose client leaves while it waits is not synthesised (its status, never received, is
+`499`). Clone, voice design and the other speech routes are not counted.
+
 A worker's `400`, `404`, `409`, `413`, `429`, and `503` keep their status, a worker `422` (a value the
 model rejects) becomes `400`, and any other worker status becomes `502`. A busy worker (`429`
-`worker_busy`) is retried for about 2 seconds, honoring its `Retry-After`, before its `429` is
+`worker_busy`) is retried for up to 30 seconds, honoring its `Retry-After`, before its `429` is
 returned. A worker that runs out of GPU memory (its HTTP `507`) is reported as `503` with a message
 that suggests unloading other GPU models or choosing a smaller one.
 
@@ -374,6 +422,7 @@ providers do not supply OpenAI token usage counts. Piper speaker IDs come from
 
 ```bash
 curl -sk https://localhost:8100/v1/audio/speech \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"model":"kokoro","input":"Hello world","voice":"af_heart"}' \
   -o output.mp3
@@ -394,6 +443,7 @@ Kokoro supports weighted voice syntax:
 
 ```bash
 curl -sk https://localhost:8100/v1/audio/speech \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"model":"kokoro","input":"Hello","voice":"af_bella(2)+af_sky(1)"}'
 ```
@@ -466,6 +516,7 @@ and a sample longer than 30 seconds gets `400`. To keep the voice, save the samp
 
 ```bash
 curl -sk https://localhost:8100/api/voices/design -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $OPEN_SPEECH_TOKEN" \
   -d '{"model": "breeze/tts-2", "description": "A warm, calm man in his fifties, a slight rasp, unhurried",
        "text": "Hello! This is the voice you described."}' -o sample.wav
 ```
@@ -552,12 +603,13 @@ your AI server and speak its reply, see [AI assistant](AI-ASSISTANT.md).
 
 A `session.update` the model cannot serve (an unknown voice or reference, a feature the model lacks,
 or a language it cannot speak, such as `ko` on Kokoro) gets an `error` event with code `invalid_event`,
-and the previous settings stay in effect. A binary frame also gets `invalid_event`, and the session
-continues. Segments are capped at the model's own `max_input_chars` when it has one. When the
+and the previous settings stay in effect. A member's `session.update` that names a model not yet downloaded
+or loaded gets `model_not_available` the same way ([Roles](SECURITY.md#accounts)). A binary frame also gets
+`invalid_event`, and the session continues. Segments are capped at the model's own `max_input_chars` when it has one. When the
 pronunciation dictionary lengthens a segment past that limit, the segment is split but still spoken as
 one response. A connection beyond `TTS_LIVE_MAX_CONNECTIONS` sessions gets an `error` event with code
 `session_busy` and is closed with `1013`. With `TTS_ENABLED` or `TTS_LIVE_ENABLED` false the socket is closed
-with `4004 Live TTS is disabled` right after it opens, and a missing or wrong key with `4001`
+with `4004 Live TTS is disabled` right after it opens, and one not signed in with `4001`
 ([Refused WebSockets](#refused-websockets)).
 
 Natural mode is the book-reading default: it prefers full sentences and paragraphs, releases incomplete
@@ -632,6 +684,8 @@ transcription (reported as `conversation.item.input_audio_transcription.failed` 
 
 - A transcription `language` is normalized as on `/v1/audio/transcriptions`; an unknown one gets an
   `error` with code `invalid_request`, and the previous language stays in effect.
+- A `response.create` whose fields have the wrong types, or one with no text in a transcription session, gets
+  `invalid_request`; a null field counts as left out.
 - Text with a lone UTF-16 surrogate (half an emoji) is refused with `invalid_request`, and the session stays
   as it was: in a `session.update`'s `instructions`, `voice`, `model` or transcription settings, in a
   `response.create`'s text to speak, and in a typed question. A whole emoji is fine.
@@ -645,12 +699,15 @@ transcription (reported as `conversation.item.input_audio_transcription.failed` 
   since the last commit or clear. A commit of less than 50 ms gets `input_audio_buffer_commit_empty`.
   As in OpenAI, `input_audio_buffer.speech_started.audio_start_ms` includes `prefix_padding_ms`.
 - A binary frame gets `invalid_event`, and the session continues.
+- A member's `session.update` that names a voice model not yet downloaded or loaded gets an `error` with code
+  `model_not_available` and changes nothing; a reply that would speak with one fails with that code and a
+  `response.done` whose status is `failed` ([Roles](SECURITY.md#accounts)).
 - Realtime sessions are capped at `OS_STREAM_MAX_CONNECTIONS` (close code `1013` above it). A session
   that sends nothing for `OS_REALTIME_IDLE_TIMEOUT_S`, counted from the end of the last reply, is closed
   with `4008`; so is a manual-commit session that appends audio but has not committed for that long.
 - A refused socket is opened and closed at once, before any event: `4004 Realtime API is disabled` with
-  `OS_REALTIME_ENABLED=false`, `1008` for a page's `Origin` that isn't allowed, and `4001` for a missing or
-  wrong key or ticket ([Refused WebSockets](#refused-websockets)). Read the close code after the socket opens,
+  `OS_REALTIME_ENABLED=false`, `1008` for a page's `Origin` that isn't allowed, and `4001` when it is not
+  signed in ([Refused WebSockets](#refused-websockets)). Read the close code after the socket opens,
   and don't reconnect on these three.
 
 ## AI assistant API
@@ -658,16 +715,16 @@ transcription (reported as `conversation.item.input_audio_transcription.failed` 
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/api/assistant` | Whether the assistant is on, the AI server's host and default model, which connection settings are set and where each comes from, `locked`, and the assistant in use (`assistant: {id, name}`, or `null`) |
-| `GET` | `/api/assistant/assistants` | The saved assistants: `{active, locked, env, assistants}`; `env` is the `.env` connection alone, and each assistant has `id`, `name`, `active` and its connection |
-| `POST` | `/api/assistant/assistants` | Save an assistant: `name` and connection fields (`201`); the first one is put in use; `409` for a name taken |
-| `PUT` | `/api/assistant/assistants/{id}` | Save its name and some connection fields |
-| `DELETE` | `/api/assistant/assistants/{id}` | Delete it (`204`); deleting the one in use puts the first one left in use |
-| `POST` | `/api/assistant/assistants/{id}/activate` | Put it in use |
-| `POST` | `/api/assistant/assistants/{id}/check` | One `GET {url}/models` with its connection and these fields, unsaved |
-| `GET` | `/api/assistant/connection` | The connection in use: `url`, `model`, `api_key_set` (never the key), `api_key_tls_checked`, `verify_tls`, `template_kwargs`, `max_tokens_field`, `extra_body`, `stream`, `sources`, `enabled`, `locked` |
-| `PUT` | `/api/assistant/connection` | Save some fields of the assistant in use (with none saved, save the first one); `403` while locked |
-| `DELETE` | `/api/assistant/connection` | Delete the assistant in use; with none left `.env` applies again; `403` while locked |
-| `POST` | `/api/assistant/connection/check` | One `GET {url}/models` with these fields, unsaved; answers the model ids |
+| `GET` | `/api/assistant/assistants` | The saved assistants: `{active, locked, env, assistants}`; `active` is the caller's, `env` is the `.env` connection alone, and each assistant has `id`, `name`, `active` and its connection (for a member: `enabled`, `locked`, `host` and `model` only) |
+| `POST` | `/api/assistant/assistants` | Admin: save an assistant: `name` and connection fields (`201`); the first one is the default; `409` for a name taken |
+| `PUT` | `/api/assistant/assistants/{id}` | Admin: save its name and some connection fields |
+| `DELETE` | `/api/assistant/assistants/{id}` | Admin: delete it (`204`); deleting the default makes the first one left the default, and an account that had picked it uses the default |
+| `POST` | `/api/assistant/assistants/{id}/activate` | Put it in use for the caller; an admin's pick is also the default for the accounts that haven't picked one |
+| `POST` | `/api/assistant/assistants/{id}/check` | Admin: one `GET {url}/models` with its connection and these fields, unsaved |
+| `GET` | `/api/assistant/connection` | The caller's connection in use: `url`, `model`, `api_key_set` (never the key), `api_key_tls_checked`, `verify_tls`, `template_kwargs`, `max_tokens_field`, `extra_body`, `stream`, `sources`, `enabled`, `locked` (for a member: `enabled`, `locked`, `host` and `model` only) |
+| `PUT` | `/api/assistant/connection` | Admin: save some fields of the assistant in use (with none saved, save the first one); `403` while locked |
+| `DELETE` | `/api/assistant/connection` | Admin: delete the assistant in use; with none left `.env` applies again; `403` while locked |
+| `POST` | `/api/assistant/connection/check` | Admin: one `GET {url}/models` with these fields, unsaved; answers the model ids |
 | `GET` | `/api/assistant/presets` | The AI presets, built-ins first |
 | `POST` | `/api/assistant/presets` | Create a preset (`201`); its id is made from its name |
 | `GET` | `/api/assistant/presets/{id}` | One preset |
@@ -713,7 +770,8 @@ errors with these codes:
 | `400` | `provider_missing` | The provider is not installed; for Qwen3, Chatterbox, Fish, and Breeze the message says to run the isolated worker and list it in `TTS_EXTERNAL_PROVIDERS` |
 | `503` | `provider_unavailable` | An isolated worker is configured but doesn't answer, or answers that it can't run (its `/health` is `failed`); then the message gives the worker's reason, as in `Provider 'chatterbox' is configured but its worker can't run: Torch wheel has no code that runs on sm_120 (built for: ...).` |
 | `503` | `insufficient_gpu_memory` | The model doesn't fit in the GPU's free memory, even after unloading the idle models that aren't pinned (the [GPU memory guard](MODELS.md#gpu-memory-guard)), or a worker ran out of GPU memory; the message names what to unload |
-| `409` | `model_fetching` | `DELETE /api/models/{id}/artifacts` while the model's files are being downloaded (a first use or a preload); delete them once the download has finished |
+| `409` | `model_deleting` | `POST /api/models/{id}/download` while the model's files are being deleted; download it once that has finished |
+| `409` | `model_fetching` | `DELETE /api/models/{id}/artifacts` while the model's files are being downloaded (a first use, a preload or a download); delete them once the download has finished |
 | `500` | `load_failed`, `download_failed`, `unload_failed` | Any other failure, such as CUDA out of memory in process |
 
 Each `GET /api/models` row, and a model's status, has `pinned`: `true` for `STT_MODEL` and `TTS_MODEL` while
@@ -733,9 +791,11 @@ its provider is not installed, or its isolated worker is not configured or does 
 | `POST` | `/api/voices/design` | Speak a short sample in a voice made from a description (see [above](#post-apivoicesdesign)) |
 | `POST` | `/api/voices/designed` | Save a designed sample as a named voice (see [above](#post-apivoicesdesigned)) |
 | `PUT` | `/api/voices/designed/{id}` | Replace a designed voice's sample and design |
-| `POST` | `/api/voices/library` | Store a named voice reference |
+| `POST` | `/api/voices/library` | Store a named voice reference (`409` when another voice's name stores under the same file name, such as `Zoë` and `Zoé`) |
 | `GET` | `/api/voices/library` | List voice refs |
 | `GET` | `/api/voices/library-config` | Get the reference-duration limit used by the web UI's voice cloning |
+| `GET` | `/api/voices/library-shared` | Admin: the shared recordings (`{voices: [...]}`), each with `shared: true`, `size_bytes`, `duration_s` and `used_by`, the shared presets and named voices that name it (`kind` `preset` or `voice`, `id`, `name`) |
+| `DELETE` | `/api/voices/library-shared/{name}` | Admin: delete a shared recording (`204`, `404` for none); an account's own of that name stays |
 | `GET` | `/api/voices/library/{name}` | Get voice ref metadata |
 | `GET` | `/api/voices/library/{name}/audio` | Preview stored voice ref audio |
 | `PATCH` | `/api/voices/library/{name}` | Correct or clear a voice ref transcript |
@@ -743,7 +803,7 @@ its provider is not installed, or its isolated worker is not configured or does 
 | `POST` | `/api/voices/identities` | Create a named voice |
 | `GET` | `/api/voices/identities` | List named voices; `?model=` reports availability for one model, `?check_availability=false` skips provider checks |
 | `PATCH` | `/api/voices/identities/{id}` | Rename a named voice |
-| `DELETE` | `/api/voices/identities/{id}` | Delete a named voice; returns `{"moved_to": ...}` (a recording name or null): a designed sample still used by presets or other voices becomes that recording, else it is deleted |
+| `DELETE` | `/api/voices/identities/{id}` | Delete a named voice; returns `{"moved_to": ...}` (a recording name or null): a designed sample still used by presets or other voices becomes that recording, else it is deleted. An admin may delete a shared one: every account's presets that use it keep its recipe |
 | `POST` | `/api/voices/identities/{id}/realizations` | Add a model-specific realization |
 | `PUT` | `/api/voices/identities/{id}/realizations/{model}` | Update a realization |
 | `DELETE` | `/api/voices/identities/{id}/realizations/{model}` | Remove a realization |
@@ -752,7 +812,7 @@ its provider is not installed, or its isolated worker is not configured or does 
 | `GET` | `/api/profiles/{id}` | Get profile |
 | `GET` | `/api/profiles/{id}/resolve` | Resolve a profile's exact voice recipe |
 | `PUT` | `/api/profiles/{id}` | Update profile |
-| `DELETE` | `/api/profiles/{id}` | Delete profile |
+| `DELETE` | `/api/profiles/{id}` | Delete profile; an admin may delete a shared one (`403 shared_read_only` for a member), which is not imported again |
 | `POST` | `/api/profiles/{id}/default` | Set default profile |
 | `GET` | `/api/history` | List history |
 | `DELETE` | `/api/history/{id}` | Delete history entry |
@@ -761,6 +821,7 @@ its provider is not installed, or its isolated worker is not configured or does 
 | `GET` | `/api/conversations` | List conversations |
 | `GET` | `/api/conversations/{id}` | Get conversation |
 | `POST` | `/api/conversations/{id}/turns` | Add turn |
+| `POST` | `/api/conversations/{id}/turns/{turn_id}/move` | Move a turn to `{"position": n}` (0-based) |
 | `DELETE` | `/api/conversations/{id}/turns/{turn_id}` | Delete turn |
 | `POST` | `/api/conversations/{id}/render` | Render conversation |
 | `GET` | `/api/conversations/{id}/audio` | Fetch rendered audio |
@@ -772,24 +833,28 @@ its provider is not installed, or its isolated worker is not configured or does 
 
 See [Named voices and reading presets](VOICE-IDENTITIES.md) for request bodies and examples.
 
-- **History.** `GET /api/history` takes `type` (`tts` or `stt`), `limit` (default 50), `offset`, and
+- **History.** `GET /api/history` takes `type` (`tts` or `stt`), `limit` (1–5000, default 50; the same for conversation
+  and mix lists), `offset`, and
   `search`. `search` matches a literal, case-insensitive substring of an entry's full text or input
   file name, and `total` counts only the matches. Each item carries `meta`, an object; TTS entries
   record `reference_voice`, `instructions`, `effects`, `input_type`, and `language` there. Only
-  requests that send `X-History: true` are logged, and `OS_HISTORY_MAX_ENTRIES` bounds the history.
+  requests that send `X-History: true` are logged, and `OS_HISTORY_MAX_ENTRIES` bounds each account's history.
 - **Conversations.** `POST /api/conversations` takes at most 500 `turns` (`422`). A turn's text is held
   to `TTS_MAX_INPUT_LENGTH` (`400`, for example `Turn 2 is too long. Max: 4096 characters`). Render
   `sample_rate` must be 8000–48000 (`422`). A turn
   with a preset is spoken by the preset's `model`, or its `backend` when it has none; one without a
   preset uses `TTS_MODEL`.
   Adding or deleting a turn clears the rendered output, so `GET /api/conversations/{id}/audio` is `404`
-  until the next render. A render during which a turn was added or deleted answers
+  until the next render. `?format=` (such as `wav`) answers `409` when the last render has another format.
+  A render during which a turn was added or deleted answers
   `409 Conversation turns changed during the render. Render it again.` and does not publish its audio.
 - **Composer.** A render takes at most 64 tracks, each with `offset_s` up to 7200, and a
   `sample_rate` of 8000–48000 (`422` otherwise). A composition longer than 2 hours gets
-  `400 Composition is too long. Max: 7200 seconds`. Track sources must sit under the data directory,
-  `OS_VOICE_LIBRARY_PATH`, `OS_CONVERSATIONS_DIR`, or `OS_COMPOSER_DIR` (`403` otherwise). Renders run
-  one at a time.
+  `400 Composition is too long. Max: 7200 seconds`. A track names its audio with `source`,
+  `{"kind": "conversation" | "composition" | "recording", "id": ...}`: a conversation's last render, an earlier mix,
+  or a recording by its name, each one of the caller's own and a WAV file. One the caller doesn't have answers
+  `404 Track N: no <kind> '<id>'`, one that isn't WAV `400`, and a track with `source_path` `422`. Renders run one at
+  a time.
 - **Effects.** A preset, a turn and a track take at most 16 `effects` (`422`). Invalid effect parameters
   on presets, turns, and tracks get `400` (`Turn N: ...`, `Track N: ...`). `OS_EFFECTS_ENABLED=false`
   turns those effects off in renders.
@@ -805,17 +870,21 @@ See [Named voices and reading presets](VOICE-IDENTITIES.md) for request bodies a
 | `PUT` | `/v1/reader/documents/{id}/progress` | Save `block_index`, `offset_ms`, `model`, `voice`, and `speed` |
 | `POST` | `/v1/reader/documents/{id}/render` | Render audio parts from `from_block` with a `model` and `voice` |
 | `GET` | `/v1/reader/documents/{id}/parts` | Part status for `from_block`, `model`, and `voice` |
-| `GET`, `HEAD` | `/v1/reader/media/{part}.mp3` | Signed audio link (`exp`, `sig`); needs no API key |
+| `GET`, `HEAD` | `/v1/reader/media/{part}.mp3` | Signed audio link (`exp`, `sig`); needs no sign-in |
 | `POST` | `/v1/reader/documents/{id}/assistant` | Send the document to the AI assistant: `preset` (default `book`), `overrides`, `chapters` (`[first, last]`, from 0) and `title`; `202` with the job ([Book jobs](AI-ASSISTANT.md#book-jobs)) |
 | `GET` | `/v1/reader/assistant-jobs` | Book jobs, newest first |
 | `GET` | `/v1/reader/assistant-jobs/{job_id}` | A book job, with each chapter's status and its text once done |
 | `DELETE` | `/v1/reader/assistant-jobs/{job_id}` | Cancel a book job; its finished pieces stay saved |
 
 The Reader routes exist only with `READER_ENABLED=true`. An upload may be up to `READER_MAX_UPLOAD_MB`
-and a document up to `READER_MAX_DOCUMENT_CHARS` characters (`413` otherwise). Importing the same
+and a document up to `READER_MAX_DOCUMENT_CHARS` characters, its title, author and chapter titles included
+(`413` otherwise). An EPUB's files may unpack to 8 × `READER_MAX_UPLOAD_MB`, its chapters are read only up to
+16 bytes per allowed character, and chapters that unpack past 1 MB and past 100 times their packed size are refused
+(`422`). Title, author and each chapter title are cut to 200 characters, and control
+characters are removed. Importing the same
 content again returns the existing document with `200` instead of `201`. Audio links expire after
-`READER_MEDIA_URL_TTL_S` (`403` afterwards). Without `OS_API_KEY`, the links are signed with a key made
-for each server process, so a restart also invalidates them; the parts endpoint returns new ones.
+`READER_MEDIA_URL_TTL_S` (`403` afterwards). They are signed with a random key kept in
+`READER_CACHE_DIR/media-signing.key`, so they stay valid across a restart.
 With a named voice (`voice:<id>`), parts rendered before its version for the model, its recording or that
 recording's transcript changed are rendered again; a deleted named voice or recording gets `404` from
 `/render` and `/parts`, and one with no version for the model `400`, as on `/v1/audio/speech`.
@@ -849,21 +918,22 @@ Open Speech can expose STT/TTS over the [Wyoming protocol](https://github.com/rh
 
 ```bash
 OS_WYOMING_ENABLED=true
-# 0.0.0.0 inside Docker; 127.0.0.1 allows only local clients on a source install
-OS_WYOMING_HOST=0.0.0.0
+# 127.0.0.1 allows only clients on this machine; 0.0.0.0 every interface
+OS_WYOMING_HOST=127.0.0.1
 OS_WYOMING_PORT=10400
 ```
 
-The Docker image and base Compose file enable Wyoming on `0.0.0.0:10400`;
-`docker-compose.cpu.yml` and a source install leave it off. In Docker, publish port `10400`. The
-Compose files keep the container port at `10400` and ignore `OS_WYOMING_PORT`; to use another host
-port, change the host side of `ports:`.
+The Docker image and base Compose file enable Wyoming; `docker-compose.cpu.yml` and a source install leave it off.
+The base Compose file publishes port `10400` on `127.0.0.1` only: set `OS_WYOMING_HOST` in `.env` to the host
+address to publish it on, such as `0.0.0.0` for Home Assistant on another machine. With `docker run`, publish it
+yourself (`-p 127.0.0.1:10400:10400`, or `-p 10400:10400` for every interface). The Compose files keep the container
+port at `10400` and ignore `OS_WYOMING_PORT`; to use another host port, change the host side of `ports:`.
 
-The Wyoming port has no authentication: `OS_API_KEY`, the Host and Origin checks, and rate limits do not
+The Wyoming port has no authentication: signing in, API tokens, the Host and Origin checks, and rate limits do not
 apply to it. These limits do:
 
 - **STT.** Audio must be PCM at 8,000–192,000 Hz, with 1–4 byte samples and at least one channel
-  (error code `unsupported_audio`). 8-bit samples are unsigned, as in WAV; wider ones are signed
+  (error code `unsupported_audio`); every chunk after `audio-start` must have the first chunk's format. 8-bit samples are unsigned, as in WAV; wider ones are signed
   little-endian. One transcription buffers at most `OS_MAX_UPLOAD_MB` of audio
   (`audio_too_large`). One event's payload is held to the same limit, and its JSON data section to
   1 MiB + 12 × `TTS_MAX_INPUT_LENGTH` bytes (`event_too_large`).
@@ -879,6 +949,8 @@ apply to it. These limits do:
 - **Errors.** A failed request gets an `error` event. The server then half-closes the connection,
   discards what the client still sends for up to 2 seconds so the client can read the error, and
   closes it.
+- **Nothing kept.** Wyoming keeps no record of what is said or heard: no History entry, no speech cache,
+  and its own log lines hold no audio or text.
 - **Idle connections.** `OS_WYOMING_IDLE_TIMEOUT_S` (default `120`) closes a connection whose next event
   takes longer than that to arrive, or that stops reading replies that long. Time the server spends
   transcribing or synthesizing does not count.

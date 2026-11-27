@@ -220,7 +220,7 @@ def _model_is_advertised(model_id: str) -> bool:
 
 class SynthesisRequest(common.SynthesisRequest):
     text: str = Field(min_length=1, max_length=4096)
-    voice: str = "Ryan"
+    voice: str = Field(default="Ryan", max_length=256)
     seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
     temperature: float | None = Field(default=None, ge=0.1, le=1.5, allow_inf_nan=False)
 
@@ -709,7 +709,7 @@ class QwenRuntime(common.WorkerRuntime):
 _validate_generation_settings()
 runtime = QwenRuntime()
 operation_lock = asyncio.Lock()
-app = common.create_app("Open Speech Qwen3 Worker")
+app = common.create_app("Open Speech Qwen3 Worker", max_reference_bytes=MAX_REFERENCE_BYTES)
 
 
 def _raise_if_context_failed() -> None:

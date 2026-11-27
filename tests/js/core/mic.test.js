@@ -251,6 +251,29 @@ describe('core/mic: capture', () => {
     s.stop();
   });
 
+  it('setPaused(): the chip says "Mic paused" for the session that holds the microphone only; a stopped one changes nothing; Transcribe never pauses', async () => {
+    const { mic, app } = await setup();
+    const status = await import('../../../src/static/js/core/status.js');
+    const rec = await mic.open({ owner: 'transcribe' });
+    assert.equal(status.chipModel(app.get()).label, 'Recording');
+    status.setRecordingPaused('talk', true);
+    assert.equal(status.chipModel(app.get()).label, 'Recording', 'another owner cannot pause it');
+    rec.stop();
+    const s = await mic.open({ owner: 'talk' });
+    s.setPaused(true);
+    assert.equal(status.chipModel(app.get()).label, 'Mic paused');
+    assert.equal(s.stream.getTracks()[0].readyState, 'live', 'the capture stays open');
+    s.setPaused(false);
+    assert.equal(status.chipModel(app.get()).label, 'Recording');
+    s.stop();
+    s.setPaused(true);
+    assert.equal(app.get().recording, null);
+    const again = await mic.open({ owner: 'voices' });
+    s.setPaused(true);
+    assert.equal(status.chipModel(app.get()).label, 'Recording', "an old session can't pause the next one");
+    again.stop();
+  });
+
   it("Safari's audio session: a capture runs as 'play-and-record' (set before getUserMedia) and the earlier type comes back when it stops or fails", async () => {
     const { mic, audio } = await setup({ audioSession: true });
     const seen = [];

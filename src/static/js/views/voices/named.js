@@ -4,6 +4,7 @@
  * blends), [Edit in Speak] (the `edit-named-voice` intent: Speak shows its editing bar, with Update voice) and
  * [Remove version]; under them its presets (presets.js) and [New preset] (the `new-preset` intent); "N presets
  * use it", [Rename] and a menu with Rename… (PATCH; a 409 keeps the prompt open with a field error) and Delete….
+ * A shared named voice (one an imported preset speaks with) has a "Shared" badge and nothing that changes it.
  * A designed voice (identity.design) also shows a "Designed" badge with its design model, its description,
  * [Play sample], [Edit description] (the design wizard, filled in) and [Use in Speak] (the `use-named-voice`
  * intent); deleting it deletes its sample. Every action disables its button while it runs. list.js renders the
@@ -19,7 +20,9 @@ import { toast } from '../../core/toast.js';
 import { app, setIntent } from '../../core/store.js';
 import { describeVoice, isBlend, parseBlend, blendPercents } from '../../core/voices.js';
 import { monogram } from '../../core/tiles.js';
-import { idPart, presetCountText, modelName, modelAvailability, matches, cardMenuMarkup, STOP_RECORDING } from './shared.js';
+import {
+  idPart, presetCountText, modelName, modelAvailability, matches, cardMenuMarkup, STOP_RECORDING, SHARED_MENU, SHARED_DELETE,
+} from './shared.js';
 import { presetItemMarkup } from './presets.js';
 
 export const UNAVAILABLE = 'This model is unavailable';
@@ -98,7 +101,7 @@ function versionMarkup(identity, realization, modelsState) {
     </div>
     <div class="vo-version__actions">
       ${desc.kind === 'designed' ? '' : html`<button type="button" class="btn btn--secondary btn--sm" id="vo-ver-${key}-edit" data-action="named-edit" data-id="${identity.id}" data-model="${realization.model}" aria-label="Edit in Speak: ${identity.name} for ${label}"${avail.ok ? '' : html` aria-disabled="true" aria-describedby="${warnId}"`}>${icon('edit')}<span class="btn__label">Edit in Speak</span></button>`}
-      <button type="button" class="btn btn--ghost btn--sm" id="vo-ver-${key}-remove" data-action="named-remove" data-id="${identity.id}" data-model="${realization.model}" aria-label="Remove version: ${identity.name} for ${label}"><span class="btn__label">Remove version</span></button>
+      ${identity.shared ? '' : html`<button type="button" class="btn btn--ghost btn--sm" id="vo-ver-${key}-remove" data-action="named-remove" data-id="${identity.id}" data-model="${realization.model}" aria-label="Remove version: ${identity.name} for ${label}"><span class="btn__label">Remove version</span></button>`}
     </div>
   </li>`;
 }
@@ -145,10 +148,11 @@ function designMarkup(identity, key, block) {
 /**
  * A named voice's card: its versions, then its presets and [New preset].
  * @param {object} identity a named voice
- * @param {{models?: object, presets?: object[], defaultId?: string|null, named?: object[]}} [options] the presets
- *   to show on the card (already filtered and ordered)
+ * @param {{models?: object, presets?: object[], defaultId?: string|null, named?: object[], admin?: boolean}} [options]
+ *   the presets to show on the card (already filtered and ordered); admin: the account is an admin, who may delete a
+ *   shared voice or preset
  */
-export function namedCardMarkup(identity, { models, presets = [], defaultId = null, named = [] } = {}) {
+export function namedCardMarkup(identity, { models, presets = [], defaultId = null, named = [], admin = false } = {}) {
   const key = `named-${idPart(identity.id)}`;
   const versions = (identity.realizations || []).slice().sort((a, b) => String(a.model).localeCompare(String(b.model)));
   const block = newPresetBlock(identity, models);
@@ -157,10 +161,10 @@ export function namedCardMarkup(identity, { models, presets = [], defaultId = nu
       <span class="avatar vo-card__avatar" data-tile="${identity.name}" aria-hidden="true">${monogram(identity.name)}</span>
       <div class="vo-card__heading">
         <h2 class="vo-card__title" id="vo-${key}-title" tabindex="-1">${identity.name}</h2>
-        <p class="vo-card__meta">${namedMeta(identity)}</p>
+        <p class="vo-card__meta">${namedMeta(identity)}${identity.shared ? html` <span class="badge">Shared</span>` : ''}</p>
       </div>
-      <button type="button" class="btn btn--ghost btn--sm vo-rename" id="vo-${key}-rename" data-action="named-rename" data-id="${identity.id}" aria-label="Rename: ${identity.name}"><span class="btn__label">Rename</span></button>
-      ${cardMenuMarkup(key, identity.name, CARD_MENU)}
+      ${identity.shared ? (admin ? cardMenuMarkup(key, identity.name, SHARED_MENU) : '') : html`<button type="button" class="btn btn--ghost btn--sm vo-rename" id="vo-${key}-rename" data-action="named-rename" data-id="${identity.id}" aria-label="Rename: ${identity.name}"><span class="btn__label">Rename</span></button>
+      ${cardMenuMarkup(key, identity.name, CARD_MENU)}`}
     </div>
     ${identity.design ? designMarkup(identity, key, block) : ''}
     ${versions.length
@@ -168,7 +172,7 @@ export function namedCardMarkup(identity, { models, presets = [], defaultId = nu
     : html`<p class="vo-card__empty" id="vo-${key}-noversions">${NO_VERSIONS}</p>`}
     <p class="section-label vo-card__label" id="vo-${key}-presets">Presets</p>
     ${presets.length
-    ? html`<ul class="vo-presets" aria-labelledby="vo-${key}-presets">${presets.map((p) => presetItemMarkup(p, { isDefault: p.id === defaultId, named, identity }))}</ul>`
+    ? html`<ul class="vo-presets" aria-labelledby="vo-${key}-presets">${presets.map((p) => presetItemMarkup(p, { isDefault: p.id === defaultId, named, identity, admin }))}</ul>`
     : html`<p class="vo-card__nopresets">No presets use it yet.</p>`}
     <div class="vo-card__foot">
       <button type="button" class="btn btn--secondary btn--sm" id="vo-${key}-new" data-action="named-new-preset" data-id="${identity.id}" aria-label="New preset with ${identity.name}"${block ? html` aria-disabled="true" aria-describedby="${block.id}"` : ''}>${icon('plus')}<span class="btn__label">New preset</span></button>
@@ -307,7 +311,7 @@ export function createNamed(ctx) {
       title: `Delete ${identity.name}?`,
       message: identity.design
         ? `Every version of ${identity.name} is removed. ${DESIGNED_DELETE}`
-        : `Every version of ${identity.name} is removed. ${LINKED_COPY}`,
+        : `${identity.shared ? `${SHARED_DELETE} ` : ''}Every version of ${identity.name} is removed. ${LINKED_COPY}`,
       confirmLabel: 'Delete',
       danger: true,
     });
@@ -340,7 +344,7 @@ export function createNamed(ctx) {
     const id = (button.id.match(/^vo-named-(.+)-more$/) || [])[1];
     const identity = (list().items || []).find((i) => idPart(i.id) === id);
     if (!identity) return;
-    const run = action === 'rename' ? rename(identity.id, button) : action === 'delete' ? remove(identity.id, button) : null;
+    const run = action === 'rename' && !identity.shared ? rename(identity.id, button) : action === 'delete' ? remove(identity.id, button) : null;
     if (run) run.catch((error) => toast(error?.message || String(error), { kind: 'error' }));
   }
 

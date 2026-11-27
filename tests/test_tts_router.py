@@ -612,10 +612,13 @@ class TestModelStatusReads:
     def test_a_tts_load_during_a_first_load_still_leaves_one_tts_model(
         self, monkeypatch, first_load_by
     ):
-        # README: "Loading a TTS model always unloads the previously loaded one first, so only
-        # one TTS model is loaded at a time." Status reads do not wait for Kokoro's first load,
-        # whether a load or a speech request started it, so the eviction must still see it.
+        # A load unloads the other loaded TTS models (the pinned TTS_MODEL aside: pinning is off here). Status reads
+        # do not wait for Kokoro's first load, whether a load or a speech request started it, so the eviction must
+        # still see it.
+        from src.config import settings
         from src.services.tts import load_tts_model
+
+        monkeypatch.setattr(settings, "os_pin_default_models", False)
 
         loading = threading.Event()
         release = threading.Event()

@@ -723,7 +723,7 @@ def test_worker_busy_retries_stop_within_the_bounded_wait(monkeypatch):
         list(backend.synthesize("Hello", "Ryan", model_id="qwen3/0.6b-custom-voice"))
 
     assert (caught.value.status_code, caught.value.code) == (429, "worker_busy")
-    assert 1 < len(calls) < 10
+    assert 1 < len(calls) <= 3 + external_module.WORKER_BUSY_RETRY_S / external_module.WORKER_BUSY_MAX_BACKOFF_S
     assert sum(clock.sleeps) <= external_module.WORKER_BUSY_RETRY_S
 
 
@@ -741,7 +741,7 @@ def test_worker_busy_retry_honours_retry_after(monkeypatch):
 def test_worker_busy_with_a_retry_after_beyond_the_bound_fails_at_once(monkeypatch):
     clock = _FakeClock()
     monkeypatch.setattr(external_module, "time", clock)
-    open_fn, calls = _busy_then_ready(1, {"Retry-After": "30"})
+    open_fn, calls = _busy_then_ready(1, {"Retry-After": "120"})
     backend = _backend(monkeypatch, open_fn)
 
     with pytest.raises(ExternalProviderError) as caught:
@@ -914,3 +914,27 @@ def test_exaggeration_is_a_model_option_a_request_can_set():
 
     request = TTSSpeechRequest(model="chatterbox/regular", input="Hi.", voice="x", exaggeration=1.2, cfg_scale=0.3)
     assert request_option_values(request) == {"cfg_scale": 0.3, "exaggeration": 1.2}
+
+
+def test_a_stop_ends_the_worker_busy_wait_and_the_request_is_not_sent_again(monkeypatch):
+    import threading
+
+    from src.tts.external import synthesis_cancel
+
+    open_fn, calls = _busy_then_ready(1000)
+    backend = _backend(monkeypatch, open_fn)
+    stopped = threading.Event()
+    threading.Timer(0.2, stopped.set).start()
+    token = synthesis_cancel.set(stopped)
+    started = time.monotonic()
+    try:
+        with pytest.raises(ExternalProviderError) as caught:
+            list(backend.synthesize("Hello", "Ryan", model_id="qwen3/0.6b-custom-voice"))
+    finally:
+        synthesis_cancel.reset(token)
+
+    assert caught.value.code == "worker_busy"
+    assert time.monotonic() - started < 5, "the wait ended at the stop, not after WORKER_BUSY_RETRY_S"
+    count = len(calls)
+    time.sleep(0.3)
+    assert len(calls) == count

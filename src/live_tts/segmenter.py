@@ -100,6 +100,12 @@ _PAIRED_CLOSERS = {marker: re.compile(rf"(?<=\S){re.escape(marker)}") for marker
 _SINGLE_OPENERS = {marker: re.compile(rf"(?<!\w){re.escape(marker)}(?=\S)") for marker in "*_"}
 _SINGLE_CLOSERS = {marker: re.compile(rf"(?<=\S){re.escape(marker)}(?!\w)") for marker in "*_"}
 _INLINE_CODE = re.compile(r"`([^`\n]+)`")
+# The placeholder's own characters (noncharacters, never text) are dropped from what a client sends, so a typed copy
+# of a placeholder never brings a code span back.
+_PLACEHOLDER_CHARS = str.maketrans("", "", chr(0xFFF0) + chr(0xFFF1))
+# A cut moves past at most this many marks that extend a character (Unicode's stream-safe limit); a longer run is not
+# a real cluster, and is cut where the cap falls.
+MAX_GRAPHEME_EXTEND = 30
 _CODE_PLACEHOLDER = re.compile("\ufff0(\\d+)\ufff1")
 _MARKER_RUN = re.compile(r"(?:[*_`]|~{2,})+")
 _COMPLETED_WORD = re.compile(r"(?<!\S)\S+\s+")
@@ -147,7 +153,7 @@ def clean_markdown(text: str, *, fragment: bool = False, at_line_start: bool = T
         index = int(match.group(1))
         return inline_code[index] if index < len(inline_code) else match.group(0)
 
-    text = _INLINE_CODE.sub(stash_inline_code, text)
+    text = _INLINE_CODE.sub(stash_inline_code, text.translate(_PLACEHOLDER_CHARS))
     text = _strip_links(text)
     if fragment:
         text = _LINK_TAIL.sub("", text)
@@ -874,7 +880,8 @@ class LiveTextSegmenter:
 
     @staticmethod
     def _safe_grapheme_boundary(text: str, boundary: int) -> int:
-        """Avoid splitting combining-mark, emoji-ZWJ, emoji-tag and flag clusters."""
+        """Avoid splitting combining-mark, emoji-ZWJ, emoji-tag and flag clusters of up to MAX_GRAPHEME_EXTEND marks."""
+        cap = boundary
         while boundary < len(text):
             char = text[boundary]
             is_extend = (
@@ -899,7 +906,7 @@ class LiveTextSegmenter:
                     boundary += 1
                     continue
             break
-        return boundary
+        return boundary if boundary - cap <= MAX_GRAPHEME_EXTEND else cap
 
     def _consume_segment(self, boundary: int) -> TextSegment:
         raw_text = "".join(self._chars[:boundary])

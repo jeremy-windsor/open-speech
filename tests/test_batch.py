@@ -30,6 +30,22 @@ from src.services import stt as stt_service
 from src.utils import audio as audio_module
 from tests.test_audio_conversion import _silent_flac
 
+_OFFERED = frozenset({"test", "test-model", "large-v3"})
+
+
+@pytest.fixture(autouse=True)
+def _batch_test_models_are_offered(monkeypatch):
+    # These tests name made-up models; the model policy itself is tested in
+    # test_api_batch_refuses_a_model_the_server_does_not_offer.
+    real = batch_service.refuse_unknown_model
+
+    def refuse(model, backend_router, settings):
+        if model not in _OFFERED:
+            real(model, backend_router, settings)
+
+    monkeypatch.setattr(batch_service, "refuse_unknown_model", refuse)
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
 
@@ -474,6 +490,24 @@ def test_api_batch_no_files(tmp_path):
     assert resp.status_code == 422
 
 
+@pytest.mark.parametrize("model", ["someone/any-repo", "//192.0.2.10/share"])
+def test_api_batch_refuses_a_model_the_server_does_not_offer(tmp_path, model):
+    _reset_db(tmp_path)
+    client = TestClient(app)
+    tmp_store = _make_store(tmp_path)
+    tmp_worker = BatchWorker(tmp_store, _mock_backend(), max_concurrent=2)
+
+    with patch.object(main_module, "batch_store", tmp_store),          patch.object(main_module, "batch_worker", tmp_worker):
+        resp = client.post(
+            "/v1/audio/transcriptions/batch",
+            files=[("file", ("a.wav", _wav_bytes(), "audio/wav"))],
+            data={"model": model},
+        )
+    assert resp.status_code == 404
+    assert resp.json()["error"]["code"] == "unknown_model"
+    assert tmp_store.list_jobs() == []
+
+
 def test_api_batch_no_model(tmp_path):
     """12. POST /v1/audio/transcriptions/batch — uses default model when none provided."""
     _reset_db(tmp_path)
@@ -846,6 +880,7 @@ async def test_batch_upload_limit_uses_bounded_reads():
     request.form = AsyncMock(return_value=form)
     worker = MagicMock()
     worker._tasks = {}
+    worker.pending = lambda owner: 0
     worker.submit = AsyncMock()
     store = MagicMock()
     settings = SimpleNamespace(
@@ -881,6 +916,7 @@ def test_api_batch_invalid_response_format_rejected_before_scheduling(tmp_path):
     store = _make_store(tmp_path)
     worker = MagicMock()
     worker._tasks = {}
+    worker.pending = lambda owner: 0
     worker.submit = AsyncMock()
 
     with (
@@ -907,6 +943,7 @@ def test_api_batch_non_finite_temperature_rejected_before_scheduling(tmp_path, v
     store = _make_store(tmp_path)
     worker = MagicMock()
     worker._tasks = {}
+    worker.pending = lambda owner: 0
     worker.submit = AsyncMock()
 
     with (
@@ -960,9 +997,10 @@ def test_api_batch_max_pending_limit(tmp_path):
     tmp_store = _make_store(tmp_path)
     tmp_worker = BatchWorker(tmp_store, _mock_backend(), max_concurrent=2)
 
-    # Fake a full _tasks dict by patching it
+    # Fake a full _tasks dict by patching it: ten jobs of the caller's (the test admin's)
     fake_tasks = {f"job-{i}": MagicMock() for i in range(10)}
     with patch.object(tmp_worker, "_tasks", fake_tasks), \
+         patch.object(tmp_worker, "_owners", dict.fromkeys(fake_tasks, 0)), \
          patch.object(main_module, "batch_store", tmp_store), \
          patch.object(main_module, "batch_worker", tmp_worker):
         from src.config import settings as _settings
@@ -1002,6 +1040,7 @@ async def test_batch_pending_limit_holds_under_concurrent_submissions():
 
     worker = MagicMock()
     worker._tasks = {}
+    worker.pending = lambda owner: len(worker._tasks)
 
     async def submit(job_id, audio_files, options):
         worker._tasks[job_id] = MagicMock()  # the job stays queued
@@ -1325,6 +1364,7 @@ async def test_batch_rejects_unknown_language_before_reading_uploads(language):
     request = _form_request(_wav_upload(_wav_bytes()))
     worker = MagicMock()
     worker._tasks = {}
+    worker.pending = lambda owner: 0
     worker.submit = AsyncMock()
 
     with pytest.raises(HTTPException) as exc_info:

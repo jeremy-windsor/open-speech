@@ -60,6 +60,13 @@ describe('core/router.parseHash (pure)', () => {
     assert.deepEqual(router.parseHash('#reader/d1?shot=appearance'), { view: 'reader', sub: '', id: 'd1', path: 'reader/d1', shot: 'appearance' });
   });
 
+  it('a hash naming an Object.prototype property is an unknown view, never an alias', async () => {
+    const { router } = await setup();
+    for (const hash of ['#constructor', '#__proto__', '#toString', '#hasOwnProperty/x?shot=y']) {
+      assert.equal(router.parseHash(hash), null, hash);
+    }
+  });
+
   it('format() builds the canonical hash with the id encoded', async () => {
     const { router } = await setup();
     assert.equal(router.format({ view: 'reader', id: 'a b' }), '#reader/a%20b');
@@ -195,6 +202,24 @@ describe('core/router navigation', () => {
     assert.equal(prefs.get().lastRoute, 'reader/d1');
     assert.equal(router.current().shot, 'appearance');
     assert.equal(urlHash(), '#reader/d1?shot=appearance');
+  });
+
+  it('/web#constructor opens Home like any unknown hash', async () => {
+    const { router } = await setup({ url: 'http://127.0.0.1:8100/web#constructor' });
+    const route = await router.start(() => {});
+    assert.equal(route.path, 'home');
+    assert.equal(urlHash(), '#home');
+  });
+
+  it('?shot= applies only under automation (the screenshot tooling): a shared link in a person’s browser drops it', async () => {
+    const { router } = await setup({ url: 'http://127.0.0.1:8100/web#home?shot=app-toasts', webdriver: false });
+    assert.equal(router.shotsAllowed(), false);
+    const route = await router.start(() => {});
+    assert.deepEqual([route.path, route.shot, urlHash()], ['home', '', '#home']);
+    await router.navigate('reader/d1?shot=appearance');
+    assert.deepEqual([router.current().path, router.current().shot, urlHash()], ['reader/d1', '', '#reader/d1']);
+    env.setHash('#speak?shot=presets');
+    assert.deepEqual([router.current().path, router.current().shot], ['speak', '']);
   });
 
   it('the newest route wins at once: a slow callback never holds up the next route', async () => {

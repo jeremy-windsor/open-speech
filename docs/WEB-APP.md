@@ -1,10 +1,16 @@
 # Web app
 
-Open **https://localhost:8100/web** and accept the self-signed certificate the first time. The web app works in
+Open **https://localhost:8100/web**, accept the self-signed certificate the first time, and sign in
+([Signing in](#signing-in)). The web app works in
 desktop and mobile browsers and installs as an app ([Install as an app](#iphone-lock-screen-and-home-screen)). It is
 plain static files and native JavaScript modules: no build step, nothing from a CDN, and it runs under a
 strict Content Security Policy. It talks only to the server it came from, so it works on a LAN without
 internet access.
+
+- [Navigation](#navigation), [Sections](#sections),
+  [Speech models, blends and presets](#speech-models-blends-and-presets)
+- [Signing in](#signing-in), [iPhone: lock screen and Home Screen](#iphone-lock-screen-and-home-screen),
+  [Playback and other behavior](#playback-and-other-behavior)
 
 ## Navigation
 
@@ -13,7 +19,7 @@ internet access.
 - **Narrow screens**: a bottom bar holds Reader, Speak, Transcribe, Talk and **More**; More opens Voices, Studio,
   History, Models and Settings.
 - The **status chip** (top bar on narrow screens, foot of the rail on wide ones) shows the speech model in use, a
-  download or load in progress, and connection or API key problems. Select it for details.
+  download or load in progress, and connection or sign-in problems. Select it for details.
 - The first visit opens the Reader; after that the app opens on the section you used last.
 - Every section has its own address, so Back, bookmarks and links work: `#reader`, `#reader/<document>`,
   `#speak`, `#speak/live`, `#transcribe`, `#talk`, `#voices`, `#voices/recordings`,
@@ -82,7 +88,10 @@ internet access.
   version of it. A designed voice's card shows "Designed" with its model and description, **Play sample**, **Edit
   description** (the wizard filled in, ending with **Replace** or **Save as new voice**) and **Use in Speak**;
   deleting it deletes its sample, or moves it to Recordings when presets or other voices still use it.
-  **Default in Speak** on a preset makes Speak open with it.
+  **Default in Speak** on a preset makes Speak open with it. A **Shared** preset or named voice is every account's
+  to use; only an admin's More actions menu has **Delete** for it. For admins, Recordings ends with **Shared
+  recordings**, the ones every account can use, each with its length, size and the shared presets and named voices
+  that use it; **Delete** names those that stop working first.
 - **Studio**: conversations made of turns, rendered to WAV or MP3, and the **Composer**, which mixes tracks
   from rendered conversations and earlier mixes. A conversation's More actions menu has **Ask AI about the
   script…**.
@@ -96,7 +105,7 @@ internet access.
   worker's reason.
 - **Settings**: theme (System, Light or Dark) and Reduce motion; playback defaults (reading speed, skip
   intervals, what the previous and next buttons and the lock-screen track buttons move by, the sleep-timer
-  fade, keeping the screen on); the API key; server status; the **AI assistant** (the saved assistants, its
+  fade, keeping the screen on); your account and API tokens, and for admins the users; server status; the **AI assistant** (the saved assistants, its
   connection, AI presets with their Ask AI fields, Preview and Test; see [Settings › AI assistant](AI-ASSISTANT.md#settings--ai-assistant));
   history; shortcuts; Developer (Show Speak › Live).
 - **Settings › AI assistant › Assistants**: each saved assistant is a named AI server connection, with its host,
@@ -172,15 +181,21 @@ Speak's setup into it (**Save as new…** keeps it as another preset), and it ca
 deleted. A preset that can't be used with the current models says why and changes nothing. `TTS_VOICES_CONFIG` is a separate,
 administrator-supplied YAML preset source.
 
-## API key and WebSocket tickets
+## Signing in
 
-With `OS_API_KEY` set, enter the key in **Settings › Connection** (Save, Test and Clear are next to it). The
-key stays in this browser's storage, and every request the page sends to its own server carries it as
-`Authorization: Bearer KEY`. A browser cannot set headers on a WebSocket, so Live, live transcription and Talk
-first ask `POST /api/auth/ws-ticket` for a one-time [ticket](API.md#authentication), a fresh one for every
-connection and reconnect. The key never appears in a URL, in copied code (which reads
-`$OPEN_SPEECH_API_KEY` or the environment instead) or anywhere on the page but the key field. A key the server refused is not sent
-again until you enter another one, so a typo doesn't trip the [failed-auth lockout](SECURITY.md#api-key).
+The web app opens on a sign-in screen. The first time, sign in as `admin` with the password `admin` from this
+machine or the local network, within 24 hours of the first start, and choose a new password
+([Accounts](SECURITY.md#accounts)). **Settings › Account** changes your password, lists and ends your sessions,
+lists the browsers that signed in before ([Known browsers](SECURITY.md#accounts)), and makes and revokes your API
+tokens for scripts and integrations ([API tokens](SECURITY.md#api-tokens)); a new
+token is shown once, with Copy. **Two-step sign-in** there adds an authenticator app or a passkey as a second step
+after the password, with recovery codes ([Two-step sign-in](SECURITY.md#two-step-sign-in)); the sign-in screen
+then asks for the code, a recovery code or the passkey; after wrong codes were entered for your account, the next
+sign-in says so. Admins add, disable and remove accounts, revoke anyone's tokens and reset two-step sign-in, in
+**Settings › Users**; removing an account deletes everything it saved, and disabling one keeps it. Every account's
+recordings, voices, presets, History, conversations, mixes and Reader documents are its own; admins set up the AI
+assistants in Settings, and every account picks the one it talks to in Talk. The session cookie goes with every request and WebSocket the page opens, so the page holds
+no key. Copied code reads `$OPEN_SPEECH_TOKEN` or the environment for the token.
 
 ## iPhone: lock screen and Home Screen
 
@@ -201,7 +216,9 @@ again until you enter another one, so a typo doesn't trip the [failed-auth locko
 - The Reader keeps playing when you leave it. A **mini-player** on every other screen gives the controls back;
   its Stop button ends playback. Finishing a document ends the session, so the mini-player goes too.
 - Starting any other audio stops Live rather than pausing it, because a paused Live session would hold up the
-  Reader's rendering. Recording from the microphone pauses whatever is playing.
+  Reader's rendering. Recording from the microphone pauses whatever is playing. Talk's own **Play** on an answer
+  is the exception: the conversation goes on, its sound paused until the answer has played.
+- Pausing Talk (the mini-player, the lock screen) also stops sending the microphone's audio until you resume.
 - History entries have no player, because the server keeps no audio for them.
 - Speak streams MP3 takes without effects; other formats, and takes with effects, play when they are ready.
 - The Live mode (Book, Responsive or Each word) is remembered across reloads.

@@ -1,13 +1,15 @@
 """One background worker that renders Reader documents into short audio files.
 
-There is a single job at a time: the document, voice and window of parts the
-listener needs next. A new request replaces the job, which is how skips cancel
-work that is no longer needed. Parts are rendered sentence by sentence at 1.0x
-(the browser applies playback speed), so a skip or a Live Reader session can
-interrupt between sentences. One exception: the first part of a job, which its
-listener waits on before any audio, is finished and saved when a request for
-another document, model or voice replaces the job, so two listeners waiting at
-once each get theirs instead of taking the job from each other forever.
+Each account has one job at a time: the document, voice and window of parts its
+listener needs next. A new request replaces that account's job, which is how skips
+cancel work that is no longer needed; it never touches another account's job. With
+several accounts listening, the worker takes their next parts in turn. Parts are
+rendered sentence by sentence at 1.0x (the browser applies playback speed), so a
+skip or a Live Reader session can interrupt between sentences. One exception: the
+first part of a job, which its listener waits on before any audio, is finished and
+saved when a request for another document, model or voice replaces the job, so two
+of one account's listeners waiting at once each get theirs instead of taking the job
+from each other forever. A job renders as its account (src/auth/ownership.py).
 """
 
 from __future__ import annotations
@@ -23,10 +25,12 @@ from typing import Callable
 
 import numpy as np
 
+from src.auth.ownership import acting_as, current_role, owner_id
 from src.live_tts.segmenter import split_sentences
 from src.reader.document import HEADING, is_speakable, spoken_opening
 from src.reader.media import MediaSigner
 from src.reader.store import ReaderStore
+from src.utils.redact import redact_paths
 from src.voice_identities import VOICE_PREFIX, resolve_named_voice
 from src.voice_library import VoiceNotFoundError
 
@@ -58,6 +62,8 @@ class _Job:
     model: str
     voice: str
     parts: list[PartPlan]
+    owner: int = 0
+    role: str = "member"   # the account's: a member's limits hold while its parts render
 
 
 def part_id(
@@ -96,7 +102,7 @@ def error_message(exc: BaseException) -> str:
         return f"Voice library entry '{exc.args[0]}' not found"
     if isinstance(exc, KeyError) and exc.args and isinstance(exc.args[0], str):
         return exc.args[0]
-    return str(exc) or exc.__class__.__name__
+    return redact_paths(str(exc)) or exc.__class__.__name__
 
 
 def named_voice_key(model: str, voice: str, voice_library) -> str:
@@ -137,6 +143,7 @@ class ReaderRenderer:
         max_input_chars_fn: Callable[[str], int | None] | None = None,
         voice_key_fn: Callable[[str, str], str] | None = None,
         speech_key_fn: Callable[[], str] | None = None,
+        model_key_fn: Callable[[str], str] | None = None,
     ) -> None:
         self.store = store
         self.synthesize_fn = synthesize_fn
@@ -145,6 +152,8 @@ class ReaderRenderer:
         # () -> what pronounce_fn and synthesize_fn's post-processing do (PronunciationDictionary.fingerprint
         # plus post_processing_key), part of each part id.
         self.speech_key_fn = speech_key_fn
+        # What else of one model's shapes its parts (how its backend reads text); "" for most.
+        self.model_key_fn = model_key_fn
         self.max_input_chars_fn = max_input_chars_fn
         self.encode_fn = encode_fn
         self.pronounce_fn = pronounce_fn
@@ -157,12 +166,13 @@ class ReaderRenderer:
         self.media_url_ttl_s = media_url_ttl_s
         self._cond = threading.Condition()
         self._stop = threading.Event()
-        self._job: _Job | None = None
+        self._jobs: dict[int, _Job] = {}   # owner -> its job
+        self._last_owner: int | None = None   # whose part was taken last: the next one is another account's
         self._rendering: str | None = None
         # The job of the part being rendered; forget_document clears it, so a replaced job's
         # first part, which _wanted lets the worker finish, still stops once its document is deleted.
         self._rendering_job: _Job | None = None
-        self._errors: dict[str, tuple[str, str]] = {}  # part id -> (document id, message)
+        self._errors: dict[str, tuple[int, str, str]] = {}  # part id -> (owner, document id, message)
         self._outlines: dict[str, list[tuple[int, int, int, str]]] = {}
         self._forgets = 0   # counts forget_document calls, so an outline read before one is not cached after it
         self._thread: threading.Thread | None = None
@@ -177,7 +187,9 @@ class ReaderRenderer:
         if not 0 <= from_block < len(outline):
             raise ValueError(f"from_block must be between 0 and {len(outline) - 1}")
         voice_key = self.voice_key_fn(model, voice) if self.voice_key_fn else ""
-        speech_key = self.speech_key_fn() if self.speech_key_fn else ""
+        speech_key = (self.speech_key_fn() if self.speech_key_fn else "") + (
+            self.model_key_fn(model) if self.model_key_fn else ""
+        )
 
         def current_id(first: int, last: int) -> str:
             return part_id(document_id, first, last, model, voice, voice_key, speech_key)
@@ -190,7 +202,7 @@ class ReaderRenderer:
                 self.store.forget_part(ready.pop(first)["id"])
                 _remove(Path(row["path"]))
         with self._cond:
-            job = self._job
+            job = self._jobs.get(owner_id())
             queued = (
                 {
                     part.first_block: part
@@ -239,7 +251,7 @@ class ReaderRenderer:
         for part in parts:
             row = self.store.get_part(part.id)
             with self._cond:
-                error = self._errors.get(part.id, (None, None))[1]
+                error = self._errors.get(part.id, (None, None, None))[2]
                 rendering = self._rendering == part.id
             if row:
                 status = "ready"
@@ -255,7 +267,7 @@ class ReaderRenderer:
                 "last_block": part.last_block,
                 "status": status,
                 "duration_ms": row["duration_ms"] if row else None,
-                "url": self.signer.url(part.id, self.media_url_ttl_s) if row else None,
+                "url": self.signer.url(part.id, self.media_url_ttl_s, owner_id()) if row else None,
                 "error": error if status == "error" else None,
                 "sentences": json.loads(row["sentences_json"]) if row else [],
             })
@@ -266,11 +278,12 @@ class ReaderRenderer:
         parts = self.plan(document_id, from_block, model, voice)
         if parts is None:
             return None
+        owner = owner_id()
         with self._cond:
-            # The new job's parts are tried again, and errors are kept for the current job only:
+            # The new job's parts are tried again, and errors are kept for each account's current job only:
             # one per failed window or voice would pile up for as long as the server runs.
-            self._errors.clear()
-            self._job = _Job(document_id, model, voice, parts)
+            self._errors = {part: error for part, error in self._errors.items() if error[0] != owner}
+            self._jobs[owner] = _Job(document_id, model, voice, parts, owner, current_role())
             self._ensure_thread()
             self._cond.notify_all()
         return self._describe(parts)
@@ -297,13 +310,12 @@ class ReaderRenderer:
 
     def forget_document(self, document_id: str) -> None:
         with self._cond:
-            if self._job and self._job.document_id == document_id:
-                self._job = None
+            self._jobs = {owner: job for owner, job in self._jobs.items() if job.document_id != document_id}
             if self._rendering_job and self._rendering_job.document_id == document_id:
                 self._rendering_job = None
             self._outlines.pop(document_id, None)
             self._forgets += 1
-            self._errors = {part: error for part, error in self._errors.items() if error[0] != document_id}
+            self._errors = {part: error for part, error in self._errors.items() if error[1] != document_id}
 
     # ── Worker ──────────────────────────────────────────────────────────────
 
@@ -316,18 +328,23 @@ class ReaderRenderer:
     def stop(self, timeout: float = 5.0) -> None:
         self._stop.set()
         with self._cond:
-            self._job = None
+            self._jobs.clear()
             self._cond.notify_all()
         if self._thread is not None:
             self._thread.join(timeout)
 
     def _next_part(self) -> tuple[_Job, PartPlan] | None:
-        job = self._job
-        if job is None:
-            return None
-        for part in job.parts:
-            if part.id not in self._errors and self.store.get_part(part.id) is None:
-                return job, part
+        """The next part to render: each account's job in turn, after the account served last."""
+        owners = sorted(self._jobs)
+        if self._last_owner in owners:
+            at = owners.index(self._last_owner) + 1
+            owners = owners[at:] + owners[:at]
+        for owner in owners:
+            job = self._jobs[owner]
+            for part in job.parts:
+                if part.id not in self._errors and self.store.get_part(part.id, owner=job.owner) is None:
+                    self._last_owner = owner
+                    return job, part
         return None
 
     def _sweep_cache(self) -> None:
@@ -375,13 +392,15 @@ class ReaderRenderer:
                 self._stop.wait(BUSY_POLL_S * 4)
                 continue
             try:
-                self._render(job, part)
+                with acting_as(job.owner, job.role):
+                    self._render(job, part)
             except Exception as exc:  # noqa: BLE001 - surface every render failure to the player
                 message = error_message(exc)
-                logger.warning("Reader part %s failed: %s", part.id, message)
+                logger.warning("Reader part %s failed: %s", part.id, exc)  # the log keeps the paths
                 with self._cond:
-                    if self._job is not None and part in self._job.parts:   # nobody asks after another job's
-                        self._errors[part.id] = (job.document_id, message)
+                    current = self._jobs.get(job.owner)
+                    if current is not None and part in current.parts:   # nobody asks after another job's
+                        self._errors[part.id] = (job.owner, job.document_id, message)
             finally:
                 with self._cond:
                     self._rendering = None
@@ -399,7 +418,7 @@ class ReaderRenderer:
         with self._cond:
             if self._stop.is_set() or self._rendering_job is not job:
                 return False   # stopping, or the document was deleted (forget_document)
-            current = self._job
+            current = self._jobs.get(job.owner)
             if current is not None and any(p.id == part.id for p in current.parts):
                 return True
             return part.id == job.parts[0].id and (
@@ -503,7 +522,7 @@ class ReaderRenderer:
             self._drop_job(job.document_id)
             return False
         with self._cond:
-            keep = {p.id for p in self._job.parts} if self._job else set()
+            keep = {p.id for job in self._jobs.values() for p in job.parts}
         for stale in self.store.prune_parts(self.cache_max_bytes, keep):
             _remove(Path(stale))
         return True
@@ -511,8 +530,7 @@ class ReaderRenderer:
     def _drop_job(self, document_id: str) -> None:
         """Stop working on a document that was deleted while it was rendering."""
         with self._cond:
-            if self._job and self._job.document_id == document_id:
-                self._job = None
+            self._jobs = {owner: job for owner, job in self._jobs.items() if job.document_id != document_id}
 
 
 def _is_hex(name: str, length: int) -> bool:

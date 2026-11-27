@@ -148,7 +148,7 @@ export function refreshAvailability({ force = false } = {}) {
 /**
  * Bind a view's "Ask AI" button: hidden unless the assistant is on; the click calls `onClick(button, event)`.
  * The view calls refresh() from its show() where the button is on screen (it loads again once the status is
- * 30 s old, or at once after a new API key); binding sends nothing.
+ * 30 s old, or at once after a sign-in); binding sends nothing.
  * @param {HTMLButtonElement} button
  * @param {{onClick: (button: HTMLElement, event: Event) => void, onChange?: (on: boolean) => void}} options
  */

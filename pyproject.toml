@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "open-speech"
-version = "0.18.1"
+version = "0.19.0"
 description = "Self-hosted speech-model harness with OpenAI-compatible APIs"
 readme = "README.md"
 license = {text = "MIT"}
@@ -31,6 +31,10 @@ dependencies = [
     "numba==0.66.0",
     "pyyaml==6.0.3",
     "wyoming==1.8.0",
+    "argon2-cffi==25.1.0",
+    "cryptography==50.0.2",
+    "segno==1.6.6",
+    "webauthn==3.0.1",
 ]
 
 [project.optional-dependencies]
@@ -101,6 +105,8 @@ faulthandler_timeout = 180
 
 [tool.uv]
 conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]
+# webauthn is used with cbor2 6.1.5: a lock refresh keeps it there.
+constraint-dependencies = ["cbor2==6.1.5"]
 
 [tool.uv.sources]
 torch = [

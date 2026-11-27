@@ -212,6 +212,10 @@ def _hf_path_for_model(model_name: str) -> tuple[str, str]:
     return f"{base}.onnx", f"{base}.onnx.json"
 
 
+class PiperConfigUnavailableError(ValueError):
+    """A voice's config (its speaker list) isn't cached and can't be downloaded; a client error, 400."""
+
+
 class PiperBackend:
     """TTS backend using Piper ONNX models."""
 
@@ -270,7 +274,13 @@ class PiperBackend:
         if not isinstance(json_path, str) or not Path(json_path).is_file():
             if not download:
                 return {}
-            json_path = hf_hub_download(repo_id=PIPER_HF_REPO, filename=filename)
+            try:
+                json_path = hf_hub_download(repo_id=PIPER_HF_REPO, filename=filename)
+            except Exception as exc:  # noqa: BLE001 - offline, a refused or missing file: OSError and hub errors
+                raise PiperConfigUnavailableError(
+                    f"{model_id}'s speaker list isn't downloaded and Hugging Face can't be reached: download the "
+                    "model first, or use the model's default voice"
+                ) from exc
         with open(json_path, encoding="utf-8") as config_file:
             return json.load(config_file).get("speaker_id_map", {})
 
@@ -435,7 +445,11 @@ class PiperBackend:
             model_name = meta.get("name", selected_model)
             lang = meta.get("lang", "en_US").replace("_", "-").lower()
 
-            speaker_map = self._speaker_map(selected_model, download=True)
+            try:
+                speaker_map = self._speaker_map(selected_model, download=True)
+            except PiperConfigUnavailableError as exc:
+                logger.warning("Listing %s as one voice: %s", selected_model, exc)
+                speaker_map = {}
             if speaker_map:
                 for speaker_name in speaker_map:
                     voices.append(VoiceInfo(

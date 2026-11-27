@@ -340,10 +340,10 @@ def list_all_models(
     return {"models": models, "default_stt_model": default_stt_model, "default_tts_model": default_tts_model}
 
 
-def health_response(*, version: str, backend_router):
+def health_response(*, version: str, backend_router, assets: str | None = None):
     """Return health response."""
     loaded = backend_router.loaded_models()
-    return HealthResponse(version=version, models_loaded=len(loaded), revision=os.getenv("OS_BUILD_REVISION"))
+    return HealthResponse(version=version, models_loaded=len(loaded), revision=os.getenv("OS_BUILD_REVISION"), assets=assets)
 
 
 # The legacy routes take ModelManager.operation_lock("stt"), the lock of every other STT model
@@ -358,6 +358,13 @@ def _refuse_network_model(model: str) -> None:
         raise HTTPException(status_code=400, detail={"message": str(exc), "code": exc.code}) from exc
 
 
+def _refuse_unoffered_model(model: str, backend_router) -> None:
+    """404 unknown_model for a model the transcription routes would refuse too (check_stt_model_offered)."""
+    from src.services.stt import refuse_unknown_model
+
+    refuse_unknown_model(model, backend_router, settings)
+
+
 def load_legacy_model(*, model: str, backend_router, operation_lock=None):
     """Load a legacy STT model in place of the other loaded STT models.
 
@@ -365,6 +372,7 @@ def load_legacy_model(*, model: str, backend_router, operation_lock=None):
     load does, so a mistyped or broken model leaves no STT model loaded only until the next request.
     """
     _refuse_network_model(model)
+    _refuse_unoffered_model(model, backend_router)
     with operation_lock or nullcontext():
         unloaded: list[str] = []
         for loaded in backend_router.loaded_models():
@@ -410,6 +418,7 @@ def unload_legacy_model(*, model: str, backend_router, operation_lock=None):
 def pull_legacy_model(*, model: str, backend_router, operation_lock=None):
     """Download a model using the legacy pull endpoint, leaving what is loaded as it was."""
     _refuse_network_model(model)
+    _refuse_unoffered_model(model, backend_router)
     try:
         download_model = getattr(backend_router, "download_model", None)
         if not (callable(download_model) and download_model(model)):

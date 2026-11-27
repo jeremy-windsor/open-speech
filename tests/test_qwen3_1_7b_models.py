@@ -27,6 +27,7 @@ from src.model_registry import get_known_model
 from src.tts.external import ExternalTTSBackend
 from src.tts.router import TTSRouter
 from src.voice_library import VoiceLibraryManager
+from tests.conftest import TEST_AUTH_HEADER
 from tests.test_voice_model_workers import _bridge_to_worker
 
 CUSTOM = "qwen3/1.7b-custom-voice"
@@ -526,7 +527,7 @@ def core_load(client, model_id):
     assert response.status_code == 200, response.text
 
 
-OPENAI_SDK = {"Authorization": "Bearer sk-anything", "User-Agent": "OpenAI/Python 1.99.0"}
+OPENAI_SDK = {**TEST_AUTH_HEADER, "User-Agent": "OpenAI/Python 1.99.0"}
 
 
 def test_a_first_load_downloads_before_it_loads(core):

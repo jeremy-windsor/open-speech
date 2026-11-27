@@ -1,17 +1,20 @@
-"""Security middleware — Host and Origin checks, CORS, API key auth, rate limiting, body size, headers."""
+"""Security middleware — Host and Origin checks, CORS, accounts (sessions and API tokens), rate limiting, body size,
+headers."""
 
 from __future__ import annotations
 
-import hmac
+import asyncio
+import contextlib
 import ipaddress
 import logging
-import math
 import random
 import re
 import secrets
 import socket
+import threading
 import time
-from collections import OrderedDict, deque
+from collections import OrderedDict
+from dataclasses import replace
 from functools import lru_cache
 from urllib.parse import urlsplit
 
@@ -23,6 +26,9 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from src.auth import core as accounts
+from src.auth import policy as route_policies
+from src.auth.limits import CREDENTIAL, sign_in_limits
 from src.config import settings
 from src.reader.media import MEDIA_PREFIX as READER_MEDIA_PREFIX
 
@@ -44,19 +50,32 @@ def _routed_path(scope: Scope) -> str:
     return path
 
 
-# (status code, message, extra headers) of a refused request.
-_Refusal = tuple[int, str, "dict[str, str] | None"]
+# (status code, message, extra headers[, code]) of a refused request.
+_Refusal = tuple
 
 
-def _error(status_code: int, message: str, headers: dict[str, str] | None = None) -> JSONResponse:
-    return JSONResponse(status_code=status_code, content={"error": {"message": message}}, headers=headers)
+def _error(status_code: int, message: str, headers: dict[str, str] | None = None, code: str | None = None
+           ) -> JSONResponse:
+    error = {"message": message} if code is None else {"message": message, "code": code}
+    return JSONResponse(status_code=status_code, content={"error": error}, headers=headers)
 
 
-# ---------------------------------------------------------------------------
-# API Key Authentication
-# ---------------------------------------------------------------------------
+def request_identity(conn: HTTPConnection) -> accounts.Identity | None:
+    """Who the request is (SecurityMiddleware attached it); None for an anonymous request to a public route."""
+    state = conn.scope.get("state")
+    return state.get("auth") if isinstance(state, dict) else None
 
-# Paths that never require auth (health, docs, web UI static assets)
+
+def _attach_identity(scope: Scope, identity: accounts.Identity | None) -> None:
+    accounts.current_identity.set(identity)
+    if identity is not None:
+        state = scope.get("state")
+        if not isinstance(state, dict):
+            state = scope["state"] = {}
+        state["auth"] = identity
+
+
+# Paths the rate limit leaves alone (health, docs, web UI static assets, signed Reader audio links)
 AUTH_EXEMPT_PATHS = frozenset({
     "/health",
     "/docs",
@@ -67,22 +86,12 @@ AUTH_EXEMPT_PATHS = frozenset({
 
 
 def _is_auth_exempt(path: str) -> bool:
-    """Check if a path is exempt from API key auth."""
+    """The web app's files, /health, the API schema and signed Reader audio links (each checks its own signature)."""
     if path in AUTH_EXEMPT_PATHS:
         return True
-    # Static assets under /web/
     if path.startswith("/web/") or path.startswith("/static/"):
         return True
-    # Reader audio links carry their own expiring signature (checked by the route),
-    # because an HTML audio element cannot send an Authorization header.
-    if path.startswith(READER_MEDIA_PREFIX):
-        return True
-    return False
-
-
-def _key_matches(candidate: str) -> bool:
-    # compare_digest rejects non-ASCII str with TypeError; compare the encoded bytes.
-    return hmac.compare_digest(candidate.encode(), settings.stt_api_key.encode())
+    return path.startswith(READER_MEDIA_PREFIX)
 
 
 def _bearer_token(auth_header: str) -> str | None:
@@ -91,113 +100,91 @@ def _bearer_token(auth_header: str) -> str | None:
     return token.strip() if scheme.lower() == "bearer" else None
 
 
-def _credential_status(conn: HTTPConnection) -> bool | None:
-    """True for a valid API key, False for a wrong one, None when the request carries none."""
-    auth_header = conn.headers.get("authorization", "")
-    token = _bearer_token(auth_header)
-    if token is not None and _key_matches(token):
-        return True
-
-    # Check query param ?api_key=<key> (for WebSocket clients)
-    query_key = conn.query_params.get("api_key")
-    if query_key and _key_matches(query_key):
-        logger.warning("API key in query string is deprecated — use Authorization: Bearer header")
-        return True
-
-    return False if auth_header or query_key else None
-
-
-def verify_api_key(request: Request) -> None:
-    """Verify the API key from Authorization header or query param.
-
-    Only enforced when STT_API_KEY is set. Raises HTTPException on failure.
-    """
-    if not settings.stt_api_key:
-        return  # Auth disabled
-
-    if _is_auth_exempt(_routed_path(request.scope)):
-        return
-
-    status = _credential_status(request)
-    if not status:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or missing API key. Set Authorization: Bearer <key> header.",
-            headers=_bearer_challenge(status),
-        )
-
-
 # ---------------------------------------------------------------------------
 # WebSocket tickets (browsers cannot set an Authorization header on a WebSocket)
 # ---------------------------------------------------------------------------
 
 WS_TICKET_TTL_S = 60
+# Tickets one account may hold at once; a new one pushes out its own oldest.
+WS_TICKETS_PER_USER = 20
 
 
 class WebSocketTickets:
-    """Single-use, short-lived WebSocket credentials, kept in memory."""
+    """Single-use, short-lived WebSocket credentials, kept in memory. Each ticket carries the identity it was issued
+    to. Every account has its own list, so one account's tickets never push out another's; the shared key (or no
+    auth) is one list of up to ``max_tickets``."""
 
-    def __init__(self, ttl_s: float = WS_TICKET_TTL_S, max_tickets: int = 1000):
+    def __init__(self, ttl_s: float = WS_TICKET_TTL_S, max_tickets: int = 1000,
+                 max_per_user: int = WS_TICKETS_PER_USER):
         self.ttl_s = ttl_s
         self.max_tickets = max_tickets
-        # Every ticket lives equally long, so insertion order is also expiry order.
-        self._expiry: OrderedDict[str, float] = OrderedDict()
+        self.max_per_user = max_per_user
+        # owner -> {ticket: (expiry, identity)}; every ticket lives equally long, so insertion order is expiry order.
+        self._owners: dict[object, OrderedDict[str, tuple[float, accounts.Identity | None]]] = {}
+        self._owner_of: dict[str, object] = {}
+        self._lock = threading.Lock()
 
-    def issue(self) -> str:
+    @staticmethod
+    def _owner(identity: accounts.Identity | None) -> object:
+        if identity is None or identity.user_id is None:
+            return None if identity is None else identity.via
+        return identity.user_id
+
+    def issue(self, identity: accounts.Identity | None = None) -> str:
         now = time.monotonic()
-        while self._expiry and (len(self._expiry) >= self.max_tickets or next(iter(self._expiry.values())) <= now):
-            self._expiry.popitem(last=False)
+        owner = self._owner(identity)
         ticket = secrets.token_urlsafe(32)
-        self._expiry[ticket] = now + self.ttl_s
+        with self._lock:
+            tickets = self._owners.setdefault(owner, OrderedDict())
+            cap = self.max_per_user if isinstance(owner, int) else self.max_tickets
+            while tickets and (len(tickets) >= cap or next(iter(tickets.values()))[0] <= now):
+                old, _ = tickets.popitem(last=False)
+                self._owner_of.pop(old, None)
+            tickets[ticket] = (now + self.ttl_s, identity)
+            self._owner_of[ticket] = owner
         return ticket
 
+    def take(self, ticket: str) -> tuple[bool, accounts.Identity | None]:
+        """(valid, the identity it was issued to). A ticket works once, also when two handshakes race for it."""
+        with self._lock:
+            if ticket not in self._owner_of:
+                return False, None
+            owner = self._owner_of.pop(ticket)
+            tickets = self._owners.get(owner, {})
+            expiry, identity = tickets.pop(ticket, (0.0, None))
+            if not tickets:
+                self._owners.pop(owner, None)
+        return time.monotonic() < expiry, identity
+
     def redeem(self, ticket: str) -> bool:
-        expiry = self._expiry.pop(ticket, None)
-        return expiry is not None and time.monotonic() < expiry
+        return self.take(ticket)[0]
 
     def clear(self) -> None:
-        self._expiry.clear()
+        with self._lock:
+            self._owners.clear()
+            self._owner_of.clear()
 
 
 _ws_tickets = WebSocketTickets()
 
 
 def create_auth_router() -> APIRouter:
+    from src.auth.routes import create_router as create_account_router
+
     router = APIRouter()
 
     @router.post("/api/auth/ws-ticket")
-    async def issue_ws_ticket():
-        """A one-time ?ticket= for a WebSocket connection; the middleware has already checked the API key."""
-        return {"ticket": _ws_tickets.issue(), "expires_in": WS_TICKET_TTL_S}
+    async def issue_ws_ticket(request: Request):
+        """A one-time ?ticket= for a WebSocket connection; the middleware has already checked the caller."""
+        return {"ticket": _ws_tickets.issue(request_identity(request)), "expires_in": WS_TICKET_TTL_S}
 
+    router.include_router(create_account_router(get_settings=lambda: settings))
     return router
 
 
-def verify_ws_api_key(websocket: WebSocket) -> bool:
-    """Verify API key for WebSocket connections. Returns True if valid."""
-    if not settings.stt_api_key:
-        return True
-
-    ticket = websocket.query_params.get("ticket")
-    if ticket and _ws_tickets.redeem(ticket):
-        return True
-
-    # Check query param
-    query_key = websocket.query_params.get("api_key")
-    if query_key and _key_matches(query_key):
-        logger.warning("API key in query string is deprecated — use Authorization: Bearer header")
-        return True
-
-    # Check header (some WS clients support this)
-    auth_header = websocket.headers.get("authorization", "")
-    token = _bearer_token(auth_header)
-    if token is not None and _key_matches(token):
-        return True
-
-    failures = get_auth_failure_limiter()
-    if failures and (ticket or query_key or auth_header):
-        failures.record_failure(client_ip(websocket))
-    return False
+def verify_ws_signed_in(websocket: WebSocket) -> bool:
+    """Whether SecurityMiddleware found who the WebSocket is (a session cookie, an API token or a ticket)."""
+    return request_identity(websocket) is not None
 
 
 # ---------------------------------------------------------------------------
@@ -369,7 +356,7 @@ WS_CLOSE_FEATURE_OFF = 4004
 WS_CLOSE_ORIGIN = 1008
 WS_CLOSE_KEY = 4001
 WS_ORIGIN_REFUSED = "Origin not allowed. List it in OS_WS_ALLOWED_ORIGINS to allow it."
-WS_KEY_REFUSED = "Invalid or missing API key"
+WS_LOGIN_REFUSED = "Sign in to continue"
 
 
 def _first_offered_subprotocol(scope: Scope) -> str | None:
@@ -470,60 +457,8 @@ class RateLimiter:
             del self._buckets[ip]
 
 
-class AuthFailureLimiter:
-    """Refuses a client IP for ``lockout_s`` after ``limit`` wrong API keys within ``window_s``.
-
-    Independent of OS_RATE_LIMIT, so guessing the key is slow even when rate limiting is off.
-    """
-
-    def __init__(self, limit: int, window_s: float = 60.0, lockout_s: float = 60.0, max_tracked: int = 10_000):
-        self.limit = limit
-        self.window_s = window_s
-        self.lockout_s = lockout_s
-        self.max_tracked = max_tracked
-        self._failures: dict[str, deque[float]] = {}
-        self._locked_until: dict[str, float] = {}
-
-    def retry_after(self, ip: str) -> int | None:
-        """Seconds until ``ip`` may try again, or None when it is not locked out."""
-        until = self._locked_until.get(ip)
-        if until is None:
-            return None
-        remaining = until - time.monotonic()
-        if remaining <= 0:
-            del self._locked_until[ip]
-            return None
-        return math.ceil(remaining)
-
-    def record_failure(self, ip: str) -> None:
-        now = time.monotonic()
-        if ip not in self._failures and len(self._failures) >= self.max_tracked:
-            self._forget_stale(now)
-        failures = self._failures.setdefault(ip, deque(maxlen=self.limit))
-        failures.append(now)
-        while failures and now - failures[0] > self.window_s:
-            failures.popleft()
-        if len(failures) >= self.limit:
-            del self._failures[ip]
-            self._locked_until[ip] = now + self.lockout_s
-            logger.warning(
-                "Too many wrong API keys from %s; refusing it for %ds, even with the right key. Clients "
-                "that share this address (NAT, Docker Desktop port publishing, a proxy without "
-                "OS_TRUST_PROXY=true) are refused too; OS_AUTH_FAILURE_LIMIT=0 turns the lockout off.",
-                ip,
-                self.lockout_s,
-            )
-
-    def _forget_stale(self, now: float) -> None:
-        for ip in [ip for ip, times in self._failures.items() if not times or now - times[-1] > self.window_s]:
-            del self._failures[ip]
-        for ip in [ip for ip, until in self._locked_until.items() if until <= now]:
-            del self._locked_until[ip]
-
-
 # Global rate limiter instance
 _rate_limiter: RateLimiter | None = None
-_auth_failure_limiter: AuthFailureLimiter | None = None
 
 
 def get_rate_limiter() -> RateLimiter | None:
@@ -539,25 +474,20 @@ def get_rate_limiter() -> RateLimiter | None:
     return _rate_limiter
 
 
-def get_auth_failure_limiter() -> AuthFailureLimiter | None:
-    """Get or create the failed-auth limiter for OS_AUTH_FAILURE_LIMIT (0 disables it)."""
-    global _auth_failure_limiter
-    limit = settings.os_auth_failure_limit
-    if limit <= 0:
-        return None
-    if _auth_failure_limiter is None or _auth_failure_limiter.limit != limit:
-        _auth_failure_limiter = AuthFailureLimiter(limit)
-    return _auth_failure_limiter
-
-
 def reset_security_state_for_tests() -> None:
-    """Forget rate-limit buckets, failed-auth counts, WebSocket tickets and the one-time Host warnings."""
-    global _rate_limiter, _auth_failure_limiter, _host_warning_logged, _malformed_host_warning_logged
+    """Forget rate-limit buckets, failed-auth counts, WebSocket tickets, pending sign-ins and passkey challenges,
+    and the one-time Host warnings."""
+    global _rate_limiter, _host_warning_logged, _malformed_host_warning_logged
     _rate_limiter = None
-    _auth_failure_limiter = None
     _host_warning_logged = False
     _malformed_host_warning_logged = False
     _ws_tickets.clear()
+    accounts.login_throttle.clear()
+    accounts.name_throttle.clear()
+    sign_in_limits.clear()
+    from src.auth import twostep
+
+    twostep.reset_for_tests()
 
 
 # ---------------------------------------------------------------------------
@@ -608,10 +538,20 @@ SECURITY_HEADERS = {
 # Only for the web UI: Swagger UI on /docs and /redoc loads its scripts from a CDN.
 WEB_UI_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self' ws: wss:; "
+    "img-src 'self' data: blob:; media-src 'self' blob: data:; connect-src 'self'; "
     "font-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'none'; "
     "form-action 'self'; frame-ancestors 'none'"
 )
+# A Host header as it may stand in a CSP source: a name or address and an optional port.
+_CSP_HOST = re.compile(r"[A-Za-z0-9.-]+(:[0-9]{1,5})?|\[[0-9A-Fa-f:.]+\](:[0-9]{1,5})?")
+
+
+def web_ui_csp(host: str) -> str:
+    """WEB_UI_CSP with WebSockets allowed to the page's own host (ws: and wss:) and no other: 'self' covers them
+    in current browsers, and naming the host covers the rest."""
+    if not _CSP_HOST.fullmatch(host or ""):
+        return WEB_UI_CSP
+    return WEB_UI_CSP.replace("connect-src 'self';", f"connect-src 'self' ws://{host} wss://{host};")
 
 
 def hardening_headers() -> dict[str, str]:
@@ -647,14 +587,14 @@ def _is_web_ui_path(path: str) -> bool:
     return path == "/web" or path.startswith(("/web/", "/static/"))
 
 
-def _with_security_headers(path: str, send: Send) -> Send:
+def _with_security_headers(path: str, send: Send, host: str = "") -> Send:
     async def send_with_headers(message: Message) -> None:
         if message["type"] == "http.response.start":
             headers = MutableHeaders(scope=message)
             for name, value in SECURITY_HEADERS.items():
                 headers.setdefault(name, value)
             if _is_web_ui_path(path) and headers.get("content-type", "").startswith("text/html"):
-                headers.setdefault("Content-Security-Policy", WEB_UI_CSP)
+                headers.setdefault("Content-Security-Policy", web_ui_csp(host))
         await send(message)
 
     return send_with_headers
@@ -667,9 +607,9 @@ def _with_security_headers(path: str, send: Send) -> Send:
 class SecurityMiddleware:
     """Pure ASGI middleware for HTTP and WebSocket scopes.
 
-    HTTP: Host check -> CORS -> cross-site write guard -> failed-auth lockout -> API key -> rate limit
-    -> body size. WebSocket handshakes get the Host, Origin, lockout and rate-limit checks before the
-    route accepts them; the route still checks the API key or ticket. Settings are read per request.
+    HTTP: Host check -> CORS -> cross-site write guard -> who the request is (a session cookie or an API token) and
+    the route's policy -> rate limit -> body size. WebSocket handshakes get the Host and Origin checks and the same
+    account check (a cookie, a token or a ticket) before the route runs. Settings are read per request.
     """
 
     def __init__(self, app: ASGIApp) -> None:
@@ -689,7 +629,8 @@ class SecurityMiddleware:
 
     async def _http(self, scope: Scope, receive: Receive, send: Send) -> None:
         if settings.os_security_headers:
-            send = _with_security_headers(_routed_path(scope), send)
+            host = next((value.decode("latin-1") for name, value in scope.get("headers") or [] if name == b"host"), "")
+            send = _with_security_headers(_routed_path(scope), send, host)
         problem = _host_problem(scope)
         if problem:
             await _error(400, problem)(scope, receive, send)
@@ -717,9 +658,9 @@ class SecurityMiddleware:
         path = _routed_path(scope)
         if _is_cross_site_write(conn):
             refusal = (403, "Cross-site request refused. List the page's origin in OS_CORS_ORIGINS to allow it.", None)
-        elif not _is_auth_exempt(path):
-            refusal = _refuse_client(conn, check_key=True)
-            limiter = get_rate_limiter() if refusal is None else None
+        else:
+            refusal = await _account_refusal(conn)
+            limiter = get_rate_limiter() if refusal is None and not _is_auth_exempt(path) else None
             if limiter:
                 allowed, rl_headers = limiter.check(conn)
                 if not allowed:
@@ -763,6 +704,10 @@ class SecurityMiddleware:
             if response_started:
                 raise
             await _error(413, too_large)(scope, receive, send)
+        finally:
+            # A change to accounts, sessions or tokens may have ended what an open WebSocket was signed in with.
+            if scope["method"] in _STATE_CHANGING_METHODS and path.startswith("/api/auth/"):
+                recheck_open_websockets()
 
     async def _websocket(self, scope: Scope, receive: Receive, send: Send) -> None:
         conn = HTTPConnection(scope)
@@ -770,46 +715,285 @@ class SecurityMiddleware:
         problem = _host_problem(scope)
         if problem:
             refusal = (400, problem, None)
-        elif not verify_ws_origin(conn):
+        elif not verify_ws_origin(conn) or _session_cookie_from_another_page(conn):
             # Accepted and closed with the reason, before the route runs.
             await _accept_and_close(scope, receive, send, WS_CLOSE_ORIGIN, WS_ORIGIN_REFUSED)
             return
-        elif not _is_auth_exempt(_routed_path(scope)):
-            # The route checks the key or ticket itself (a ticket works once).
-            refusal = _refuse_client(conn, check_key=False)
-            limiter = get_rate_limiter() if refusal is None else None
-            if limiter:
-                allowed, rl_headers = limiter.check(conn)
-                if not allowed:
-                    refusal = (429, "Rate limit exceeded. Try again later.", rl_headers)
+        else:
+            exempt = _is_auth_exempt(_routed_path(scope))
+            closing, refusal = await _account_ws_refusal(conn, exempt)
+            if closing is not None:
+                await _accept_and_close(scope, receive, send, *closing)
+                return
+            if refusal is None:
+                limiter = None if exempt else get_rate_limiter()
+                if limiter:
+                    allowed, rl_headers = limiter.check(conn)
+                    if not allowed:
+                        refusal = (429, "Rate limit exceeded. Try again later.", rl_headers)
         if refusal is None:
-            await self.app(scope, receive, send)
+            identity = request_identity(conn)
+            if identity is not None and (identity.session_hash is not None or identity.token_id is not None):
+                await _serve_while_signed_in(self.app, scope, receive, send, identity)
+            else:
+                await self.app(scope, receive, send)
         elif "websocket.http.response" in (scope.get("extensions") or {}):
             await _error(*refusal)(scope, receive, send)  # an HTTP response in place of the handshake
         else:
             await send({"type": "websocket.close", "code": 1008, "reason": refusal[1][:120]})
 
 
-def _refuse_client(conn: HTTPConnection, *, check_key: bool) -> _Refusal | None:
-    """The 429 for a locked-out client, or (with check_key) the 401 for a missing or wrong API key."""
-    if not settings.stt_api_key:
-        return None
-    ip = client_ip(conn)
-    failures = get_auth_failure_limiter()
-    retry_after = failures.retry_after(ip) if failures else None
-    if retry_after is not None:
-        return 429, "Too many failed API key attempts. Try again later.", {"Retry-After": str(retry_after)}
-    if not check_key:
-        return None
-    status = _credential_status(conn)
-    if status:
-        return None
-    # Only a wrong key counts: a request without one (a client not set up yet) guesses nothing.
-    if status is False and failures:
-        failures.record_failure(ip)
-    return 401, "Invalid or missing API key. Set Authorization: Bearer <key> header.", _bearer_challenge(status)
+# ---------------------------------------------------------------------------
+# Open WebSockets end with the session or token they were opened with
+# ---------------------------------------------------------------------------
+
+# How often an open WebSocket asks whether its session or token still stands; a change through /api/auth asks at once.
+WS_RECHECK_S = 10.0
+_ws_watchers: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+_ws_watchers_lock = threading.Lock()
 
 
-def _bearer_challenge(status: bool | None) -> dict[str, str]:
-    """A 401 names the scheme it accepts (RFC 9110 15.5.2); a wrong key is an invalid token (RFC 6750 3)."""
-    return {"WWW-Authenticate": 'Bearer error="invalid_token"' if status is False else "Bearer"}
+def recheck_open_websockets() -> None:
+    """Have every open WebSocket ask now whether it is still signed in. Callable from any thread."""
+    with _ws_watchers_lock:
+        watchers = list(_ws_watchers)
+    for loop, wake in watchers:
+        with contextlib.suppress(RuntimeError):  # its loop has closed
+            loop.call_soon_threadsafe(wake.set)
+
+
+async def _serve_while_signed_in(app: ASGIApp, scope: Scope, receive: Receive, send: Send,
+                                 identity: accounts.Identity) -> None:
+    """Run a WebSocket route, and close the socket with 4001 once the session or API token it was opened with has
+    ended (signed out, revoked, expired), or its account was disabled, deleted or given another role. The route then
+    reads a disconnect, as when its client leaves, and nothing more it sends goes out."""
+    loop = asyncio.get_running_loop()
+    ended: asyncio.Future[None] = loop.create_future()
+    wake = asyncio.Event()
+    sending = asyncio.Lock()
+    closed_by_route = False
+    gone: Message = {"type": "websocket.disconnect", "code": WS_CLOSE_KEY, "reason": WS_LOGIN_REFUSED}
+
+    async def guarded_send(message: Message) -> None:
+        nonlocal closed_by_route
+        async with sending:
+            if ended.done():
+                return
+            if message["type"] == "websocket.close":
+                closed_by_route = True
+            await send(message)
+
+    async def guarded_receive() -> Message:
+        if ended.done():
+            return gone
+        waiting = asyncio.ensure_future(receive())
+        try:
+            await asyncio.wait({waiting, ended}, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            waiting.cancel()
+            raise
+        if waiting.done():
+            return waiting.result()
+        waiting.cancel()
+        return gone
+
+    async def watch() -> None:
+        while True:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(wake.wait(), WS_RECHECK_S)
+            wake.clear()
+            try:
+                signed_in = await run_in_threadpool(
+                    accounts.still_signed_in, accounts.store_for(settings), settings, identity)
+            except Exception:  # noqa: BLE001 - auth.db busy or closing: ask again at the next turn
+                logger.debug("Could not re-check an open WebSocket's sign-in", exc_info=True)
+                continue
+            if signed_in:
+                continue
+            async with sending:
+                ended.set_result(None)
+                if not closed_by_route:
+                    with contextlib.suppress(Exception):  # the socket may already be gone
+                        await send({"type": "websocket.close", "code": WS_CLOSE_KEY, "reason": WS_LOGIN_REFUSED})
+            logger.info("Closed a WebSocket of %s: its sign-in ended", identity.username)
+            return
+
+    entry = (loop, wake)
+    with _ws_watchers_lock:
+        _ws_watchers.add(entry)
+    watcher = asyncio.create_task(watch(), name="ws-sign-in-watch")
+    try:
+        await app(scope, guarded_receive, guarded_send)
+    finally:
+        with _ws_watchers_lock:
+            _ws_watchers.discard(entry)
+        watcher.cancel()
+
+
+# ---------------------------------------------------------------------------
+# Accounts: session cookies, API tokens and route policies
+# ---------------------------------------------------------------------------
+
+WS_CLOSE_FORBIDDEN = 4003
+WS_PASSWORD_CHANGE = "Change your password first"
+WS_ADMIN_ONLY = "Only an admin can do this"
+LOGIN_REQUIRED = "Sign in to continue."
+
+
+def _bearer_header(conn: HTTPConnection) -> str:
+    """The Authorization header when its scheme is Bearer, else "": another scheme (a proxy's Basic) is not for this
+    server."""
+    header = conn.headers.get("authorization", "")
+    return header if _bearer_token(header) is not None else ""
+
+
+def _sends_credential(conn: HTTPConnection) -> bool:
+    """The request carries a credential that comes before the cookie: a Bearer header (an API token), or on a
+    WebSocket a ?ticket= (an HTTP request takes no ticket)."""
+    ticket = conn.scope["type"] == "websocket" and conn.query_params.get("ticket")
+    return bool(_bearer_header(conn) or ticket)
+
+
+def _sends_session_cookie(conn: HTTPConnection) -> bool:
+    """The session cookie is the request's credential: it carries one and no other."""
+    return bool(accounts.session_token(conn)) and not _sends_credential(conn)
+
+
+def _request_scheme(conn: HTTPConnection) -> str:
+    """http or https as the browser sees this server: the connection's, or X-Forwarded-Proto with OS_TRUST_PROXY."""
+    if settings.os_trust_proxy:
+        proto = conn.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if proto in ("http", "https"):
+            return proto
+    return "https" if conn.scope.get("scheme") in ("https", "wss") else "http"
+
+
+def _is_own_origin(origin: str, conn: HTTPConnection) -> bool:
+    """``origin`` is this server's own: the same host and port as Host, and the same scheme as the request."""
+    return _is_same_origin(origin, conn.headers.get("host")) and origin.lower().startswith(f"{_request_scheme(conn)}://")
+
+
+def _from_own_page(conn: HTTPConnection) -> bool:
+    """Sent by one of this server's own pages: a same-origin Origin, or the browser's Sec-Fetch-Site: same-origin.
+    OS_CORS_ORIGINS and OS_WS_ALLOWED_ORIGINS never count: they are for pages that send a key."""
+    origin = conn.headers.get("origin")
+    if origin:
+        return _is_own_origin(origin, conn)
+    return conn.headers.get("sec-fetch-site", "").lower() == "same-origin"
+
+
+def _from_another_page(conn: HTTPConnection) -> bool:
+    """Sent by another site's page, as the browser says: Sec-Fetch-Site cross-site or same-site, or a foreign Origin."""
+    site = conn.headers.get("sec-fetch-site", "").lower()
+    if site in ("cross-site", "same-site"):
+        return True
+    origin = conn.headers.get("origin")
+    return bool(origin) and not _is_own_origin(origin, conn)
+
+
+def _session_cookie_from_another_page(conn: HTTPConnection) -> bool:
+    """A change or a WebSocket sent with the session cookie must prove it comes from this server's own page; a
+    browser always sends Origin with both. Without that proof it is refused."""
+    return _sends_session_cookie(conn) and not _from_own_page(conn)
+
+
+def _credential_lockout(conn: HTTPConnection) -> _Refusal | None:
+    """The 429 for a wrong token or ticket sent from an address locked out for them. Only a wrong one is held up:
+    a session or a valid token is never slowed by another client's guesses from the same address."""
+    retry_after = sign_in_limits.retry_after(client_ip(conn), CREDENTIAL, settings.os_auth_failure_limit)
+    if retry_after is None:
+        return None
+    return (429, "Too many failed sign-ins or tokens from this address. Try again later.",
+            {"Retry-After": str(retry_after)}, "auth_locked")
+
+
+def _wrong_credential(conn: HTTPConnection) -> _Refusal | None:
+    """A wrong token or ticket: the 429 while its address is locked out, else counted toward that lockout."""
+    locked = _credential_lockout(conn)
+    if locked is None:
+        sign_in_limits.record_failure(client_ip(conn), CREDENTIAL, settings.os_auth_failure_limit)
+    return locked
+
+
+def _account_identity(conn: HTTPConnection) -> tuple[accounts.Identity | None, bool, bool]:
+    """(who the request is, whether it sent a token or ticket that is wrong, whether its session cookie was looked
+    up and refused). Runs in a worker thread: it reads auth.db."""
+    auth_header = _bearer_header(conn)
+    if auth_header:
+        token = _bearer_token(auth_header)
+        identity = accounts.resolve_token(accounts.store_for(settings), token) if token else None
+        return identity, identity is None, False
+    if conn.scope["type"] == "websocket" and conn.query_params.get("ticket"):
+        valid, issued_to = _ws_tickets.take(conn.query_params["ticket"])
+        if not valid or issued_to is None:
+            return None, True, False
+        if issued_to.user_id is None:
+            return issued_to, False, False
+        identity = accounts.identity_for_user(accounts.store_for(settings), issued_to.user_id, "ticket")
+        if identity is not None:
+            # The socket lasts as long as the session or token that asked for its ticket.
+            identity = replace(identity, session_hash=issued_to.session_hash, token_id=issued_to.token_id)
+        return identity, False, False
+    token = accounts.session_token(conn)
+    # A read sent by another site's page doesn't count as signed in (changes and WebSockets were refused before).
+    if token and not _from_another_page(conn):
+        identity = accounts.resolve_session(accounts.store_for(settings), settings, token)
+        return identity, False, identity is None
+    return None, False, False
+
+
+def _policy_refusal(identity: accounts.Identity | None, policy: str) -> tuple[int, str, str] | None:
+    """(HTTP status, message, code) when the route's policy refuses ``identity``."""
+    if policy == route_policies.PUBLIC:
+        return None
+    if identity is None:
+        return 401, LOGIN_REQUIRED, "login_required"
+    if identity.must_change_password and policy != route_policies.SELF:
+        return 403, "Change your password before anything else.", "password_change_required"
+    if policy == route_policies.ADMIN and not identity.is_admin:
+        return 403, "Only an admin can do this.", "admin_required"
+    return None
+
+
+async def _account_refusal(conn: HTTPConnection) -> _Refusal | None:
+    """The refusal of an HTTP request, or None after attaching its identity."""
+    scope = conn.scope
+    if scope["method"] in _STATE_CHANGING_METHODS and _session_cookie_from_another_page(conn):
+        return (403, "Cross-site request refused: a signed-in change must come from this server's own page.", None,
+                "cross_site")
+    policy = route_policies.route_policy(scope)
+    identity, wrong, cookie_refused = await run_in_threadpool(_account_identity, conn)
+    # Signing in counts its own failures (src/auth/routes.py); a public route checks no credential.
+    if wrong and policy != route_policies.PUBLIC:
+        locked = _wrong_credential(conn)
+        if locked is not None:
+            return locked
+    _attach_identity(scope, identity)
+    refused = _policy_refusal(identity, policy)
+    if refused is None:
+        return None
+    status, message, code = refused
+    headers = None
+    if status == 401:
+        headers = {"WWW-Authenticate": 'Bearer error="invalid_token"' if wrong else "Bearer"}
+        if cookie_refused:
+            headers["Set-Cookie"] = accounts.cleared_cookie()
+    return status, message, headers, code
+
+
+async def _account_ws_refusal(conn: HTTPConnection, exempt: bool
+                              ) -> tuple[tuple[int, str] | None, _Refusal | None]:
+    """((close code, reason), None) of a refused WebSocket, (None, the 429) for a wrong token or ticket from a
+    locked-out address, or (None, None) after attaching its identity."""
+    identity, wrong, _ = await run_in_threadpool(_account_identity, conn)
+    if wrong and not exempt:
+        locked = _wrong_credential(conn)
+        if locked is not None:
+            return None, locked
+    _attach_identity(conn.scope, identity)
+    refused = _policy_refusal(identity, route_policies.route_policy(conn.scope))
+    if refused is None:
+        return None, None
+    if refused[0] == 401:
+        return (WS_CLOSE_KEY, WS_LOGIN_REFUSED), None
+    return (WS_CLOSE_FORBIDDEN, WS_PASSWORD_CHANGE if refused[2] == "password_change_required" else WS_ADMIN_ONLY), None

@@ -6,9 +6,9 @@
  * - The editor (`#st-editor`, its h2 the conversation's name) is a script of turns: a speaker avatar, the
  *   preset and the text, with Move up / Move down buttons and a menu with Delete…. With no conversation open it
  *   is a draft: adding the first turn creates the conversation (ST-03).
- * - Reordering has no server endpoint: the tail from the first moved position is re-added in its new order,
- *   then the old tail is deleted (planReorder). Adding before deleting means an interruption can duplicate
- *   turns but never lose text (REV-29).
+ * - Move up / Move down is one request (POST …/turns/{turn_id}/move with the new position), which the server
+ *   applies in one transaction: an interruption leaves the script as it was or moved, never with a turn twice
+ *   (REV-29).
  * - Render (`#st-render`) locks the script (Add, Move, Delete and Delete conversation are aria-disabled) until
  *   it finishes, so this tab can no longer cause the server's 409; a 409 from another tab shows a banner with
  *   Render again (BUG-03). Downloads wait for a render, and a download in another format renders first.
@@ -36,7 +36,7 @@ import { absoluteTime, relativeTime, clock, plural } from '../../core/format.js'
 import {
   idPart, seg, errorCopy, bannerActions, showBanner, clearBanner, fillDetails, loadingMarkup, loadErrorMarkup,
   focusElement, hideKeepingFocus, renderKeepingFocus, menuButtonMarkup, menuMarkup, menuItemsMarkup, bindMenus,
-  setPlayButton, playerKey, bindTransport, startPress,
+  setPlayButton, playerKey, bindTransport, startPress, partialMarkup,
 } from './shared.js';
 import { onAvailability, availability, openAskAi } from '../../components/ask-ai.js';
 import { charCount } from '../../components/ask-ai-logic.js';
@@ -74,32 +74,13 @@ export function defaultConversationName(now = Date.now()) {
   return `Conversation ${absoluteTime(now)}`;
 }
 
-/** The POST …/turns body that re-creates a turn as it is (speaker, text, preset and effects). */
-export function turnPayload(turn) {
-  const effects = Array.isArray(turn?.effects) && turn.effects.length ? turn.effects : null;
-  return { speaker: String(turn?.speaker || 'Speaker'), text: String(turn?.text ?? ''), profile_id: turn?.profile_id || null, effects };
-}
-
 /**
- * PURE: the tail rewrite that moves turn `from` to position `to`. The server appends new turns and
- * re-indexes after a delete, so the tail from k = min(from, to) is re-added in its new order (it lands after
- * the old tail), then the old tail is deleted.
+ * PURE: whether turn `from` can move to position `to` (both inside the script, and not the same place).
  * @param {{id: string}[]} turns in their current order
- * @param {number} from
- * @param {number} to
- * @returns {{k: number, order: object[], readd: object[], deleteIds: string[]}} k is -1 for a no-op
  */
-export function planReorder(turns, from, to) {
-  const list = Array.isArray(turns) ? turns : [];
-  const n = list.length;
-  if (!Number.isInteger(from) || !Number.isInteger(to) || from === to || from < 0 || to < 0 || from >= n || to >= n) {
-    return { k: -1, order: list.slice(), readd: [], deleteIds: [] };
-  }
-  const order = list.slice();
-  const [moved] = order.splice(from, 1);
-  order.splice(to, 0, moved);
-  const k = Math.min(from, to);
-  return { k, order, readd: order.slice(k).map(turnPayload), deleteIds: list.slice(k).map((t) => t.id) };
+export function canMove(turns, from, to) {
+  const n = Array.isArray(turns) ? turns.length : 0;
+  return Number.isInteger(from) && Number.isInteger(to) && from !== to && from >= 0 && to >= 0 && from < n && to < n;
 }
 
 /** The format of a render from its path ('…/render.wav' -> 'wav'); '' when there is none. */
@@ -200,7 +181,7 @@ export function listMarkup(list, openId) {
   const stale = list.status === 'error'
     ? html`<p class="status-text status-text--error st-list-stale">${icon('alert', { className: 'ico ico--sm' })}<span>Couldn't refresh the list.</span><button type="button" class="btn btn--ghost btn--sm" data-action="retry-load" data-list="conversations"><span class="btn__label">Retry</span></button></p>`
     : '';
-  return html`${stale}<ul class="rows st-conv-list" aria-labelledby="st-list-title">${items.map((c) => listRowMarkup(c, openId))}</ul>`;
+  return html`${stale}<ul class="rows st-conv-list" aria-labelledby="st-list-title">${items.map((c) => listRowMarkup(c, openId))}</ul>${partialMarkup(list, 'conversations')}`;
 }
 
 function turnMarkup(turn, i, n, { locked, described, reason, presets, presetsLoaded, presetsFailed }) {
@@ -393,7 +374,7 @@ export function createConversations(panel, ctx) {
     return 'New conversation';
   }
 
-  /** The lock's hint under the title: while it renders, or while a turn moves (several requests). */
+  /** The lock's hint under the title: while it renders, or while a turn moves. */
   function lockHint() {
     if (renderingThis()) return 'Rendering… Editing resumes when the render finishes.';
     if (busyKind() === 'reorder') return 'Moving the turn… Editing resumes when it is in place.';
@@ -877,21 +858,19 @@ export function createConversations(panel, ctx) {
     if (onScreen(made.id)) focusElement(el.text);
   }
 
-  /** Move turn `index` one place up or down: add the new tail first, then delete the old one (REV-29). */
+  /** Move turn `index` one place up or down: one request, applied by the server in one transaction (REV-29). */
   async function moveTurn(index, dir) {
     const c = conv();
     if (!c || locked()) return;
     const to = dir === 'up' ? index - 1 : index + 1;
-    const plan = planReorder(c.turns, index, to);
-    if (plan.k < 0) return;
+    if (!canMove(c.turns, index, to)) return;
     clearBanner(el.banner);
     const id = c.id;
     const name = c.name || 'the conversation';
     setBusyKey(id, 'reorder');
     let failed = null;
     try {
-      for (const payload of plan.readd) await api.post(`/api/conversations/${seg(id)}/turns`, payload, { accept: 'json' });
-      for (const turnId of plan.deleteIds) await api.del(`/api/conversations/${seg(id)}/turns/${seg(turnId)}`);
+      await api.post(`/api/conversations/${seg(id)}/turns/${seg(c.turns[index].id)}/move`, { position: to }, { accept: 'json' });
     } catch (error) {
       failed = error;
     }
@@ -900,11 +879,11 @@ export function createConversations(panel, ctx) {
     clearBusyKey(id);
     ctx.load('conversations');
     if (failed) {
-      const copy = errorCopy(failed, 'Reordering was interrupted');
+      const copy = errorCopy(failed, "Couldn't move the turn");
       report(id, 'banner', {
-        title: 'Reordering was interrupted', message: 'Some turns may appear twice; check the script.',
+        title: "Couldn't move the turn", message: 'The script shows the order the server keeps.',
         detail: copy.detail || copy.message, actions: bannerActions(copy),
-      }, { toastText: `Reordering “${name}” was interrupted. Some turns may appear twice; check the script.` });
+      }, { toastText: `Couldn't move the turn in “${name}”.` });
       if (onScreen(id)) {
         const active = document.activeElement;
         if (!active || active === document.body || !panel.contains(active)) focusElement(el.title);
@@ -1048,7 +1027,8 @@ export function createConversations(panel, ctx) {
       }
       state.downloads.set(id, 'fetch');
       if (editorKey() === id) renderRenderSection();
-      await downloadFromApi(`/api/conversations/${seg(id)}/audio`, `conversation-${id}.${fmt}`);
+      // ?format: a render in another format that landed meanwhile is a 409, not a file of the wrong kind.
+      await downloadFromApi(`/api/conversations/${seg(id)}/audio?format=${encodeURIComponent(fmt)}`, `conversation-${id}.${fmt}`);
     } catch (error) {
       const copy = errorCopy(error, "Couldn't download");
       report(id, 'renderBanner', { title: copy.title, message: copy.message, detail: copy.detail, actions: bannerActions(copy) });
@@ -1279,7 +1259,7 @@ export function createConversations(panel, ctx) {
       } else if (shot === 'conflict' && c) {
         showBanner(el.renderBanner, { title: 'This script changed while it was rendering', message: 'Render again to include the latest turns.', actions: [{ cmd: 'render-again', label: 'Render again' }] });
       } else if (shot === 'reorder-error' && c) {
-        showBanner(el.banner, { title: 'Reordering was interrupted', message: 'Some turns may appear twice; check the script.' });
+        showBanner(el.banner, { title: "Couldn't move the turn", message: 'The script shows the order the server keeps.' });
       } else if (shot === 'add-error') {
         fieldError('Enter the turn’s text');
       } else if (shot === 'not-found') {

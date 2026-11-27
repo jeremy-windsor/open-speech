@@ -9,11 +9,11 @@ from pydantic import TypeAdapter, ValidationError
 from src.middleware import (
     WS_CLOSE_KEY,
     WS_CLOSE_ORIGIN,
-    WS_KEY_REFUSED,
+    WS_LOGIN_REFUSED,
     WS_ORIGIN_REFUSED,
     refuse_websocket,
-    verify_ws_api_key,
     verify_ws_origin,
+    verify_ws_signed_in,
 )
 from src.streaming import (
     MAX_SAMPLE_RATE,
@@ -89,8 +89,8 @@ def create_router() -> APIRouter:
         if not verify_ws_origin(websocket):
             await refuse_websocket(websocket, WS_CLOSE_ORIGIN, WS_ORIGIN_REFUSED)
             return
-        if not verify_ws_api_key(websocket):
-            await refuse_websocket(websocket, WS_CLOSE_KEY, WS_KEY_REFUSED)
+        if not verify_ws_signed_in(websocket):
+            await refuse_websocket(websocket, WS_CLOSE_KEY, WS_LOGIN_REFUSED)
             return
         values, refused = _query_values(
             sample_rate=sample_rate, interim_results=interim_results, endpointing=endpointing, vad=vad,

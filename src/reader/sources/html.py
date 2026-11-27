@@ -16,7 +16,7 @@ _BLOCK_TAGS = frozenset({
     "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr", "li", "main", "ol", "p",
     "pre", "section", "table", "tr", "ul",
 })
-_SKIP_TAGS = frozenset({"math", "nav", "noscript", "script", "style", "sup", "svg", "template"})
+_SKIP_TAGS = frozenset({"math", "nav", "noscript", "script", "style", "svg", "template"})
 _VOID_TAGS = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"})
 # What a <head> may hold. Its end tag is optional, so any other start tag ends the head,
 # except inside a <noscript> there (tracking snippets put an <img> in one).
@@ -93,6 +93,8 @@ class _BlockParser(HTMLParser):
         self._cell_separator = False
         self._heading_level = 0
         self._skip_depth = 0
+        # Inside <sup> (a footnote marker), not read; one left open ends with its block.
+        self._sup_depth = 0
         self._in_head = False
         self._in_title = False
         self._title_seen = False
@@ -137,6 +139,11 @@ class _BlockParser(HTMLParser):
             if tag not in _VOID_TAGS:
                 self._skip_depth += 1
             return
+        if tag == "sup":
+            self._sup_depth += 1
+            return
+        if tag in _BLOCK_TAGS or tag in ("td", "th"):
+            self._sup_depth = 0
         if self._skip_depth or self._in_head:
             return
         if self._caption_tag:
@@ -174,7 +181,7 @@ class _BlockParser(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs) -> None:
         # A self-closing <svg/>, <script/> or <title/> (or caption) has no end tag to leave it again.
-        if tag in _SKIP_TAGS or tag == "title" or self._caption_tag or _is_caption(attrs):
+        if tag in _SKIP_TAGS or tag in ("title", "sup") or self._caption_tag or _is_caption(attrs):
             return
         self.handle_starttag(tag, attrs)
 
@@ -190,6 +197,11 @@ class _BlockParser(HTMLParser):
         if tag in _SKIP_TAGS:
             self._skip_depth = max(0, self._skip_depth - 1)
             return
+        if tag == "sup":
+            self._sup_depth = max(0, self._sup_depth - 1)
+            return
+        if tag in _BLOCK_TAGS or tag in ("td", "th"):
+            self._sup_depth = 0
         if self._skip_depth:
             return
         if self._caption_tag:
@@ -210,9 +222,9 @@ class _BlockParser(HTMLParser):
         if self._in_title:
             self.title += data
         elif self._caption_tag:
-            if self._heading_level and not self._skip_depth:
+            if self._heading_level and not self._skip_depth and not self._sup_depth:
                 self._caption_text.append(data)
-        elif not self._skip_depth and not self._in_head:
+        elif not self._skip_depth and not self._sup_depth and not self._in_head:
             if self._cell_separator and not data.isspace():
                 while self._buffer and self._buffer[-1].isspace():
                     self._buffer.pop()

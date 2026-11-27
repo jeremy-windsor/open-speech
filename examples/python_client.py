@@ -1,6 +1,5 @@
 from src.client import OpenSpeechClient
 
-
 if __name__ == "__main__":
     # The server uses a self-signed HTTPS certificate by default; ssl_verify=False accepts it.
     client = OpenSpeechClient(base_url="https://localhost:8100", ssl_verify=False)

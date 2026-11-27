@@ -138,7 +138,7 @@ export function bindAssistant(root) {
   const offs = [];
   const st = {
     phase: 'idle',        // idle | loading | ready | off | missing | failed
-    refusedForKey: false, // the last load was refused for the API key
+    refusedForKey: false, // the last load was refused for the sign-in
     status: null,         // GET /api/assistant
     presets: [],          // the presets' API answers, built-ins first
     current: null,        // the preset the form edits (as saved)
@@ -293,7 +293,7 @@ export function bindAssistant(root) {
     showPhase('failed');
     if (isAuth(error)) {
       st.refusedForKey = true;
-      showBanner(els.load, { title: 'API key needed', message: "Enter the server's API key in Settings › Connection. This section loads once the key is accepted." });
+      showBanner(els.load, { title: 'Signed out', message: 'Sign in to continue. This section loads once you have.' });
       return;
     }
     if (error && error.status === 404) {

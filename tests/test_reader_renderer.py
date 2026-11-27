@@ -73,7 +73,7 @@ def make_renderer(library, voice, tmp_path):
             "encode_fn": lambda audio, sample_rate: b"MP3" + len(audio).to_bytes(4, "big"),
             "pronounce_fn": lambda text: text.replace("SQL", "sequel"),
             "busy_fn": lambda: voice.busy,
-            "signer": MediaSigner("test-key"),
+            "signer": MediaSigner(),
             "cache_dir": str(tmp_path / "reader"),
             "lookahead_parts": 3,
             "part_max_chars": 60,
@@ -320,12 +320,12 @@ def test_worker_drops_a_job_whose_document_vanished(library, make_renderer, voic
     renderer.encode_fn = counting = _CountingEncoder()
     library.delete_document(document_id)
     with renderer._cond:
-        renderer._job = _Job(document_id, "kokoro", "af_heart", [PartPlan("gone", 0, 0)])
+        renderer._jobs[0] = _Job(document_id, "kokoro", "af_heart", [PartPlan("gone", 0, 0)])
         renderer._ensure_thread()
         renderer._cond.notify_all()
     time.sleep(0.3)
     assert counting.calls == 0
-    assert renderer._job is None
+    assert renderer._jobs == {}
     assert voice.calls == []
 
 
@@ -363,15 +363,15 @@ def test_worker_survives_a_database_error(library, make_renderer, monkeypatch):
     real_get_part = library.get_part
     failures = {"left": 1}
 
-    def flaky_get_part(part_id):
+    def flaky_get_part(part_id, **kwargs):
         if failures["left"] and threading.current_thread().name == "reader-renderer":
             failures["left"] -= 1
             raise sqlite3.OperationalError("database is locked")
-        return real_get_part(part_id)
+        return real_get_part(part_id, **kwargs)
 
     monkeypatch.setattr(library, "get_part", flaky_get_part)
     with renderer._cond:
-        renderer._job = _Job(document_id, "kokoro", "af_heart", renderer.plan(document_id, 0, "kokoro", "af_heart"))
+        renderer._jobs[0] = _Job(document_id, "kokoro", "af_heart", renderer.plan(document_id, 0, "kokoro", "af_heart"))
         renderer._ensure_thread()
         renderer._cond.notify_all()
     assert _wait_ready(renderer, document_id, 0)[0]["status"] == "ready"
@@ -1158,3 +1158,39 @@ def test_post_processing_key_is_empty_on_the_defaults_and_names_each_other_choic
     key = renderer_module.post_processing_key
     assert key(True, True) == ""
     assert len({key(trim, normalize) for trim in (True, False) for normalize in (True, False)}) == 4
+
+
+def test_a_render_failure_shown_in_the_player_names_no_server_path():
+    from src.reader.renderer import error_message
+
+    exc = RuntimeError("No such file or directory: '/home/openspeech/.cache/huggingface/hub/kokoro/model.onnx'")
+    assert error_message(exc) == "No such file or directory: 'model.onnx'"
+
+
+def test_audio_links_are_signed_with_a_random_key_kept_beside_the_parts(tmp_path):
+    from src.reader.media import MediaSigner
+
+    key_file = tmp_path / "reader" / "media-signing.key"
+    first = MediaSigner(key_file)
+    link = first.url("part-1", 600, 0)
+    signature = link.split("sig=")[1]
+    expires = int(link.split("exp=")[1].split("&")[0])
+
+    assert len(key_file.read_bytes()) == 32
+    assert MediaSigner(key_file).verify("part-1", 0, expires, signature), "a restart keeps links valid"
+    assert not MediaSigner(tmp_path / "other.key").verify("part-1", 0, expires, signature)
+
+    key_file.write_bytes(b"short")
+    assert not MediaSigner(key_file).verify("part-1", 0, expires, signature)  # a damaged key is replaced
+    assert len(key_file.read_bytes()) == 32
+
+
+def test_audio_links_work_for_the_process_when_the_key_cant_be_saved(tmp_path):
+    from src.reader.media import MediaSigner
+
+    blocked = tmp_path / "file"
+    blocked.write_text("not a folder", encoding="utf-8")
+    signer = MediaSigner(blocked / "media-signing.key")
+    link = signer.url("part-1", 600, 0)
+    expires, signature = int(link.split("exp=")[1].split("&")[0]), link.split("sig=")[1]
+    assert signer.verify("part-1", 0, expires, signature)

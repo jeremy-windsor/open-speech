@@ -80,7 +80,12 @@ def _json(data: bytes) -> dict[str, Any]:
 
 def _detail(data: bytes) -> str:
     try:
-        detail = _json(data).get("detail", "")
+        body = _json(data)
+        error = body.get("error")
+        if isinstance(error, dict):  # Open Speech's own error body
+            code, message = error.get("code"), error.get("message")
+            return ": ".join(str(part) for part in (code, message) if part)[:160]
+        detail = body.get("detail", "")
         if isinstance(detail, dict):
             return str(detail.get("code") or detail.get("message") or "")
         if isinstance(detail, str):
@@ -385,7 +390,7 @@ def main() -> int:
     parser.add_argument("--model", action="append", dest="models", required=True, help="Repeat for each model")
     parser.add_argument("--worker-url", help="Optional private worker URL, reachable from this process")
     parser.add_argument("--provider", help="Expected worker provider ID")
-    parser.add_argument("--api-key-env", default="OS_API_KEY", help="Environment variable holding the core API key")
+    parser.add_argument("--api-key-env", default="OPEN_SPEECH_TOKEN", help="Environment variable holding the API token")
     parser.add_argument("--insecure", action="store_true", help="Allow a self-signed core TLS certificate")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--probe-rejections", action="store_true", help="Opt in to invalid synthesis requests")

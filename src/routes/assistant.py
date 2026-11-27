@@ -7,7 +7,10 @@ Behind the API key check like the rest (``src/middleware.py``). Every route but 
 ``422`` with code ``validation_error`` and the field's name in ``param``.
 
 The assistants and connection routes work whether or not the assistant is on, because they are how you turn it on.
-``/api/assistant/connection`` acts on the active assistant. An unknown assistant id answers ``404``
+The assistants are the server's: admins add, change, check and delete them (src/auth/policy.py); every account picks
+the one it uses (``activate``) and sees, as a member, only each one's name, host and model
+(``src/assistant/connection.py``). The AI presets are the server's too, changed by admins.
+``/api/assistant/connection`` acts on the caller's active assistant. An unknown assistant id answers ``404``
 (``assistant_not_found``), a name already taken ``409`` (``assistant_exists``). While
 ``OS_ASSISTANT_CONNECTION_LOCKED`` is true, a change answers ``403`` (``connection_locked``).
 """
@@ -18,7 +21,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
@@ -28,8 +31,24 @@ from src.assistant import connection, presets, prompts
 from src.assistant.client import display_host
 from src.assistant.errors import ASSISTANT_TIMEOUT, AssistantError
 from src.config import ASSISTANT_PROMPT_MAX_CHARS
+from src.middleware import request_identity
+from src.utils.text import has_lone_surrogate
 
 DEFAULT_TEST_TEXT = "Say hello in one sentence."
+
+
+def _is_member(request: Request) -> bool:
+    """A signed-in member: it sees only the name, host and model of a connection."""
+    identity = request_identity(request)
+    return identity is not None and not identity.is_admin
+
+
+def _member_view(view: dict[str, Any]) -> dict[str, Any]:
+    reduced = {name: view[name] for name in ("id", "name", "active") if name in view}
+    return {**reduced, "enabled": view["enabled"], "locked": view["locked"],
+            "host": display_host(view["url"]) if view["url"] else None, "model": view["model"]}
+
+
 _TEST_FIELDS = ("preset", "text", "overrides")
 
 
@@ -130,12 +149,17 @@ def create_router(
     # ── The saved assistants ─────────────────────────────────────────────────
 
     @router.get("/api/assistant/assistants")
-    def list_assistants():
-        """``{active, locked, env, assistants}``: ``env`` is the connection view of ``.env`` alone (a new
-        assistant starts from it), and each saved assistant is its ``id``, ``name``, ``active`` and its connection
-        view (as ``GET /api/assistant/connection`` answers). No assistants while locked: the connection is ``.env``
-        alone."""
-        return connection.list_assistants(get_settings())
+    def list_assistants(request: Request):
+        """``{active, locked, env, assistants}``: ``active`` is the caller's, ``env`` is the connection view of
+        ``.env`` alone (a new assistant starts from it), and each saved assistant is its ``id``, ``name``, ``active``
+        and its connection view (as ``GET /api/assistant/connection`` answers). No assistants while locked: the
+        connection is ``.env`` alone. A member gets only ``enabled``, ``locked``, ``host`` and ``model`` of ``env``
+        and of each assistant (with its ``id``, ``name`` and ``active``)."""
+        listed = connection.list_assistants(get_settings())
+        if _is_member(request):
+            return {"active": listed["active"], "locked": listed["locked"], "env": _member_view(listed["env"]),
+                    "assistants": [_member_view(entry) for entry in listed["assistants"]]}
+        return listed
 
     @router.post("/api/assistant/assistants", status_code=201)
     async def create_assistant(payload: dict[str, Any] = Body(...)):
@@ -187,8 +211,9 @@ def create_router(
         return Response(status_code=204)
 
     @router.post("/api/assistant/assistants/{assistant_id}/activate")
-    async def activate_assistant(assistant_id: str):
-        """Make an assistant the one in use, and rebuild the shared client."""
+    async def activate_assistant(assistant_id: str, request: Request):
+        """Make an assistant the caller's one in use (an admin's pick is also the default of the accounts that
+        haven't picked one), and rebuild the clients."""
         settings = get_settings()
         try:
             active = await run_in_threadpool(connection.activate, assistant_id, settings)
@@ -197,7 +222,8 @@ def create_router(
         except connection.AssistantNotFoundError as exc:
             raise _no_assistant(exc) from None
         await assistant.rebuild_client(settings)
-        return active.entry_view(active.id)
+        view = active.entry_view(active.id)
+        return _member_view(view) if _is_member(request) else view
 
     @router.post("/api/assistant/assistants/{assistant_id}/check")
     async def check_assistant(assistant_id: str, payload: dict[str, Any] = Body(default_factory=dict)):
@@ -216,10 +242,12 @@ def create_router(
     # ── The connection in use (the active assistant) ─────────────────────────
 
     @router.get("/api/assistant/connection")
-    def get_connection():
-        """The active assistant's connection: each field's effective value (the key only as ``api_key_set``), its
-        ``sources`` entry (``env``, ``saved`` or ``default``), ``enabled`` and ``locked``."""
-        return connection.effective(get_settings()).view()
+    def get_connection(request: Request):
+        """The caller's active assistant's connection: each field's effective value (the key only as
+        ``api_key_set``), its ``sources`` entry (``env``, ``saved`` or ``default``), ``enabled`` and ``locked``. A
+        member gets only ``enabled``, ``locked``, ``host`` and ``model``."""
+        view = connection.effective(get_settings()).view()
+        return _member_view(view) if _is_member(request) else view
 
     @router.put("/api/assistant/connection")
     async def save_connection(payload: dict[str, Any] = Body(...)):
@@ -228,14 +256,14 @@ def create_router(
         again; ``api_key`` ``""`` clears the key."""
         settings = get_settings()
         try:
-            await run_in_threadpool(connection.save, payload, settings)
+            saved = await run_in_threadpool(connection.save, payload, settings)
         except connection.ConnectionLockedError as exc:
             raise _locked(exc) from None
         except connection.ConnectionFieldError as exc:
             return _invalid(exc.field, exc.message)
         except connection.AssistantConflictError as exc:
             raise _conflict(exc) from None
-        await assistant.rebuild_client(settings)
+        await assistant.rebuild_client(settings, saved.id or None)
         return connection.effective(settings).view()
 
     @router.delete("/api/assistant/connection")
@@ -318,7 +346,7 @@ def create_router(
             text = DEFAULT_TEST_TEXT
         elif not isinstance(text, str) or len(text) > ASSISTANT_PROMPT_MAX_CHARS:
             return _invalid("text", f"text must be text of up to {ASSISTANT_PROMPT_MAX_CHARS} characters")
-        elif presets.has_lone_surrogate(text):  # it can't be sent to the AI
+        elif has_lone_surrogate(text):  # it can't be sent to the AI
             return _invalid("text", presets.lone_surrogate_message("text"))
         try:
             settings = await run_in_threadpool(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextvars
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -11,6 +13,7 @@ from scipy.io import wavfile
 from src import main as main_module
 from src import storage as storage_module
 from src.main import app
+from src.voice_library import VoiceLibraryManager
 
 
 def _reset_env(tmp_path, monkeypatch):
@@ -24,19 +27,35 @@ def _reset_env(tmp_path, monkeypatch):
     storage_module.init_db()
     main_module.composer_manager.output_dir = Path(main_module.settings.os_composer_dir)
     main_module.composer_manager.output_dir.mkdir(parents=True, exist_ok=True)
+    # A track's recording is one of the test admin's (user 0): data/voices/users/0/<name>.audio.wav.
+    monkeypatch.setattr(main_module.composer_manager, "voice_library",
+                        VoiceLibraryManager(tmp_path / "data" / "voices", max_seconds=0))
 
 
-def _write_wav(path: Path, amp: float = 0.2):
-    sr = 24000
-    t = np.arange(sr // 10) / sr
-    audio = (amp * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
-    wavfile.write(path, sr, (audio * 32767).astype(np.int16))
+def _voice(tmp_path, name: str) -> Path:
+    """Where the test admin's recording ``name`` keeps its audio; _write_wav there makes the recording."""
+    return tmp_path / "data" / "voices" / "users" / "0" / f"{name}.audio.wav"
+
+
+def _recording(name: str, **track) -> dict:
+    return {"source": {"kind": "recording", "id": name}, **track}
+
+
+def _write_wav(path: Path, amp: float = 0.2, *, rate: int = 24000, samples: np.ndarray | None = None):
+    if samples is None:
+        t = np.arange(rate // 10) / rate
+        samples = ((amp * np.sin(2 * np.pi * 440 * t)).astype(np.float32) * 32767).astype(np.int16)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wavfile.write(path, rate, samples)
+    if path.name.endswith(".audio.wav"):
+        name = path.name.removesuffix(".audio.wav")
+        (path.parent / f"{name}.meta.json").write_text(json.dumps({"name": name, "content_type": "audio/wav"}))
 
 
 def test_render_two_tracks_returns_composition_and_output(tmp_path, monkeypatch):
     _reset_env(tmp_path, monkeypatch)
-    a = tmp_path / "data" / "voices" / "a.wav"
-    b = tmp_path / "data" / "voices" / "b.wav"
+    a = _voice(tmp_path, "a")
+    b = _voice(tmp_path, "b")
     _write_wav(a)
     _write_wav(b)
     client = TestClient(app)
@@ -46,8 +65,8 @@ def test_render_two_tracks_returns_composition_and_output(tmp_path, monkeypatch)
         "format": "wav",
         "sample_rate": 24000,
         "tracks": [
-            {"source_path": "data/voices/a.wav", "offset_s": 0.0, "volume": 1.0, "muted": False, "solo": False, "effects": []},
-            {"source_path": "data/voices/b.wav", "offset_s": 0.05, "volume": 0.7, "muted": False, "solo": False, "effects": []},
+            {"source": {"kind": "recording", "id": "a"}, "offset_s": 0.0, "volume": 1.0, "muted": False, "solo": False, "effects": []},
+            {"source": {"kind": "recording", "id": "b"}, "offset_s": 0.05, "volume": 0.7, "muted": False, "solo": False, "effects": []},
         ],
     })
     assert resp.status_code == 200
@@ -74,50 +93,59 @@ def test_muted_and_solo_behaviors(tmp_path, monkeypatch):
     assert active_solo[0]["solo"] is True
 
 
-def test_path_outside_safe_dirs_rejected(tmp_path, monkeypatch):
+def test_a_server_path_is_refused_naming_the_field_that_replaces_it(tmp_path, monkeypatch):
     _reset_env(tmp_path, monkeypatch)
-    outside = tmp_path / "evil.wav"
-    _write_wav(outside)
-    client = TestClient(app)
+    _write_wav(_voice(tmp_path, "a"))
+    resp = TestClient(app).post("/api/composer/render", json={"tracks": [{"source_path": str(_voice(tmp_path, "a"))}]})
+    assert resp.status_code == 422
+    assert "source_path is not accepted" in resp.json()["error"]["message"]
+    assert "source" in resp.json()["error"]["message"]
 
-    resp = client.post("/api/composer/render", json={
-        "format": "wav",
-        "tracks": [
-            {"source_path": str(outside), "offset_s": 0.0, "volume": 1.0, "muted": False, "solo": False, "effects": []},
-        ],
+
+@pytest.mark.parametrize("kind", ["recording", "conversation", "composition"])
+def test_a_source_the_caller_does_not_have_is_a_404_naming_the_track(tmp_path, monkeypatch, kind):
+    _reset_env(tmp_path, monkeypatch)
+    _write_wav(_voice(tmp_path, "a"))
+    resp = TestClient(app).post("/api/composer/render", json={
+        "tracks": [_recording("a"), {"source": {"kind": kind, "id": "absent"}}],
     })
-    assert resp.status_code in (400, 403)
+    assert resp.status_code == 404
+    assert resp.json()["error"]["message"] == f"Track 2: no {kind} 'absent'"
 
 
-def test_outside_path_rejection_does_not_reveal_existence(tmp_path, monkeypatch):
+def test_each_kind_of_source_mixes_the_callers_own_wav(tmp_path, monkeypatch):
     _reset_env(tmp_path, monkeypatch)
-    outside_dir = tmp_path / "outside"
-    outside_dir.mkdir()
-    existing = outside_dir / "present.wav"
-    _write_wav(existing)
+    _write_wav(_voice(tmp_path, "a"))
     client = TestClient(app)
-
-    def render(path):
-        return client.post("/api/composer/render", json={"format": "wav", "tracks": [{"source_path": str(path)}]})
-
-    present, absent = render(existing), render(outside_dir / "absent.wav")
-    assert present.status_code == 403
-    assert (present.status_code, present.json()) == (absent.status_code, absent.json())
-
-    missing_inside = render("data/voices/absent.wav")
-    assert missing_inside.status_code == 400
-    assert "not found" in missing_inside.json()["error"]["message"]
+    mix = client.post("/api/composer/render", json={"tracks": [_recording("a")]}).json()
+    conversation = {"id": "c" * 8, "render_output_path": str(tmp_path / "render.wav")}
+    _write_wav(tmp_path / "render.wav")
+    monkeypatch.setattr(main_module.composer_manager, "conversation_manager",
+                        MagicMock(get=lambda item_id: conversation if item_id == conversation["id"] else None))
+    both = client.post("/api/composer/render", json={"tracks": [
+        {"source": {"kind": "composition", "id": mix["composition_id"]}},
+        {"source": {"kind": "conversation", "id": conversation["id"]}},
+    ]})
+    assert both.status_code == 200, both.text
+    saved = client.get("/api/composer/renders").json()["items"][0]
+    assert [track["source"] for track in saved["tracks"]] == [
+        {"kind": "composition", "id": mix["composition_id"]}, {"kind": "conversation", "id": conversation["id"]},
+    ]
+    conversation["render_output_path"] = str(tmp_path / "render.mp3")
+    (tmp_path / "render.mp3").write_bytes(b"not wav")
+    refused = client.post("/api/composer/render", json={"tracks": [{"source": {"kind": "conversation", "id": conversation["id"]}}]})
+    assert refused.status_code == 400 and "WAV only" in refused.json()["error"]["message"]
 
 
 def test_list_and_delete_renders(tmp_path, monkeypatch):
     _reset_env(tmp_path, monkeypatch)
-    src = tmp_path / "data" / "voices" / "base.wav"
+    src = _voice(tmp_path, "base")
     _write_wav(src)
     client = TestClient(app)
 
     created = client.post("/api/composer/render", json={
         "format": "wav",
-        "tracks": [{"source_path": "data/voices/base.wav", "offset_s": 0.0, "volume": 1.0, "muted": False, "solo": False, "effects": []}],
+        "tracks": [{"source": {"kind": "recording", "id": "base"}, "offset_s": 0.0, "volume": 1.0, "muted": False, "solo": False, "effects": []}],
     })
     cid = created.json()["composition_id"]
 
@@ -134,14 +162,14 @@ def test_list_and_delete_renders(tmp_path, monkeypatch):
 
 def test_track_with_an_invalid_effect_parameter_is_a_client_error(tmp_path, monkeypatch):
     _reset_env(tmp_path, monkeypatch)
-    _write_wav(tmp_path / "data" / "voices" / "a.wav")
+    _write_wav(_voice(tmp_path, "a"))
     client = TestClient(app, raise_server_exceptions=False)
 
     resp = client.post("/api/composer/render", json={
         "format": "wav",
         "tracks": [
-            {"source_path": "data/voices/a.wav"},
-            {"source_path": "data/voices/a.wav", "effects": [{"type": "reverb", "mix": "heavy"}]},
+            _recording("a"),
+            {"source": {"kind": "recording", "id": "a"}, "effects": [{"type": "reverb", "mix": "heavy"}]},
         ],
     })
 
@@ -167,7 +195,7 @@ def test_composer_render_runs_off_the_event_loop(monkeypatch):
 
     monkeypatch.setattr(main_module, "composer_manager", RecordingComposer())
 
-    resp = TestClient(app).post("/api/composer/render", json={"tracks": [{"source_path": "data/voices/a.wav"}]})
+    resp = TestClient(app).post("/api/composer/render", json={"tracks": [_recording("a")]})
 
     assert resp.status_code == 200
     assert threads == ["worker thread"]
@@ -179,8 +207,8 @@ def test_composition_longer_than_the_render_limit_is_refused_before_any_source_i
     from src import composer as composer_module
 
     _reset_env(tmp_path, monkeypatch)
-    _write_wav(tmp_path / "data" / "voices" / "a.wav")  # 0.1 s
-    wavfile.write(tmp_path / "data" / "voices" / "long.wav", 8000, np.zeros(12000, dtype=np.int16))  # 1.5 s
+    _write_wav(_voice(tmp_path, "a"))  # 0.1 s
+    _write_wav(_voice(tmp_path, "long"), rate=8000, samples=np.zeros(12000, dtype=np.int16))  # 1.5 s
     monkeypatch.setattr(composer_module, "MAX_RENDER_SECONDS", 1)
     load = MagicMock(side_effect=AssertionError("decoded a source of a composition over the limit"))
     monkeypatch.setattr(main_module.composer_manager, "_load_audio", load)
@@ -189,11 +217,11 @@ def test_composition_longer_than_the_render_limit_is_refused_before_any_source_i
     def render(source, offset_s, sample_rate=24000):
         return client.post("/api/composer/render", json={
             "format": "wav", "sample_rate": sample_rate,
-            "tracks": [{"source_path": "data/voices/a.wav"}, {"source_path": source, "offset_s": offset_s}],
+            "tracks": [_recording("a"), _recording(source, offset_s=offset_s)],
         })
 
-    ends_late, starts_late = render("data/voices/a.wav", 0.95), render("data/voices/a.wav", 1.5)
-    long_source = render("data/voices/long.wav", 0.0, sample_rate=48000)
+    ends_late, starts_late = render("a", 0.95), render("a", 1.5)
+    long_source = render("long", 0.0, sample_rate=48000)
 
     for resp in (ends_late, starts_late, long_source):
         assert resp.status_code == 400
@@ -208,11 +236,11 @@ def test_composer_memory_does_not_grow_with_the_track_count(tmp_path, monkeypatc
 
     _reset_env(tmp_path, monkeypatch)
     sr = 24000
-    wavfile.write(tmp_path / "data" / "voices" / "long.wav", sr, np.zeros(5 * sr, dtype=np.int16))
+    _write_wav(_voice(tmp_path, "long"), rate=sr, samples=np.zeros(5 * sr, dtype=np.int16))
     composer = main_module.composer_manager
 
     def render(n_tracks):
-        composer.render(tracks=[{"source_path": "data/voices/long.wav"} for _ in range(n_tracks)], sample_rate=sr)
+        composer.render(tracks=[_recording("long") for _ in range(n_tracks)], sample_rate=sr)
 
     def peak_for(n_tracks):
         tracemalloc.start()
@@ -233,7 +261,7 @@ def test_composer_renders_one_composition_at_a_time(tmp_path, monkeypatch):
     import threading
 
     _reset_env(tmp_path, monkeypatch)
-    _write_wav(tmp_path / "data" / "voices" / "a.wav")
+    _write_wav(_voice(tmp_path, "a"))
     composer = main_module.composer_manager
     real_load = composer._load_audio
     first_loading, release = threading.Event(), threading.Event()
@@ -250,10 +278,11 @@ def test_composer_renders_one_composition_at_a_time(tmp_path, monkeypatch):
             loading.remove(path)
 
     def render():
-        results.append(composer.render(tracks=[{"source_path": "data/voices/a.wav"}]))
+        results.append(composer.render(tracks=[_recording("a")]))
 
     monkeypatch.setattr(composer, "_load_audio", load)
-    first, second = threading.Thread(target=render), threading.Thread(target=render)
+    first = threading.Thread(target=contextvars.copy_context().run, args=(render,))
+    second = threading.Thread(target=contextvars.copy_context().run, args=(render,))
     first.start()
     try:
         assert first_loading.wait(timeout=5)
@@ -271,15 +300,15 @@ def test_composer_renders_one_composition_at_a_time(tmp_path, monkeypatch):
 
 def test_effect_errors_name_the_track_by_its_position_in_the_request(tmp_path, monkeypatch):
     _reset_env(tmp_path, monkeypatch)
-    _write_wav(tmp_path / "data" / "voices" / "a.wav")
+    _write_wav(_voice(tmp_path, "a"))
     client = TestClient(app, raise_server_exceptions=False)
 
     resp = client.post("/api/composer/render", json={
         "format": "wav",
         "tracks": [
-            {"source_path": "data/voices/a.wav", "muted": True},
-            {"source_path": "data/voices/a.wav"},
-            {"source_path": "data/voices/a.wav", "effects": [{"type": "reverb", "mix": "heavy"}]},
+            {"source": {"kind": "recording", "id": "a"}, "muted": True},
+            _recording("a"),
+            {"source": {"kind": "recording", "id": "a"}, "effects": [{"type": "reverb", "mix": "heavy"}]},
         ],
     })
 
@@ -290,9 +319,9 @@ def test_effect_errors_name_the_track_by_its_position_in_the_request(tmp_path, m
 def test_deleting_a_render_whose_file_is_still_open_succeeds(tmp_path, monkeypatch):
     # A download keeps the file open, and Windows refuses to remove an open file.
     _reset_env(tmp_path, monkeypatch)
-    _write_wav(tmp_path / "data" / "voices" / "a.wav")
+    _write_wav(_voice(tmp_path, "a"))
     client = TestClient(app, raise_server_exceptions=False)
-    created = client.post("/api/composer/render", json={"tracks": [{"source_path": "data/voices/a.wav"}]}).json()
+    created = client.post("/api/composer/render", json={"tracks": [_recording("a")]}).json()
 
     with open(tmp_path / created["output_path"], "rb"):
         deleted = client.delete(f"/api/composer/render/{created['composition_id']}")
@@ -303,12 +332,12 @@ def test_deleting_a_render_whose_file_is_still_open_succeeds(tmp_path, monkeypat
 
 def test_effects_disabled_setting_also_disables_composer_effects(tmp_path, monkeypatch):
     _reset_env(tmp_path, monkeypatch)
-    source = tmp_path / "data" / "voices" / "a.wav"
+    source = _voice(tmp_path, "a")
     _write_wav(source, amp=0.5)
     monkeypatch.setattr(main_module.settings, "os_effects_enabled", False)
 
     resp = TestClient(app).post("/api/composer/render", json={
-        "format": "wav", "tracks": [{"source_path": "data/voices/a.wav", "effects": [{"type": "robot"}]}],
+        "format": "wav", "tracks": [{"source": {"kind": "recording", "id": "a"}, "effects": [{"type": "robot"}]}],
     })
 
     assert resp.status_code == 200
@@ -321,12 +350,12 @@ def test_a_mix_downloads_from_its_download_url_in_its_format(tmp_path, monkeypat
     # Ported from the old web UI's flow tests at the swap: the Composer's Download saves the mix the
     # player shows, from download_url, named for the format it is served in.
     _reset_env(tmp_path, monkeypatch)
-    _write_wav(tmp_path / "data" / "voices" / "track.wav")
+    _write_wav(_voice(tmp_path, "track"))
     client = TestClient(app)
 
     rendered = client.post("/api/composer/render", json={
         "format": "wav", "sample_rate": 24000,
-        "tracks": [{"source_path": "data/voices/track.wav", "offset_s": 0.0, "volume": 1.0, "muted": False, "solo": False, "effects": []}],
+        "tracks": [{"source": {"kind": "recording", "id": "track"}, "offset_s": 0.0, "volume": 1.0, "muted": False, "solo": False, "effects": []}],
     })
     assert rendered.status_code == 200, rendered.text
     served = client.get(rendered.json()["download_url"])
@@ -335,23 +364,23 @@ def test_a_mix_downloads_from_its_download_url_in_its_format(tmp_path, monkeypat
     assert served.headers["content-type"].startswith("audio/wav") and served.content[:4] == b"RIFF"
 
 
-@pytest.mark.parametrize("parameter", ["limit", "offset"])
-def test_composer_render_paging_past_sqlites_integer_range_is_a_client_error(tmp_path, monkeypatch, parameter):
+@pytest.mark.parametrize(("parameter", "too_big", "largest"), [("limit", 5001, 5000), ("offset", 2**63, 2**63 - 1)])
+def test_composer_render_paging_past_sqlites_integer_range_is_a_client_error(tmp_path, monkeypatch, parameter, too_big, largest):
     # SQLite binds at most 2**63 - 1; a larger value was an OverflowError 500.
     _reset_env(tmp_path, monkeypatch)
     client = TestClient(app)
 
-    assert client.get("/api/composer/renders", params={parameter: 2**63}).status_code == 422
-    assert client.get("/api/composer/renders", params={parameter: 2**63 - 1}).status_code == 200
+    assert client.get("/api/composer/renders", params={parameter: too_big}).status_code == 422
+    assert client.get("/api/composer/renders", params={parameter: largest}).status_code == 200
 
 
 def test_a_lone_surrogate_in_a_mixs_name_is_refused_before_it_renders(tmp_path, monkeypatch):
     # Half of an emoji's UTF-16 pair (the JSON escape "\ud83d") in the name
     # reached studio.db after the whole mix had rendered, which can't encode it: a 500 and a stray file.
     _reset_env(tmp_path, monkeypatch)
-    _write_wav(tmp_path / "data" / "voices" / "a.wav")
+    _write_wav(_voice(tmp_path, "a"))
     client = TestClient(app, raise_server_exceptions=False)
-    body = '{"name": "Intro \\ud83d", "tracks": [{"source_path": "data/voices/a.wav"}]}'
+    body = '{"name": "Intro \\ud83d", "tracks": [{"source": {"kind": "recording", "id": "a"}}]}'
 
     response = client.post("/api/composer/render", content=body, headers={"content-type": "application/json"})
 

@@ -124,7 +124,7 @@ describe('views/voices named voices', () => {
     ctx.env.restore();
     ctx = await voicesEnv({ routes: { 'GET /api/voices/identities': () => json(401, { error: { message: 'Invalid API key' } }) } });
     const auth = ctx.$('#vo-voices-list .empty--error');
-    assert.equal(text(auth.querySelector('.empty__title')), 'API key needed');
+    assert.equal(text(auth.querySelector('.empty__title')), 'Signed out');
     assert.ok(auth.querySelector('[data-action="open-settings"]'), 'Open Settings, not Retry');
   });
 
@@ -218,7 +218,7 @@ describe('views/voices named voices', () => {
     assert.equal(text(banner.querySelector('.banner__msg')), 'Named voice is in use');
   });
 
-  it('[SE-04] an action the server refuses for the API key says "API key needed" on the card, with Open Settings and no Details', async () => {
+  it('[SE-04] an action the server refuses for the sign-in says "Signed out" on the card, with Open Settings and no Details', async () => {
     ctx = await voicesEnv({ routes: { 'DELETE /api/voices/identities/:id/realizations/*': () => json(401, { error: { message: 'Invalid API key', code: 'unauthorized' } }) } });
     const remove = card('n1').querySelector('[data-action="named-remove"][data-model="kokoro"]');
     ctx.env.click(remove);
@@ -226,8 +226,8 @@ describe('views/voices named voices', () => {
     await ctx.answerConfirm(true);
     const banner = document.getElementById('vo-named-n1-error').querySelector('.banner');
     assert.equal(banner.getAttribute('role'), 'alert');
-    assert.equal(text(banner.querySelector('.banner__title')), 'API key needed', 'the cause, not "Couldn\'t delete"');
-    assert.match(text(banner.querySelector('.banner__msg')), /Settings › Connection/);
+    assert.equal(text(banner.querySelector('.banner__title')), 'Signed out', 'the cause, not "Couldn\'t delete"');
+    assert.match(text(banner.querySelector('.banner__msg')), /Sign in to continue/);
     assert.equal(banner.querySelector('details'), null, 'the refusal needs no Details');
     const open = banner.querySelector('[data-action="open-settings"]');
     assert.equal(text(open), 'Open Settings');

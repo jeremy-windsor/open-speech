@@ -62,9 +62,25 @@ export function compatibility(rec, cloneList) {
   });
 }
 
-/** The presets that use a recording as their reference (VL-16). */
+/** The presets that use a recording: as their reference or their voice, as the server counts it (VL-16). */
 export function presetsUsing(name, presets) {
-  return (presets || []).filter((p) => p && p.reference_audio_id === name);
+  return (presets || []).filter((p) => p && (p.reference_audio_id === name || p.voice === name));
+}
+
+/** The named voices with a version that clones a recording: as its reference or its voice, as the server counts it. */
+export function namedUsing(name, identities) {
+  return (identities || []).filter((v) => v && (v.realizations || []).some((r) => r && (r.reference_audio_id === name || r.voice === name)));
+}
+
+/** The Delete confirm's message: what stops working without the recording, else what goes. */
+export function deleteMessage(name, { presets = [], named = [], unchecked = false } = {}) {
+  const usingPresets = presetsUsing(name, presets);
+  const usingNamed = namedUsing(name, named);
+  const parts = [];
+  if (usingPresets.length) parts.push(`Presets using it: ${listNames(usingPresets.map((p) => p.name))}. They won't work until you choose another recording.`);
+  if (usingNamed.length) parts.push(`Named voices made from it: ${listNames(usingNamed.map((v) => v.name))}. Their versions that clone it stop working.`);
+  if (unchecked) parts.push("Couldn't check which presets and named voices use it.");
+  return parts.length ? parts.join(' ') : 'Its audio and transcript are removed.';
 }
 
 /**
@@ -726,12 +742,11 @@ export function createRecordings(panel, sheet, ctx) {
   async function remove(name, trigger) {
     const rec = find(name);
     if (!rec) return;
-    const using = presetsUsing(name, ctx.lists.presets.items);
+    // The presets and named voices that use it: a list that never loaded loads first.
+    const loaded = await Promise.all(['presets', 'named'].map((what) => (ctx.lists[what].status === 'ready' ? true : ctx.load(what))));
     const ok = await confirm({
       title: `Delete recording ${name}?`,
-      message: using.length
-        ? `Presets using it: ${listNames(using.map((p) => p.name))}. They won't work until you choose another recording.`
-        : 'Its audio and transcript are removed.',
+      message: deleteMessage(name, { presets: ctx.lists.presets.items, named: ctx.lists.named.items, unchecked: loaded.includes(false) }),
       confirmLabel: 'Delete',
       danger: true,
     });

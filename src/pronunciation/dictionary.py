@@ -20,6 +20,8 @@ def _json_entries(text: str, path: str) -> dict:
     to every text the server speaks.
     """
     data = json.loads(text, parse_float=str, parse_int=str, parse_constant=str) or {}
+    if not isinstance(data, dict):
+        return data  # load() refuses it, naming the file
     entries = {}
     for key, value in data.items():
         if value is None:
@@ -41,10 +43,37 @@ def _joined_pairs(text: str) -> str:
     return text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "surrogatepass")
 
 
+def _valid_entries(data: object, path: str) -> dict[str, str]:
+    """The entries that map a word to the text spoken for it; each other one is left out with a warning."""
+    if not isinstance(data, dict):
+        logger.warning("Pronunciation dictionary %s is not a mapping of words to their spoken text; it is not used", path)
+        return {}
+    entries: dict[str, str] = {}
+    for key, value in data.items():
+        if not isinstance(key, str) or not key.strip():
+            logger.warning("Pronunciation dictionary %s: an empty word is left out", path)
+        elif not isinstance(value, str):
+            logger.warning("Pronunciation dictionary %s: %r's value is not text, so it is left out", path, key)
+        else:
+            entries[key] = value
+    return entries
+
+
+def _whole_word(key: str) -> str:
+    """``key`` as a pattern that matches it only where it doesn't run on into a letter or digit ("AI" not in "EMAIL")."""
+    pattern = re.escape(key)
+    if key[0].isalnum() or key[0] == "_":
+        pattern = r"(?<!\w)" + pattern
+    if key[-1].isalnum() or key[-1] == "_":
+        pattern += r"(?!\w)"
+    return pattern
+
+
 class PronunciationDictionary:
     def __init__(self, path: str | None = None) -> None:
         self.path = path
         self._entries: dict[str, str] = {}
+        self._pattern: re.Pattern | None = None
         if path:
             self.load(path)
 
@@ -53,6 +82,16 @@ class PronunciationDictionary:
         if not p.exists():
             self._entries = {}
             return
+        try:
+            data = self._parse(p, path)
+        except (OSError, ValueError, yaml.YAMLError) as exc:  # JSONDecodeError, UnicodeDecodeError: ValueErrors
+            logger.warning("Pronunciation dictionary %s can't be read (%s); it is not used", path, exc)
+            data = {}
+        self._entries = _valid_entries(data, path)
+        self._pattern = None
+
+    @staticmethod
+    def _parse(p: Path, path: str) -> object:
         text = p.read_text(encoding="utf-8")
         if p.suffix.lower() in {".yaml", ".yml"}:
             # Keys and values are text as written, as in JSON. YAML 1.1 typing read NO as False, 12:30 as 750
@@ -60,10 +99,13 @@ class PronunciationDictionary:
             # and dicts, so no tag constructs an object either.
             data = yaml.load(text, Loader=yaml.BaseLoader) or {}
             if isinstance(data, dict):
-                data = {_joined_pairs(str(k)): _joined_pairs(str(v)) for k, v in data.items()}
+                data = {
+                    _joined_pairs(k) if isinstance(k, str) else k: _joined_pairs(v) if isinstance(v, str) else v
+                    for k, v in data.items()
+                }
         else:
             data = _json_entries(text, path)
-        self._entries = {str(k): str(v) for k, v in (data or {}).items()}
+        return data
 
     @property
     def entries(self) -> dict[str, str]:
@@ -74,11 +116,14 @@ class PronunciationDictionary:
         return sorted(self._entries.items(), key=lambda kv: len(kv[0]), reverse=True)
 
     def apply(self, text: str) -> str:
-        out = text
-        for src, dst in self._in_order():
-            # Both sides are literal text: a value is spoken, never read as an re.sub template.
-            out = out.replace(src, dst)
-        return out
+        """``text`` with each entry's word replaced, in one pass: the longest entry at a place wins, a word inside a
+        longer word is left alone, and what one entry put in is never rewritten by another."""
+        if not self._entries:
+            return text
+        if self._pattern is None:
+            self._pattern = re.compile("|".join(_whole_word(key) for key, _ in self._in_order()))
+        # The value is literal text: spoken, never read as an re.sub template.
+        return self._pattern.sub(lambda match: self._entries[match.group(0)], text)
 
     def fingerprint(self) -> str:
         """A key for what apply() does: "" without entries, else a hash of them in the order they apply.
@@ -87,7 +132,8 @@ class PronunciationDictionary:
         """
         if not self._entries:
             return ""
-        return hashlib.sha256(json.dumps(self._in_order()).encode("utf-8")).hexdigest()
+        # "whole-word": how apply() matches, so parts cached under the earlier matching are spoken again.
+        return hashlib.sha256(json.dumps(["whole-word", self._in_order()]).encode("utf-8")).hexdigest()
 
 
 # One pause is capped at ten seconds, as Amazon Polly does. Uncapped, a few bytes of

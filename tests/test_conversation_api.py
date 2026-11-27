@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextvars
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
@@ -78,8 +79,8 @@ def _insert_conversation(conversation_id: str) -> None:
     db.execute(
         """
         INSERT INTO conversations
-            (id, name, created_at, updated_at, render_output_path, meta_json)
-        VALUES (?, 'Test', '2026-01-01', '2026-01-01', NULL, '{}')
+            (id, owner_id, name, created_at, updated_at, render_output_path, meta_json)
+        VALUES (?, 0, 'Test', '2026-01-01', '2026-01-01', NULL, '{}')
         """,
         (conversation_id,),
     )
@@ -230,7 +231,8 @@ def test_conversation_render_file_is_written_while_other_threads_can_read_studio
 
     def write_while_another_thread_reads(path, data):
         if "render" in path.name:
-            reader = threading.Thread(target=VoiceIdentityManager().list_all, daemon=True)
+            reader = threading.Thread(target=contextvars.copy_context().run, args=(VoiceIdentityManager().list_all,),
+                                      daemon=True)
             reader.start()
             reader.join(0.5)
             reader_waited.append(reader.is_alive())
@@ -453,7 +455,7 @@ def test_a_render_whose_turn_update_waits_out_the_busy_timeout_puts_the_moved_fi
         moves = _OsWithAFailingMove(conversation_module.os, None)   # records the moves; none fails
         monkeypatch.setattr(conversation_module, "os", moves)
         blocker.execute("BEGIN IMMEDIATE")   # WAL lets the render's reads through, not its UPDATE
-        render = pool.submit(manager.render, cid, format="wav", sample_rate=8000)
+        render = pool.submit(contextvars.copy_context().run, manager.render, cid, format="wav", sample_rate=8000)
         with pytest.raises(sqlite3.OperationalError, match="locked"):
             render.result(timeout=60)
     finally:
@@ -869,8 +871,8 @@ def test_concurrent_preset_conflict_keeps_a_finished_renders_turn_updates(tmp_pa
         except ValueError as exc:
             outcome["conflict"] = exc
 
-    worker = threading.Thread(target=render, name="render")
-    conflict = threading.Thread(target=save_duplicate_preset, name="request")
+    worker = threading.Thread(target=contextvars.copy_context().run, args=(render,), name="render")
+    conflict = threading.Thread(target=contextvars.copy_context().run, args=(save_duplicate_preset,), name="request")
     worker.start()
     try:
         assert between_statements.wait(timeout=5)
@@ -1161,14 +1163,14 @@ def test_renders_wait_in_their_own_pool_not_the_shared_default_executor(tmp_path
     assert len(threads) == 1 and threads[0].startswith("conversation-render")
 
 
-@pytest.mark.parametrize("parameter", ["limit", "offset"])
-def test_conversation_paging_past_sqlites_integer_range_is_a_client_error(tmp_path, parameter):
+@pytest.mark.parametrize(("parameter", "too_big", "largest"), [("limit", 5001, 5000), ("offset", 2**63, 2**63 - 1)])
+def test_conversation_paging_past_sqlites_integer_range_is_a_client_error(tmp_path, parameter, too_big, largest):
     # SQLite binds at most 2**63 - 1; a larger value was an OverflowError 500.
     _reset_db(tmp_path)
     client = TestClient(app)
 
-    assert client.get("/api/conversations", params={parameter: 2**63}).status_code == 422
-    assert client.get("/api/conversations", params={parameter: 2**63 - 1}).status_code == 200
+    assert client.get("/api/conversations", params={parameter: too_big}).status_code == 422
+    assert client.get("/api/conversations", params={parameter: largest}).status_code == 200
 
 
 # Half of an emoji's UTF-16 pair (the JSON escape "\ud83d") in a
@@ -1209,3 +1211,68 @@ def test_a_lone_surrogate_in_an_added_turn_is_refused_naming_the_field(tmp_path,
     # A whole emoji (both halves of the pair) is text like any other.
     whole = client.post(f"/api/conversations/{cid}/turns", json={"speaker": "Ann", "text": "Hi \U0001F600"})
     assert whole.status_code == 201, whole.text
+
+
+def test_the_audio_route_says_when_the_last_render_has_another_format(tmp_path, monkeypatch):
+    _reset_db(tmp_path)
+    monkeypatch.setattr(
+        main_module.conversation_manager, "synthesize_fn", lambda **_kwargs: np.zeros(240, dtype=np.float32)
+    )
+    client = TestClient(app)
+    conversation = client.post("/api/conversations", json={"name": "Demo", "turns": [{"speaker": "A", "text": "one"}]}).json()
+    assert client.post(f"/api/conversations/{conversation['id']}/render", json={"format": "wav"}).status_code == 200
+
+    assert client.get(f"/api/conversations/{conversation['id']}/audio?format=wav").status_code == 200
+    other = client.get(f"/api/conversations/{conversation['id']}/audio?format=mp3")
+    assert other.status_code == 409 and "render it as mp3 first" in other.json()["error"]["message"]
+    assert client.get(f"/api/conversations/{conversation['id']}/audio").status_code == 200
+    assert client.get(f"/api/conversations/{conversation['id']}/audio?format=").status_code == 200
+
+
+@pytest.mark.parametrize("query", ["limit=-1", "limit=0", "limit=5001", "offset=-1"])
+def test_list_pages_are_bounded(tmp_path, query):
+    _reset_db(tmp_path)
+    client = TestClient(app)
+    for path in ("/api/conversations", "/api/history", "/api/composer/renders"):
+        assert client.get(f"{path}?{query}").status_code == 422, (path, query)
+
+
+def test_moving_a_turn_is_one_request_that_keeps_every_turn_once(tmp_path, monkeypatch):
+    # Studio's Move up / Move down: one transaction, so a dropped connection never leaves duplicate turns.
+    _reset_db(tmp_path)
+    monkeypatch.setattr(
+        main_module.conversation_manager, "synthesize_fn", lambda **_kwargs: np.zeros(240, dtype=np.float32)
+    )
+    client = TestClient(app)
+    turns = [{"speaker": s, "text": f"{s} line"} for s in ("A", "B", "C", "D")]
+    conversation = client.post("/api/conversations", json={"name": "Demo", "turns": turns}).json()
+    cid = conversation["id"]
+    ids = [turn["id"] for turn in conversation["turns"]]
+    assert client.post(f"/api/conversations/{cid}/render", json={"format": "wav"}).status_code == 200
+
+    moved = client.post(f"/api/conversations/{cid}/turns/{ids[2]}/move", json={"position": 1})
+
+    assert moved.status_code == 200
+    assert [turn["speaker"] for turn in moved.json()["turns"]] == ["A", "C", "B", "D"]
+    assert [turn["turn_index"] for turn in moved.json()["turns"]] == [0, 1, 2, 3]
+    assert [turn["id"] for turn in moved.json()["turns"]] == [ids[0], ids[2], ids[1], ids[3]]
+    assert moved.json()["render_output_path"] is None, "the render no longer matches the script"
+    assert client.get(f"/api/conversations/{cid}/audio").status_code == 404
+    last = client.post(f"/api/conversations/{cid}/turns/{ids[0]}/move", json={"position": 3}).json()
+    assert [turn["speaker"] for turn in last["turns"]] == ["C", "B", "D", "A"]
+
+
+def test_moving_a_turn_refuses_an_unknown_turn_or_conversation_and_a_position_past_the_end(tmp_path):
+    _reset_db(tmp_path)
+    client = TestClient(app)
+    conversation = client.post("/api/conversations", json={"name": "Demo", "turns": [{"speaker": "A", "text": "a"}, {"speaker": "B", "text": "b"}]}).json()
+    cid = conversation["id"]
+    tid = conversation["turns"][0]["id"]
+
+    assert client.post(f"/api/conversations/{cid}/turns/{tid}/move", json={"position": 2}).status_code == 400
+    assert client.post(f"/api/conversations/{cid}/turns/{tid}/move", json={"position": -1}).status_code == 422
+    assert client.post(f"/api/conversations/{cid}/turns/not-a-turn/move", json={"position": 0}).json()["error"]["message"] == "Turn not found"
+    missing = client.post(f"/api/conversations/{uuid4()}/turns/{tid}/move", json={"position": 0})
+    assert missing.status_code == 404 and missing.json()["error"]["message"] == "Conversation not found"
+    assert [turn["speaker"] for turn in client.get(f"/api/conversations/{cid}").json()["turns"]] == ["A", "B"]
+    _assert_studio_db_writable()

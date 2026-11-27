@@ -19,11 +19,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import websockets
 from websockets.exceptions import ConnectionClosedError
 
-
 DEFAULT_URL = "wss://localhost:8100/v1/audio/stream?sample_rate=16000"
 # A refused socket opens, then the server closes it at once with one of these codes and the reason.
 _REFUSALS = {
-    4001: "Pass the server's key with --api-key, or set OS_API_KEY in this shell.",
+    4001: "Pass an API token (Settings › Account › API tokens) with --token, or set OPEN_SPEECH_TOKEN in this shell.",
     1008: "The server allows this client's Origin only once it is listed in OS_WS_ALLOWED_ORIGINS.",
     4004: "The server has this stream turned off.",
 }
@@ -129,8 +128,8 @@ async def listen(args: argparse.Namespace) -> None:
 
     ws_url = _build_url(args.url, args.sample_rate, args.model, args.vad)
     headers = {}
-    if args.api_key:
-        headers["Authorization"] = f"Bearer {args.api_key}"
+    if args.token:
+        headers["Authorization"] = f"Bearer {args.token}"
 
     blocksize = max(1, int(args.sample_rate * args.block_ms / 1000))
     queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=args.queue_size)
@@ -198,7 +197,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Override server VAD setting for this stream",
     )
-    parser.add_argument("--api-key", default=os.environ.get("OS_API_KEY"), help="Bearer API key")
+    parser.add_argument("--token", default=os.environ.get("OPEN_SPEECH_TOKEN"),
+                        help="An API token from Settings › Account (default: OPEN_SPEECH_TOKEN of this shell)")
     parser.add_argument(
         "--insecure",
         action="store_true",

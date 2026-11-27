@@ -47,7 +47,7 @@ export function keyedModels(key) {
     if (key === null) return json(200, INVENTORY);
     const sent = req.headers.authorization || '';
     if (sent === `Bearer ${key}`) return json(200, INVENTORY);
-    return json(401, { error: { message: 'Invalid or missing API key', code: 'unauthorized' } });
+    return json(401, { error: { message: 'Sign in to continue.', code: 'login_required' } });
   };
 }
 

@@ -296,41 +296,41 @@
   {
    "id": "AU-03",
    "contract": "Cross-origin requests never get the key.",
-   "status": "keep",
+   "status": "superseded",
    "owner": "F1",
    "also": "",
-   "test": "tests/js/core/api.test.js",
-   "note": "",
+   "test": "tests/js/core/auth.test.js",
+   "note": "no API key: the browser signs in with a session cookie; an old stored key is removed at start",
    "title": "[AU-03] Cross-origin requests never get the key"
   },
   {
    "id": "AU-04",
    "contract": "Any 401 is rewritten to the envelope {error:{message, code:'unauthorized'}} with: no key → This server needs an API…",
-   "status": "changed",
+   "status": "superseded",
    "owner": "F1",
    "also": "",
-   "test": "tests/js/core/api.test.js",
-   "note": "copy says \"Settings › Connection\"",
+   "test": "tests/js/core/auth.test.js",
+   "note": "no API key: the browser signs in with a session cookie; an old stored key is removed at start",
    "title": "[AU-04] Any 401 is rewritten to the envelope {error:{message, code:'unauthorized'}} with: no key →"
   },
   {
    "id": "AU-05",
    "contract": "A key the server refused is not sent again (requests fail locally with the 401 message) until a key is entered,…",
-   "status": "keep",
+   "status": "superseded",
    "owner": "F1",
    "also": "",
-   "test": "tests/js/core/api.test.js",
-   "note": "",
+   "test": "tests/js/core/auth.test.js",
+   "note": "no API key: the browser signs in with a session cookie; an old stored key is removed at start",
    "title": "[AU-05] A key the server refused is not sent again (requests fail locally with the 401 message) un"
   },
   {
    "id": "AU-06",
    "contract": "A 429 whose message mentions \"API key\" becomes After too many wrong API keys from this address, the server refuses…",
-   "status": "keep",
+   "status": "superseded",
    "owner": "F1",
    "also": "",
-   "test": "tests/js/core/api.test.js",
-   "note": "",
+   "test": "tests/js/core/auth.test.js",
+   "note": "no API key: the browser signs in with a session cookie; an old stored key is removed at start",
    "title": "[AU-06] A 429 whose message mentions \"API key\" becomes After too many wrong API keys from this add"
   },
   {
@@ -346,21 +346,21 @@
   {
    "id": "AU-08",
    "contract": "Field change saves the key and toasts API key saved in this browser / API key removed (success).",
-   "status": "keep",
+   "status": "superseded",
    "owner": "V7",
    "also": "",
-   "test": "tests/js/settings/connection.test.js",
-   "note": "",
+   "test": "tests/js/core/auth.test.js",
+   "note": "no API key: the browser signs in with a session cookie; an old stored key is removed at start",
    "title": "[AU-08] Field change saves the key and toasts API key saved in this browser / API key removed (suc"
   },
   {
    "id": "AU-09",
    "contract": "After a key change: if the page load had been refused (401/429), reload all server data; otherwise send one GET…",
-   "status": "keep",
+   "status": "superseded",
    "owner": "V7",
    "also": "V3 (keeps Speak picks on auth:changed)",
-   "test": "tests/js/settings/connection.test.js",
-   "note": "",
+   "test": "tests/js/core/auth.test.js",
+   "note": "no API key: the browser signs in with a session cookie; an old stored key is removed at start",
    "title": "[AU-09] After a key change: if the page load had been refused (401/429), reload all server data; o"
   },
   {
@@ -376,21 +376,21 @@
   {
    "id": "AU-11",
    "contract": "Show/Hide toggles type=password|text, label Show|Hide, aria-pressed false|true.",
-   "status": "keep",
+   "status": "superseded",
    "owner": "V7",
    "also": "",
-   "test": "tests/js/settings/connection.test.js",
-   "note": "",
+   "test": "tests/js/core/auth.test.js",
+   "note": "no API key: the browser signs in with a session cookie; an old stored key is removed at start",
    "title": "[AU-11] Show/Hide toggles type=password|text, label Show|Hide, aria-pressed false|true"
   },
   {
    "id": "AU-12",
    "contract": "Clear empties the field, removes storage, toasts, and does not reload data.",
-   "status": "keep",
+   "status": "superseded",
    "owner": "V7",
    "also": "",
-   "test": "tests/js/settings/connection.test.js",
-   "note": "",
+   "test": "tests/js/core/auth.test.js",
+   "note": "no API key: the browser signs in with a session cookie; an old stored key is removed at start",
    "title": "[AU-12] Clear empties the field, removes storage, toasts, and does not reload data"
   },
   {
@@ -2635,13 +2635,13 @@
   },
   {
    "id": "ST-01",
-   "contract": "Past conversations: GET /api/conversations?limit=100&offset=0 → items (name or id).",
+   "contract": "Past conversations: GET /api/conversations?limit=200&offset=… page by page, up to 1000 → items (name or id).",
    "status": "keep",
    "owner": "V6",
    "also": "",
    "test": "tests/js/studio/conversations.test.js",
    "note": "",
-   "title": "[ST-01] Past conversations: GET /api/conversations?limit=100&offset=0 → items (name or id)"
+   "title": "[ST-01] Past conversations: GET /api/conversations?limit=200&offset=… page by page, up to 1000 → items (name or id)"
   },
   {
    "id": "ST-02",
@@ -2740,7 +2740,7 @@
    "owner": "V6",
    "also": "",
    "test": "tests/js/studio/composer.test.js",
-   "note": "source select (WAV renders) plus \"Other server path…\"",
+   "note": "source select of the user's own WAV renders, mixes and recordings, by kind and id; no server path",
    "title": "[CO-01] Track rows: source path (named Track N source file), offset (s), volume 0.1–2.0, Mute, Sol"
   },
   {
@@ -2786,11 +2786,11 @@
   {
    "id": "SE-01",
    "contract": "API key card (AU-01…AU-12).",
-   "status": "keep",
+   "status": "superseded",
    "owner": "V7",
    "also": "",
-   "test": "tests/js/settings/connection.test.js",
-   "note": "",
+   "test": "tests/js/core/auth.test.js",
+   "note": "no API key: the browser signs in with a session cookie; an old stored key is removed at start",
    "title": "[SE-01] API key card (AU-01…AU-12)"
   },
   {

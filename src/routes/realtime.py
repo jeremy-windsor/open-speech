@@ -10,11 +10,11 @@ from src.middleware import (
     WS_CLOSE_FEATURE_OFF,
     WS_CLOSE_KEY,
     WS_CLOSE_ORIGIN,
-    WS_KEY_REFUSED,
+    WS_LOGIN_REFUSED,
     WS_ORIGIN_REFUSED,
     refuse_websocket,
-    verify_ws_api_key,
     verify_ws_origin,
+    verify_ws_signed_in,
 )
 
 
@@ -41,8 +41,8 @@ def create_router(
         if not verify_ws_origin(websocket):
             await refuse_websocket(websocket, WS_CLOSE_ORIGIN, WS_ORIGIN_REFUSED)
             return
-        if not verify_ws_api_key(websocket):
-            await refuse_websocket(websocket, WS_CLOSE_KEY, WS_KEY_REFUSED)
+        if not verify_ws_signed_in(websocket):
+            await refuse_websocket(websocket, WS_CLOSE_KEY, WS_LOGIN_REFUSED)
             return
         from src import assistant
         from src.realtime.server import realtime_endpoint

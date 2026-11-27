@@ -11,6 +11,7 @@ import json
 import logging
 import sys
 import threading
+import time
 import warnings
 import wave
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -558,6 +559,70 @@ async def test_realtime_tts_uses_tts_default_instead_of_stt_session_model():
 
 
 @pytest.mark.asyncio
+async def test_a_member_speaks_in_realtime_only_with_a_model_that_is_here():
+    """The member rule (TTSRouter.model_guard) holds on the session's task and in the pool that synthesizes."""
+    from src.auth import core as accounts
+    from src.realtime import server
+    from src.tts.router import TTSRouter
+
+    class DummyWebSocket:
+        def __init__(self):
+            self.sent = []
+
+        async def send_json(self, event):
+            self.sent.append(event)
+
+    class Stub:
+        sample_rate = 24000
+
+        def __init__(self, name):
+            self.name = name
+
+        def synthesize(self, text, voice, speed=1.0, lang_code=None):
+            yield np.zeros(100, dtype=np.float32)
+
+    checked: list[tuple[str, bool, str]] = []
+
+    def guard(model):
+        checked.append((model, accounts.serving_a_member(), threading.current_thread().name))
+        if accounts.serving_a_member() and model != "kokoro":
+            raise accounts.ModelNotAvailableError(model)
+
+    with (
+        patch("src.tts.router._discover_backends", return_value={}),
+        patch.object(server.settings, "tts_model", "kokoro"),
+    ):
+        router = TTSRouter(device="cpu")
+        router.register_backend("kokoro", Stub("kokoro"))
+        router.register_backend("pocket-tts", Stub("pocket-tts"))
+        router.model_guard = guard
+        member = accounts.current_identity.set(
+            accounts.Identity(user_id=2, username="mia", role="member", via="session"))
+        try:
+            websocket = DummyWebSocket()
+            session = server.RealtimeSession(websocket, router, ga=True)
+            await session.handle_event({"type": "session.update", "session": {"model": "pocket-tts"}})
+            assert [(e["type"], e["error"]["code"]) for e in websocket.sent] == [("error", "model_not_available")]
+            assert session.config.model == "kokoro", "a refused update leaves the session as it was"
+
+            websocket.sent.clear()
+            await session._handle_response_create({"response": {"instructions": "Hello", "model": "pocket-tts"}})
+            types = [event["type"] for event in websocket.sent]
+            assert "response.output_audio.delta" not in types and "response.audio.delta" not in types
+            assert [e["error"]["code"] for e in websocket.sent if e["type"] == "error"] == ["model_not_available"]
+            assert websocket.sent[-1]["type"] == "response.done" and websocket.sent[-1]["response"]["status"] == "failed"
+
+            websocket.sent.clear()
+            checked.clear()
+            await session._handle_response_create({"response": {"instructions": "Hello from realtime"}})
+            assert "error" not in [event["type"] for event in websocket.sent]
+            in_the_pool = [(model, member_) for model, member_, thread in checked if thread.startswith("realtime")]
+            assert in_the_pool and set(in_the_pool) == {("kokoro", True)}, checked
+        finally:
+            accounts.current_identity.reset(member)
+
+
+@pytest.mark.asyncio
 async def test_realtime_tts_encodes_from_selected_models_sample_rate():
     from src.realtime import server
 
@@ -923,7 +988,7 @@ async def test_server_vad_session_streaming_quiet_audio_is_not_closed_as_idle():
         session = server.RealtimeSession(websocket, MagicMock())
         await session.initialize()
         # The client has streamed silence for longer than the idle timeout.
-        session._last_commit_at -= server.settings.os_realtime_idle_timeout_s + 1
+        session._awaiting_commit_since = time.monotonic() - server.settings.os_realtime_idle_timeout_s - 1
         await session.handle_event(_append(b"\x00\x00" * 1024))
 
     assert websocket.closed is None
@@ -938,7 +1003,7 @@ async def test_manual_commit_session_still_times_out_waiting_for_commit():
     session = server.RealtimeSession(websocket, MagicMock())
     session.config.update_from({"session": {"turn_detection": None}})
     session.audio_buffer = InputAudioBuffer()
-    session._last_commit_at -= server.settings.os_realtime_idle_timeout_s + 1
+    session._awaiting_commit_since = time.monotonic() - server.settings.os_realtime_idle_timeout_s - 1
 
     await session.handle_event(_append(b"\x00\x00" * 1024))
 
@@ -958,17 +1023,36 @@ async def test_switching_server_vad_to_manual_commit_starts_the_commit_wait_at_t
         session = server.RealtimeSession(websocket, MagicMock())
         await session.initialize()
         # Hands-free for longer than the idle timeout, the client streaming its microphone
-        session._last_commit_at -= server.settings.os_realtime_idle_timeout_s + 1
+        session._awaiting_commit_since = time.monotonic() - server.settings.os_realtime_idle_timeout_s - 1
         await session.handle_event(_append(b"\x00\x00" * 1024))
         await session.handle_event({"type": "session.update", "session": {"turn_detection": None}})
         await session.handle_event(_append(b"\x01\x00" * 1024))
         assert websocket.closed is None, websocket.of_type("error")
 
         # From the switch on, the manual-commit wait applies as usual.
-        session._last_commit_at -= server.settings.os_realtime_idle_timeout_s + 1
+        session._awaiting_commit_since = time.monotonic() - server.settings.os_realtime_idle_timeout_s - 1
         await session.handle_event(_append(b"\x01\x00" * 1024))
 
     assert websocket.closed == (4008, "Session idle timeout")
+
+
+@pytest.mark.asyncio
+async def test_the_first_append_after_a_quiet_spell_is_not_closed_as_waiting_for_a_commit(monkeypatch):
+    # A push-to-talk client that kept the session open (typed questions, keep-alives) for longer than the idle
+    # timeout owes no commit until it sends audio: the wait starts at that audio.
+    from src.realtime import server
+
+    websocket = _RecordingWebSocket()
+    session = server.RealtimeSession(websocket, MagicMock())
+    session.config.update_from({"session": {"turn_detection": None}})
+    session.audio_buffer = InputAudioBuffer()
+    later = time.monotonic() + server.settings.os_realtime_idle_timeout_s + 60
+    monkeypatch.setattr(server.time, "monotonic", lambda: later)
+
+    await session.handle_event(_append(b"\x00\x00" * 1024))
+
+    assert websocket.closed is None
+    assert websocket.of_type("error") == []
 
 
 @pytest.mark.asyncio
@@ -979,7 +1063,7 @@ async def test_clear_restarts_the_manual_commit_wait():
     session = server.RealtimeSession(websocket, MagicMock())
     session.config.update_from({"session": {"turn_detection": None}})
     session.audio_buffer = InputAudioBuffer()
-    session._last_commit_at -= server.settings.os_realtime_idle_timeout_s + 1
+    session._awaiting_commit_since = time.monotonic() - server.settings.os_realtime_idle_timeout_s - 1
 
     await session.handle_event({"type": "input_audio_buffer.clear"})
     await session.handle_event(_append(b"\x00\x00" * 1024))
@@ -1147,6 +1231,43 @@ async def test_beta_session_transcribes_with_the_stt_model_its_client_chose(
         await session.handle_event({"type": "input_audio_buffer.commit"})
 
     assert transcribe.call_args.kwargs["model"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transcription_model", ["someone/any-repo", "large-v3", ["whisper-1"]])
+async def test_a_transcription_model_the_server_does_not_offer_refuses_the_update(transcription_model):
+    from src.realtime import server
+
+    sent = _RecordingWebSocket()
+    session = server.RealtimeSession(sent, MagicMock(), model="gpt-4o-realtime-preview")
+    await session.handle_event({"type": "session.update", "session": {
+        "input_audio_transcription": {"model": transcription_model}, "turn_detection": None,
+    }})
+
+    errors = [e for e in sent.sent if e["type"] == "error"]
+    assert [e["error"]["code"] for e in errors] == ["unknown_model"]
+    assert "Unknown model" in errors[0]["error"]["message"]
+    assert (session.config.input_audio_transcription or {}).get("model") != transcription_model
+
+
+@pytest.mark.asyncio
+async def test_a_turn_on_a_model_the_server_does_not_offer_is_never_transcribed():
+    # ?model= on a legacy session picks STT and is not checked at connect; its turns are.
+    from src.realtime import server
+
+    sent = _RecordingWebSocket()
+    session = server.RealtimeSession(sent, MagicMock(), model="someone/any-repo")
+    session.audio_buffer = InputAudioBuffer()
+    await session.handle_event({"type": "session.update", "session": {"turn_detection": None}})
+    session.audio_buffer.append(b"\x01\x00" * 1600)
+
+    with patch("src.realtime.server.stt_router.transcribe") as transcribe:
+        await session.handle_event({"type": "input_audio_buffer.commit"})
+
+    transcribe.assert_not_called()
+    types = [e["type"] for e in sent.sent]
+    assert "conversation.item.input_audio_transcription.failed" in types
+    assert any(e["type"] == "error" and e["error"]["code"] == "unknown_model" for e in sent.sent)
 
 
 @pytest.mark.asyncio
@@ -1540,6 +1661,54 @@ async def test_binary_frame_gets_an_error_event_and_the_session_goes_on():
     received = [json.loads(m["text"]) for m in sent if m["type"] == "websocket.send"]
     assert [event["type"] for event in received] == ["session.created", "error", "input_audio_buffer.cleared"]
     assert received[1]["error"]["code"] == "invalid_event"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("frame", "code"), [
+    ('{"type": []}', "invalid_event"),
+    ("{}", "invalid_event"),
+    ('{"type": "input_audio_buffer.clear", "n": ' + "1" * 5000 + "}", "invalid_json"),
+    ("[" * 100_000 + "]" * 100_000, "invalid_json"),
+    ('{"type": "no.such.event", "event_id": "\\ud83d"}', "unknown_event"),  # half an emoji echoed back
+], ids=["type-not-text", "no-type", "huge-number", "deep-nesting", "lone-surrogate-echoed"])
+async def test_a_frame_python_cannot_read_or_echo_gets_an_error_and_the_session_goes_on(frame, code):
+    from starlette.websockets import WebSocket
+
+    from src.realtime import server
+
+    incoming = [
+        {"type": "websocket.connect"},
+        {"type": "websocket.receive", "text": frame},
+        {"type": "websocket.receive", "text": json.dumps({"type": "input_audio_buffer.clear"})},
+    ]
+    sent = []
+    cleared = asyncio.Event()
+
+    async def receive():
+        if incoming:
+            return incoming.pop(0)
+        await cleared.wait()
+        return {"type": "websocket.disconnect", "code": 1000}
+
+    async def send(message):
+        message.get("text", "").encode("utf-8")  # as a real socket encodes it
+        sent.append(message)
+        if "input_audio_buffer.cleared" in message.get("text", ""):
+            cleared.set()
+
+    scope = {
+        "type": "websocket", "path": "/v1/realtime", "headers": [],
+        "subprotocols": ["realtime"], "query_string": b"",
+    }
+    get_vad, silero = _scripted_vad([])
+    with get_vad, silero:
+        await asyncio.wait_for(
+            server.realtime_endpoint(WebSocket(scope, receive, send), tts_router=MagicMock()), timeout=5,
+        )
+
+    received = [json.loads(m["text"]) for m in sent if m["type"] == "websocket.send"]
+    assert [event["type"] for event in received] == ["session.created", "error", "input_audio_buffer.cleared"]
+    assert received[1]["error"]["code"] == code
 
 
 @pytest.mark.asyncio
@@ -2259,8 +2428,6 @@ class TestRealtimeDisabled:
         # Need to reload settings
         with patch("src.main.settings") as mock_settings:
             mock_settings.os_realtime_enabled = False
-            mock_settings.os_api_key = ""
-            mock_settings.stt_api_key = ""
 
             from fastapi.testclient import TestClient
             from starlette.websockets import WebSocketDisconnect
@@ -2283,7 +2450,7 @@ class TestRealtimeDisabled:
     [
         ("disabled", 4004, "Realtime API is disabled"),
         ("origin", 1008, "Origin not allowed. List it in OS_WS_ALLOWED_ORIGINS to allow it."),
-        ("key", 4001, "Invalid or missing API key"),
+        ("signed-out", 4001, "Sign in to continue"),
     ],
 )
 def test_a_refused_realtime_socket_is_accepted_then_closed_with_its_code(monkeypatch, refusal, code, reason):
@@ -2305,10 +2472,9 @@ def test_a_refused_realtime_socket_is_accepted_then_closed_with_its_code(monkeyp
     if refusal == "origin":
         # The middleware refuses a foreign Origin before the route; this reaches the route's own check.
         monkeypatch.setattr(realtime_routes, "verify_ws_origin", lambda websocket: False)
-    if refusal == "key":
-        monkeypatch.setattr(main_module.settings, "os_api_key", "fake-key-for-realtime-refusal")
+    headers = {"Authorization": ""} if refusal == "signed-out" else {}
 
-    with TestClient(main_module.app).websocket_connect("/v1/realtime") as websocket:  # accepted
+    with TestClient(main_module.app).websocket_connect("/v1/realtime", headers=headers) as websocket:  # accepted
         with pytest.raises(WebSocketDisconnect) as closed:
             websocket.receive_json()
 
@@ -3500,7 +3666,7 @@ async def test_each_refused_client_event_gets_its_event_id_back(monkeypatch, eve
             for event in events[:-1]:
                 await session.handle_event(event)
             if code == "idle_timeout":
-                session._last_commit_at -= server.settings.os_realtime_idle_timeout_s + 1
+                session._awaiting_commit_since = time.monotonic() - server.settings.os_realtime_idle_timeout_s - 1
             await session.handle_event({**events[-1], "event_id": "evt_refused"})
             await _finish(session)
         finally:
@@ -3800,3 +3966,121 @@ async def test_a_refused_realtime_sessions_close_handshake_does_not_hold_the_ses
     assert not held_while_closing, "the session-count lock was held through the refused socket's close handshake"
     assert ws.closed_with == (1013, "Too many concurrent realtime sessions")
     assert len(server._active_realtime_sessions) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_handled_right_after_its_response_create_is_answered_cancelled():
+    # Back-to-back frames: the cancel runs before the response's task has had a turn.
+    from src.realtime import server
+
+    websocket = _RecordingWebSocket()
+    session = server.RealtimeSession(websocket, _TextRecordingRouter())
+    await session.handle_event({"type": "response.create", "response": {"instructions": "Hello."}})
+    await session.handle_event({"type": "response.cancel"})
+    await _finish(session)
+
+    types = [event["type"] for event in websocket.sent]
+    assert types[-2:] == ["response.created", "response.done"], types
+    assert websocket.sent[-1]["response"]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    "text", {"instructions": 5}, {"input": [1]}, {"input": [{"content": "hi"}]},
+    {"input": [{"content": [{"type": "input_text", "text": 5}]}]},
+    {"input": [{"content": [{"type": "input_text", "text": ["Hi."]}]}]},
+    {"instructions": "Hi.", "audio": "loud"},
+    {"instructions": False}, {"instructions": "Hi.", "input": {}}, {"instructions": "Hi.", "audio": []},
+], ids=["not-an-object", "instructions-number", "input-not-items", "content-not-a-list", "text-number", "text-list",
+        "audio-not-an-object", "instructions-false", "input-empty-object", "audio-empty-list"])
+async def test_a_response_create_of_the_wrong_shape_is_an_invalid_request(response):
+    from src.realtime import server
+
+    websocket = _RecordingWebSocket()
+    session = server.RealtimeSession(websocket, _TextRecordingRouter())
+    await session.handle_event({"type": "response.create", "event_id": "evt_bad", "response": response})
+    await _finish(session)
+
+    assert [(e["error"]["code"], e["error"].get("event_id")) for e in websocket.of_type("error")] == [
+        ("invalid_request", "evt_bad"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response", [
+    {"instructions": "Hi.", "audio": None},
+    {"instructions": "Hi.", "audio": {"output": None}},
+    {"instructions": None, "input": [{"content": [{"type": "input_text", "text": "Hi."}]}]},
+    {"instructions": "Hi.", "input": None},
+    {"instructions": "Hi.", "input": [{"content": None}]},
+], ids=["audio", "audio-output", "instructions", "input", "content"])
+async def test_a_null_field_counts_as_left_out(response):
+    from src.realtime import server
+
+    websocket = _RecordingWebSocket()
+    session = server.RealtimeSession(websocket, _TextRecordingRouter())
+    await session.handle_event({"type": "response.create", "response": response})
+    await _finish(session)
+    assert websocket.of_type("error") == []
+    assert websocket.of_type("response.done")[-1]["response"]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_while_a_refusal_is_being_sent_does_not_cut_it_off():
+    from src.realtime import server
+
+    class SlowErrors(_RecordingWebSocket):
+        def __init__(self):
+            super().__init__()
+            self.error_sending = asyncio.Event()
+
+        async def send_json(self, event):
+            if event["type"] == "error" and event["error"]["code"] == "missing_input":
+                self.error_sending.set()
+                await asyncio.sleep(0.05)
+            await super().send_json(event)
+
+    websocket = SlowErrors()
+    session = server.RealtimeSession(websocket, _TextRecordingRouter())
+    await session.handle_event({"type": "response.create", "event_id": "evt_empty", "response": {"instructions": ""}})
+    await asyncio.wait_for(websocket.error_sending.wait(), timeout=5)
+    await session.handle_event({"type": "response.cancel"})
+    await _finish(session)
+
+    codes = [e["error"]["code"] for e in websocket.of_type("error")]
+    assert "missing_input" in codes, codes
+    assert websocket.of_type("response.created") == []
+
+
+@pytest.mark.asyncio
+async def test_a_transcription_session_does_not_ask_the_ai_on_a_bare_response_create():
+    from src.realtime import server
+
+    websocket = _RecordingWebSocket()
+    assistant = MagicMock()
+    session = server.RealtimeSession(websocket, _TextRecordingRouter(), assistant=assistant)
+    session.config.type = "transcription"
+    await session.handle_event({"type": "response.create", "event_id": "evt_ask"})
+    await _finish(session)
+
+    assert [e["error"]["code"] for e in websocket.of_type("error")] == ["invalid_request"]
+    assert assistant.method_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_fails_releases_a_reply_held_for_barge_in(monkeypatch):
+    from src.realtime import server
+
+    session = server.RealtimeSession(_RecordingWebSocket(), MagicMock())
+    session._barge_in_pending = True
+    session._playback_gate.clear()
+
+    async def failing_turn(*_args, **_kwargs):
+        raise RuntimeError("transcription went wrong")
+
+    monkeypatch.setattr(session, "_commit_turn", failing_turn)
+    with pytest.raises(RuntimeError):
+        await session._commit_and_transcribe()
+
+    assert session._barge_in_pending is False
+    assert session._playback_gate.is_set()

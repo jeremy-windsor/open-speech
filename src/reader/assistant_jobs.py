@@ -29,8 +29,9 @@ same settings that reach the AI) sends only what's missing. When every piece is 
 Reader document: one chapter per chapter sent, its opening headings and then the answers in paragraphs (split at
 blank lines). An error is retried once; a second one stops the job with its code, keeping the finished pieces.
 
-Jobs run one at a time, in one asyncio task on the app's event loop, started with the first job; later jobs wait
-as ``queued``. The task stops at shutdown through ``src.assistant.on_close``; a job it stops, or one a crash left
+Each job is its account's (src/auth/ownership.py): listing, reading and cancelling see only the caller's, and a job
+runs as its account. Jobs run one at a time, in one asyncio task on the app's event loop, started with the first job;
+later jobs wait as ``queued``, whoever started them. The task stops at shutdown through ``src.assistant.on_close``; a job it stops, or one a crash left
 running, fails with the code ``interrupted`` (``src.storage.init_db`` handles the crash case at startup).
 
 The AI is reached only through ``src.assistant``: ``get_client()``, ``presets.effective()`` and
@@ -55,8 +56,17 @@ from uuid import uuid4
 from src import assistant
 from src.assistant import prompts
 from src.assistant.errors import ASSISTANT_EMPTY_REPLY, AssistantError
+from src.auth.ownership import acting_as, current_role, owner_id
 from src.live_tts.segmenter import split_sentences
-from src.reader.document import HEADING, PARAGRAPH, Block, Chapter, Document, finalize
+from src.reader.document import (
+    HEADING,
+    MAX_TITLE_CHARS,
+    PARAGRAPH,
+    Block,
+    Chapter,
+    Document,
+    finalize,
+)
 from src.reader.store import AI_RESULT_SOURCE_TYPE, _writing, get_db
 from src.reader.store import _lock as _reader_lock
 from src.storage import INTERRUPTED_MESSAGE
@@ -71,7 +81,6 @@ SOURCE_TYPE = AI_RESULT_SOURCE_TYPE  # a result document's source_type (its titl
 RETRY_DELAY_S = 1.0
 CANCEL_WAIT_S = 10.0
 STOP_WAIT_S = 10.0
-TITLE_MAX_CHARS = 200
 JOIN = "\n\n"
 # The settings that reach the AI: a change to one of them sends every piece again. (The server-only
 # OS_ASSISTANT_EXTRA_BODY reaches it too, but isn't part of a job.)
@@ -405,9 +414,20 @@ def answers_document(title: str, author: str | None, chapters: Sequence[tuple[st
 
 
 def _job_row(job_id: str) -> dict | None:
+    """One of the owner's jobs."""
     with _reader_lock:
-        row = get_db().execute("SELECT * FROM assistant_jobs WHERE id = ?", (job_id,)).fetchone()
+        row = get_db().execute("SELECT * FROM assistant_jobs WHERE id = ? AND owner_id = ?",
+                               (job_id, owner_id())).fetchone()
     return dict(row) if row else None
+
+
+def _requeue(job_id: str) -> bool:
+    """A running job waits its turn again (its finished pieces stay saved). Whether it was still running."""
+    with _writing() as db:
+        return db.execute(
+            "UPDATE assistant_jobs SET status = 'queued', updated = ? WHERE id = ? AND status = 'running'",
+            (_now(), job_id),
+        ).rowcount > 0
 
 
 def _set_stopped(job_id: str, status: str, code: str | None = None, message: str | None = None) -> None:
@@ -494,8 +514,11 @@ class AssistantJobs:
 
     def __init__(self, get_store: Callable[[], Any]) -> None:
         self._get_store = get_store
-        self._pending: deque[tuple[str, str, Any]] = deque()  # (job id, document id, EffectiveSettings)
+        # (job id, document id, EffectiveSettings, owner, its role); each account's in the order they came
+        self._pending: deque[tuple[str, str, Any, int, str]] = deque()
+        self._last_owner: int | None = None   # whose job ran last: the next one is another account's
         self._running: tuple[str, str, asyncio.Task] | None = None
+        self._yielding: set[str] = set()   # running jobs that gave their turn to another account's
         self._cancel_requests: set[str] = set()
         self._task: asyncio.Task | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -578,9 +601,12 @@ class AssistantJobs:
         return {**_summary(job), "settings": settings, "chapters": chapters}
 
     def list(self) -> list[dict]:
-        """Every job, newest first, without its chapters."""
+        """Every job of the owner, newest first, without its chapters."""
         with _reader_lock:  # not settings_json, which may hold a long text
-            rows = get_db().execute(f"SELECT {_SUMMARY_COLUMNS} FROM assistant_jobs ORDER BY created DESC, rowid DESC").fetchall()
+            rows = get_db().execute(
+                f"SELECT {_SUMMARY_COLUMNS} FROM assistant_jobs WHERE owner_id = ? ORDER BY created DESC, rowid DESC",
+                (owner_id(),),
+            ).fetchall()
         return [_summary(row) for row in rows]
 
     # Starting and cancelling (the event loop)
@@ -596,7 +622,7 @@ class AssistantJobs:
                                          named)
         if job_id is None:
             return None
-        self._pending.append((job_id, document_id, settings))
+        self._pending.append((job_id, document_id, settings, owner_id(), current_role()))
         self._ensure_task()
         return await asyncio.to_thread(self.view, job_id)
 
@@ -615,24 +641,29 @@ class AssistantJobs:
             return None
         first, last = chapter_range(chapters, len(document["chapters"]))
         first_block, last_block = block_range(blocks, block_count(document)) if blocks is not None else (None, None)
-        name = f"{document['title']}: {title or settings.name}"[:TITLE_MAX_CHARS]
+        name = f"{document['title']}: {title or settings.name}"[:MAX_TITLE_CHARS]
         job_id = uuid4().hex
         now = _now()
+        owner = owner_id()
         with _writing() as db:
-            if db.execute("SELECT 1 FROM reader_documents WHERE id = ?", (document_id,)).fetchone() is None:
+            if db.execute("SELECT 1 FROM reader_documents WHERE id = ? AND owner_id = ?",
+                          (document_id, owner)).fetchone() is None:
                 return None
             db.execute(
-                "INSERT INTO assistant_jobs (id, document_id, preset_id, settings_json, first_chapter, last_chapter, "
-                "first_block, last_block, title, status, created, updated) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
-                (job_id, document_id, settings.preset_id, json.dumps(stored),
+                "INSERT INTO assistant_jobs (id, owner_id, document_id, preset_id, settings_json, first_chapter, "
+                "last_chapter, first_block, last_block, title, status, created, updated) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)",
+                (job_id, owner, document_id, settings.preset_id, json.dumps(stored),
                  None if chapters is None else first, None if chapters is None else last, first_block, last_block,
                  name, now, now),
             )
         return job_id
 
     async def cancel(self, job_id: str) -> dict | None:
-        """Cancel a queued or running job (its finished pieces stay saved); an ended job stays as it is."""
+        """Cancel one of the owner's queued or running jobs (its finished pieces stay saved); an ended job stays as it
+        is. None for a job the owner doesn't have."""
+        if await asyncio.to_thread(_job_row, job_id) is None:
+            return None
         queued = next((entry for entry in self._pending if entry[0] == job_id), None)
         running = self._running
         if queued is not None:
@@ -685,10 +716,25 @@ class AssistantJobs:
 
     # Running
 
+    def _take_next(self) -> tuple[str, str, Any, int, str]:
+        """The next job: the oldest one of the account after the one that ran last, so each account's jobs take
+        turns (a job lets another account's run after each piece: _run_owned_job)."""
+        owners = sorted({entry[3] for entry in self._pending})
+        after = [owner for owner in owners if self._last_owner is None or owner > self._last_owner]
+        owner = (after or owners)[0]
+        entry = next(entry for entry in self._pending if entry[3] == owner)
+        self._pending.remove(entry)
+        self._last_owner = owner
+        return entry
+
+    def _another_account_waits(self, owner: int) -> bool:
+        return any(entry[3] != owner for entry in self._pending)
+
     async def _run(self) -> None:
         while self._pending:
-            job_id, document_id, settings = self._pending.popleft()
-            task = asyncio.create_task(self._run_job(job_id, settings), name=f"reader-assistant-job-{job_id}")
+            job_id, document_id, settings, owner, role = self._take_next()
+            task = asyncio.create_task(self._run_job(job_id, document_id, settings, owner, role),
+                                       name=f"reader-assistant-job-{job_id}")
             self._running = (job_id, document_id, task)
             try:
                 await asyncio.wait({task})
@@ -701,7 +747,15 @@ class AssistantJobs:
                 self._running = None
                 self._cancel_requests.discard(job_id)
 
-    async def _run_job(self, job_id: str, settings) -> None:
+    async def _run_job(self, job_id: str, document_id: str, settings, owner: int, role: str) -> None:
+        with acting_as(owner, role):
+            await self._run_owned_job(job_id, settings)
+            # Another account's job waits: this one goes back in the queue, first of its account's.
+            if job_id in self._yielding:
+                self._yielding.discard(job_id)
+                self._pending.appendleft((job_id, document_id, settings, owner, role))
+
+    async def _run_owned_job(self, job_id: str, settings) -> None:
         finishing: asyncio.Future | None = None
         try:
             job = await asyncio.to_thread(self._begin, job_id)
@@ -720,6 +774,12 @@ class AssistantJobs:
                                                     source=chapter.source, **values)
                     reply = await self._ask(messages, settings)
                     if not await asyncio.to_thread(_save_piece, key, job_id, piece, reply):
+                        return
+                    last = key == plan.keys[-1]
+                    if not last and self._another_account_waits(job["owner_id"]) and await asyncio.to_thread(
+                        _requeue, job_id
+                    ):
+                        self._yielding.add(job_id)
                         return
             # The result is saved whatever happens now: a cancel waits for it.
             finishing = asyncio.ensure_future(asyncio.to_thread(self._finish, job_id, plan))

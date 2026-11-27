@@ -352,6 +352,8 @@ let installed = null;
  *   #app-audio, parsed before the env existed)
  * @param {{sampleRate?: number, state?: string, worklet?: boolean|'reject'}} [options.audio]
  * @param {object} [options.mediaDevices] FakeMediaDevices options; null removes navigator.mediaDevices
+ * @param {boolean} [options.webdriver] navigator.webdriver: true (the screenshot tooling's automated browser, where
+ *   ?shot= applies) by default; false is a person's browser
  * @param {boolean|string} [options.audioSession] Safari 17+'s navigator.audioSession: true (type 'auto') or the
  *   starting type; absent by default (every other browser). The fake is env.audioSession (`history` lists the
  *   types set).
@@ -376,6 +378,7 @@ export function installBrowserEnv({
   now = 1760000000000,
   permissions = {},
   audioSession: audioSessionOption = false,
+  webdriver = true,
 } = {}) {
   if (installed) installed.restore();
   const saved = new Map();
@@ -458,6 +461,7 @@ export function installBrowserEnv({
     language: 'en-US',
     languages: ['en-US', 'en'],
     onLine: true,
+    webdriver,
     maxTouchPoints: 0,
     clipboard: clipboardApi,
     mediaDevices: devices || undefined,

@@ -713,5 +713,25 @@
     .miniplayer { background: var(--raised); -webkit-backdrop-filter: none; backdrop-filter: none; }
   }
 
+  /* ───────────── Sign-in: over the whole app, which is inert meanwhile ───────────── */
+  .signin {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-skip);
+    display: grid;
+    place-items: center;
+    padding: max(var(--sp-4), env(safe-area-inset-top, 0px)) var(--sp-4) max(var(--sp-4), env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    background: var(--bg);
+  }
+  .signin[hidden] { display: none; }
+  .signin__card { display: grid; gap: var(--sp-4); width: 100%; max-width: 26rem; }
+  .signin__title { font-size: var(--fs-lg); }
+  .signin__form { display: grid; gap: var(--sp-4); }
+  .signin__form[hidden] { display: none; }
+  .signin__form .field + .field { margin-top: 0; }   /* the form's gap spaces them */
+  .signin__text { color: var(--text-2); font-size: var(--fs-sm); }
+  .signin__actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+
   @keyframes mp-in { from { opacity: 0; transform: translateY(12px); } }
 }

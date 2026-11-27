@@ -4,18 +4,29 @@ The fields are ``url``, ``api_key``, ``model`` (the presets' default model), ``v
 ``max_tokens_field``, ``extra_body`` and ``stream`` (whether voice turns stream their replies). Each starts from
 ``.env`` (``OS_ASSISTANT_*``).
 
-Settings › AI assistant saves *assistants*: each is a name and its own saved fields, and one of them is in use (the
-active one). A saved field overrides its ``.env`` value; a field an assistant doesn't save keeps following ``.env``.
-``effective()`` merges the two layers for the active assistant (or another one, by id), and it is what the shared
-client, ``Settings.assistant_enabled`` and the presets' default model use, so a URL saved here turns the assistant on
-with nothing in ``.env``. With no assistant saved, the connection is ``.env`` alone.
+Settings › AI assistant saves *assistants*: each is a name and its own saved fields. Admins define them (the URL,
+key, model and the rest); they are the server's, the same for every account. Each account picks the one it uses (its
+active one), members too: ``activate`` saves the caller's pick, and an account that hasn't picked one uses the
+server's default, which an admin's pick sets (until then, the first one saved). A member never sends a URL, key or
+extra body, and never sees them: only an assistant's name, host and model. A saved field overrides its ``.env`` value;
+a field an assistant doesn't save keeps following ``.env``. ``effective()`` merges the two layers for the caller's
+active assistant (or another one, by id), and it is what the shared client, ``Settings.assistant_enabled`` and the
+presets' default model use, so a URL saved here turns the assistant on with nothing in ``.env``. With no assistant
+saved, the connection is ``.env`` alone.
 
 The assistants are kept in ``assistant-connection.json``, next to ``assistant-presets.json``:
-``{"version": 2, "active": id, "assistants": [{"id", "name", ...saved fields}]}``. A version 1 file (one saved
+``{"version": 2, "active": id, "assistants": [{"id", "name", ...saved fields}]}``, where ``active`` is the server's
+default; each account's pick is in ``assistant-choices.json`` (``{"version": 1, "active": {user id: assistant id}}``).
+A version 1 file (one saved
 connection, ``{"version": 1, "connection": {...}}``) reads as one active assistant named after its model, else its
 URL's host, else "Assistant"; the next save writes version 2. The file is written only on a change, atomically and under
 a lock, and removed when the last assistant is deleted. A missing file means ``.env`` only, and so does an unreadable
 one, with a warning; a field or an assistant in it that isn't valid is skipped, with a warning.
+
+A build that kept assistants per account saved them in ``assistant-connections/<user id>.json``. At startup
+(``adopt_account_files``) the first admin's file becomes ``assistant-connection.json`` when there is none; every other
+file stays where it is, unused and unchanged, with a warning: an admin adds its assistants again to make them usable.
+Deleting the account removes its file.
 
 Names are 1 to ``NAME_MAX_CHARS`` characters and unique ignoring case; ids are uuid hex.
 
@@ -55,7 +66,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from src import config as config_module
-from src.assistant.presets import MODEL_MAX_CHARS, has_lone_surrogate, lone_surrogate_message
+from src.assistant.presets import MODEL_MAX_CHARS, lone_surrogate_message
+from src.auth.core import serving_a_member
+from src.auth.ownership import current_owner
 from src.config import (
     ASSISTANT_API_KEY_MAX_CHARS,
     ASSISTANT_MAX_TOKENS_FIELDS,
@@ -63,10 +76,14 @@ from src.config import (
     check_assistant_url,
     parse_assistant_extra_body,
 )
+from src.utils.text import InvalidJSONError, has_lone_surrogate, parse_json
 
 logger = logging.getLogger(__name__)
 
 FILE_NAME = "assistant-connection.json"
+CHOICES_FILE_NAME = "assistant-choices.json"
+CHOICES_VERSION = 1
+FOLDER_NAME = "assistant-connections"   # the per-account files of an earlier build: adopt_account_files
 FIELDS = ("url", "api_key", "model", "verify_tls", "template_kwargs", "max_tokens_field", "extra_body", "stream")
 ENV_NAMES = {
     "url": "OS_ASSISTANT_URL",
@@ -111,9 +128,12 @@ def url_origin(url: str) -> str:
     """The URL's origin, ``scheme://host:port`` with the default port written out, or "" for no URL."""
     if not url:
         return ""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:  # such as an unclosed IPv6 bracket: no origin
+        return ""
     scheme = parts.scheme.lower()
-    host = (parts.hostname or "").lower()
     try:
         port = parts.port or _DEFAULT_PORTS.get(scheme, "")
     except ValueError:
@@ -206,11 +226,15 @@ class Connection:
 # ── Validation ───────────────────────────────────────────────────────────────
 
 
-def validate_name(value: Any) -> str:
+def validate_name(value: Any, *, new: bool = True) -> str:
+    """A name, stripped. ``new``: for a create or rename, which also refuses the form of an assistant id; a name
+    read back from the file was accepted when it was saved."""
     if not isinstance(value, str) or not 1 <= len(value.strip()) <= NAME_MAX_CHARS:
         raise ConnectionFieldError("name", f"name must be 1 to {NAME_MAX_CHARS} characters")
     if has_lone_surrogate(value):
         raise ConnectionFieldError("name", lone_surrogate_message("name"))
+    if new and _ID.fullmatch(value.strip().lower()):
+        raise ConnectionFieldError("name", "name can't be 32 hexadecimal digits, the form of an assistant id")
     return value.strip()
 
 
@@ -253,7 +277,7 @@ def _validate_field(name: str, value: Any) -> Any:
             body = parse_assistant_extra_body(value, "extra_body")
         except ValueError as exc:
             raise ConnectionFieldError(name, str(exc)) from None
-        if len(json.dumps(body)) > EXTRA_BODY_MAX_CHARS:
+        if len(json.dumps(body, ensure_ascii=False, separators=(",", ":"))) > EXTRA_BODY_MAX_CHARS:
             raise ConnectionFieldError(name, f"extra_body must be at most {EXTRA_BODY_MAX_CHARS} characters of JSON")
         return body
     raise ConnectionFieldError(name, f"{name} is not a connection field; the fields are {', '.join(FIELDS)}")
@@ -378,6 +402,55 @@ def connection_path(settings=None) -> Path:
     return Path(_settings(settings).os_studio_db_path).parent / FILE_NAME
 
 
+def choices_path(settings=None) -> Path:
+    """``assistant-choices.json``: each account's pick, beside ``assistant-connection.json``."""
+    return Path(_settings(settings).os_studio_db_path).parent / CHOICES_FILE_NAME
+
+
+def account_file(owner: int, settings=None) -> Path:
+    """The file of ``owner``'s assistants as an earlier build kept them."""
+    return Path(_settings(settings).os_studio_db_path).parent / FOLDER_NAME / f"{int(owner)}.json"
+
+
+def adopt_account_files(first_admin: int, settings=None) -> tuple[bool, list[Path]]:
+    """The first admin's per-account file becomes ``assistant-connection.json`` (unless that exists); every other
+    one is kept, unused, with a warning. Returns whether the first admin's moved, and the files kept unused."""
+    folder = Path(_settings(settings).os_studio_db_path).parent / FOLDER_NAME
+    if not folder.is_dir():
+        return False, []
+    adopted = False
+    target = connection_path(settings)
+    with _store.lock:
+        mine = account_file(first_admin, settings)
+        if mine.is_file() and not target.exists():
+            mine.replace(target)
+            _store.forget(mine)
+            _store.forget(target)
+            adopted = True
+        kept = sorted(path for path in folder.glob("*.json") if path.is_file())
+    for path in kept:
+        logger.warning("The AI assistants in %s are kept but not used: only admins add AI assistants. An admin can "
+                       "add them again in Settings › AI assistant.", path)
+    return adopted, kept
+
+
+def remove_owner(owner: int, settings=None) -> int:
+    """Forget ``owner``'s pick and remove its file from an earlier build (its account was deleted). Returns how many
+    of the two there were."""
+    s = _settings(settings)
+    removed = 0
+    with _store.lock:
+        choices = _read_choices(s)
+        if choices.pop(str(owner), None) is not None:
+            _write_choices(s, choices)
+            removed += 1
+        path = account_file(owner, s)
+        if path.exists():
+            _store.remove(path)
+            removed += 1
+    return removed
+
+
 def is_locked(settings=None) -> bool:
     return bool(_settings(settings).os_assistant_connection_locked)
 
@@ -390,14 +463,13 @@ def _empty_state() -> dict[str, Any]:
 
 
 class _Store:
-    """The saved assistants, read again only when the file changes on disk, and written under one lock.
+    """The saved assistants of each file, read again only when the file changes on disk, and written under one lock.
 
-    The state is ``{"active": id or None, "assistants": [{"id", "name", "saved": {field: value}}]}``."""
+    A state is ``{"active": id or None, "assistants": [{"id", "name", "saved": {field: value}}]}``."""
 
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self._key: tuple[str, int, int] | None = None
-        self._state: dict[str, Any] = _empty_state()
+        self._read: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}   # path -> ((mtime, size), state)
 
     def read(self, path: Path, s) -> dict[str, Any]:
         """The state, a copy the caller may change; no assistants when there is no file or it can't be read."""
@@ -409,11 +481,11 @@ class _Store:
             except OSError as exc:
                 logger.warning("Can't read the AI connection file %s (%s); using .env", path, exc)
                 return _empty_state()
-            key = (str(path), stat.st_mtime_ns, stat.st_size)
-            if key != self._key:
-                self._state = self._parse(path, s)
-                self._key = key
-            return copy.deepcopy(self._state)
+            key = (stat.st_mtime_ns, stat.st_size)
+            cached = self._read.get(str(path))
+            if cached is None or cached[0] != key:
+                cached = self._read[str(path)] = (key, self._parse(path, s))
+            return copy.deepcopy(cached[1])
 
     def write(self, path: Path, state: Mapping[str, Any]) -> None:
         """Write the state, or remove the file when it has no assistant."""
@@ -451,8 +523,7 @@ class _Store:
                     pass
                 raise
             stat = path.stat()
-            self._key = (str(path), stat.st_mtime_ns, stat.st_size)
-            self._state = copied
+            self._read[str(path)] = ((stat.st_mtime_ns, stat.st_size), copied)
 
     def remove(self, path: Path) -> None:
         with self.lock:
@@ -460,14 +531,18 @@ class _Store:
                 path.unlink()
             except FileNotFoundError:
                 pass
-            self._key = None
-            self._state = _empty_state()
+            self._read.pop(str(path), None)
+
+    def forget(self, path: Path) -> None:
+        """Read ``path`` again at its next read."""
+        with self.lock:
+            self._read.pop(str(path), None)
 
     @classmethod
     def _parse(cls, path: Path, s) -> dict[str, Any]:
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:  # RecursionError: nested too deep
+            data = parse_json(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, InvalidJSONError) as exc:
             logger.warning("Ignoring the unreadable AI connection file %s (%s); using .env", path, type(exc).__name__)
             return _empty_state()
         if isinstance(data, dict) and "assistants" in data:
@@ -496,7 +571,7 @@ class _Store:
                 logger.warning("Skipping assistant %d in the AI connection file %s: it has no valid, unique id", index, path)
                 continue
             try:
-                name = validate_name(entry.get("name"))
+                name = validate_name(entry.get("name"), new=False)
             except ConnectionFieldError:
                 name = None
             if name is None or name.casefold() in names or len(assistants) >= MAX_ASSISTANTS:
@@ -519,7 +594,9 @@ class _Store:
                 if isinstance(value, str) and url_origin(value) == value:
                     saved[name] = value
                 else:
-                    logger.warning("Skipping %s in the AI connection file %s: it isn't an origin", name, path)
+                    # As a blank origin: the saved key is sent to no server until it is saved again.
+                    saved[name] = ""
+                    logger.warning("%s in the AI connection file %s isn't an origin: its key is not sent", name, path)
                 continue
             if name == KEY_TLS_CHECKED:
                 if isinstance(value, bool):
@@ -552,21 +629,88 @@ def _check_name(state: Mapping[str, Any], name: str, own_id: str | None = None) 
 
 
 def _read_state(s) -> dict[str, Any]:
+    """The assistants; none while locked."""
     return _empty_state() if is_locked(s) else _store.read(connection_path(s), s)
+
+
+# The accounts' picks: path -> ((mtime, size), {user id: assistant id}).
+_choices_read: dict[str, tuple[tuple[int, int], dict[str, str]]] = {}
+
+
+def _read_choices(s) -> dict[str, str]:
+    """Each account's pick, by user id (a copy); none when there is no file or it can't be read."""
+    path = choices_path(s)
+    with _store.lock:
+        try:
+            stat = path.stat()
+        except OSError:
+            return {}
+        key = (stat.st_mtime_ns, stat.st_size)
+        cached = _choices_read.get(str(path))
+        if cached is None or cached[0] != key:
+            try:
+                data = parse_json(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, InvalidJSONError) as exc:
+                logger.warning("Ignoring the unreadable file %s (%s): every account uses the default AI assistant",
+                               path, type(exc).__name__)
+                data = {}
+            picks = data.get("active") if isinstance(data, dict) else None
+            picks = {owner: chosen for owner, chosen in (picks.items() if isinstance(picks, dict) else ())
+                     if isinstance(owner, str) and owner.isdigit() and isinstance(chosen, str) and _ID.fullmatch(chosen)}
+            cached = _choices_read[str(path)] = (key, picks)
+        return dict(cached[1])
+
+
+def _write_choices(s, choices: Mapping[str, str]) -> None:
+    """Write the picks atomically (owner-only), or remove the file when there is none."""
+    path = choices_path(s)
+    with _store.lock:
+        if not choices:
+            path.unlink(missing_ok=True)
+            _choices_read.pop(str(path), None)
+            return
+        payload = json.dumps({"version": CHOICES_VERSION, "active": dict(choices)}, indent=2)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=".assistant-choices-", suffix=".tmp", dir=path.parent)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(payload + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
+        stat = path.stat()
+        _choices_read[str(path)] = ((stat.st_mtime_ns, stat.st_size), dict(choices))
+
+
+def _active(s, state: Mapping[str, Any]) -> str | None:
+    """The current account's pick while it names a saved assistant, else the server's default."""
+    owner = current_owner()
+    if owner is not None and state["assistants"]:
+        chosen = _read_choices(s).get(str(owner))
+        if chosen is not None and _find(state, chosen) is not None:
+            return chosen
+    return state["active"]
 
 
 # ── The API ──────────────────────────────────────────────────────────────────
 
 
 def effective(settings=None, assistant_id: str | None = None) -> Connection:
-    """The connection in use: ``.env`` with the active assistant's saved fields over it, or ``.env`` alone when none
-    is saved or the connection is locked. With ``assistant_id``, that assistant's (the active one's when it is gone)."""
+    """The connection in use: ``.env`` with the caller's active assistant's saved fields over it, or ``.env`` alone
+    when none is saved or the connection is locked. With ``assistant_id``, that assistant's (the active one's when it
+    is gone)."""
     s = _settings(settings)
     if is_locked(s):
         return _resolve(s, {}, True)
     state = _read_state(s)
     entry = _find(state, assistant_id) if assistant_id else None
-    return _resolve_entry(s, entry or _find(state, state["active"]))
+    return _resolve_entry(s, entry or _find(state, _active(s, state)))
 
 
 def effective_url(settings=None) -> str:
@@ -575,7 +719,13 @@ def effective_url(settings=None) -> str:
 
 
 def active_id(settings=None) -> str | None:
-    """The id of the assistant in use; None with none saved, or while locked."""
+    """The id of the caller's assistant in use; None with none saved, or while locked."""
+    s = _settings(settings)
+    return _active(s, _read_state(s))
+
+
+def default_id(settings=None) -> str | None:
+    """The id of the server's default assistant: the one an account that hasn't picked one uses."""
     return _read_state(_settings(settings))["active"]
 
 
@@ -611,11 +761,12 @@ def list_assistants(settings=None) -> dict[str, Any]:
     s = _settings(settings)
     state = _read_state(s)
     locked = is_locked(s)
+    active = _active(s, state)
     return {
-        "active": state["active"],
+        "active": active,
         "locked": locked,
         "env": _resolve(s, {}, locked).view(),
-        "assistants": [_resolve_entry(s, entry).entry_view(state["active"]) for entry in state["assistants"]],
+        "assistants": [_resolve_entry(s, entry).entry_view(active) for entry in state["assistants"]],
     }
 
 
@@ -631,7 +782,7 @@ def candidate(body: Any, settings=None, assistant_id: str | None = None) -> Conn
             raise ConnectionLockedError()
         return effective(s)
     state = _read_state(s)
-    entry = _find(state, state["active"] if assistant_id is None else assistant_id)
+    entry = _find(state, _active(s, state) if assistant_id is None else assistant_id)
     if entry is None and assistant_id is not None:
         raise AssistantNotFoundError(assistant_id)
     saved = {} if entry is None else entry["saved"]
@@ -640,7 +791,7 @@ def candidate(body: Any, settings=None, assistant_id: str | None = None) -> Conn
 
 
 def create(body: Any, settings=None) -> Connection:
-    """Save a new assistant (``name`` and the fields); the first one becomes the active one. Raises
+    """Save a new assistant (``name`` and the fields); the first one becomes the default. Raises
     ConnectionFieldError, AssistantConflictError or ConnectionLockedError."""
     s = _settings(settings)
     if is_locked(s):
@@ -685,8 +836,9 @@ def update(assistant_id: str, body: Any, settings=None) -> Connection:
 
 
 def delete(assistant_id: str, settings=None) -> None:
-    """Delete an assistant. When it was the active one, the first one left becomes active (none left: ``.env``
-    alone). Raises AssistantNotFoundError or ConnectionLockedError."""
+    """Delete an assistant. When it was the default, the first one left becomes the default (none left: ``.env``
+    alone); an account that had picked it uses the default. Raises AssistantNotFoundError or
+    ConnectionLockedError."""
     s = _settings(settings)
     if is_locked(s):
         raise ConnectionLockedError()
@@ -700,28 +852,38 @@ def delete(assistant_id: str, settings=None) -> None:
         if state["active"] == assistant_id:
             state["active"] = state["assistants"][0]["id"] if state["assistants"] else None
         _store.write(path, state)
+        choices = _read_choices(s)
+        if any(chosen == assistant_id for chosen in choices.values()):
+            _write_choices(s, {owner: chosen for owner, chosen in choices.items() if chosen != assistant_id})
 
 
 def activate(assistant_id: str, settings=None) -> Connection:
-    """Make an assistant the active one. Raises AssistantNotFoundError or ConnectionLockedError."""
+    """Make an assistant the caller's active one. An admin's pick (or one made with no account) is also the server's
+    default. Raises AssistantNotFoundError or ConnectionLockedError."""
     s = _settings(settings)
     if is_locked(s):
         raise ConnectionLockedError()
     path = connection_path(s)
+    owner = current_owner()
     with _store.lock:
         state = _store.read(path, s)
         entry = _find(state, assistant_id)
         if entry is None:
             raise AssistantNotFoundError(assistant_id)
-        if state["active"] != assistant_id:
+        if not serving_a_member() and state["active"] != assistant_id:
             state["active"] = assistant_id
             _store.write(path, state)
+        if owner is not None:
+            choices = _read_choices(s)
+            if choices.get(str(owner)) != assistant_id:
+                choices[str(owner)] = assistant_id
+                _write_choices(s, choices)
     return _resolve_entry(s, entry)
 
 
 def save(body: Any, settings=None) -> Connection:
-    """Save the given fields (and ``name``) over the active assistant's and return the new effective connection.
-    With none saved, it saves the first one, named after its model, else its URL's host. Raises
+    """Save the given fields (and ``name``) over the caller's active assistant's and return the new effective
+    connection. With none saved, it saves the first one, named after its model, else its URL's host. Raises
     ConnectionFieldError (nothing is saved) or ConnectionLockedError."""
     s = _settings(settings)
     if is_locked(s):
@@ -730,7 +892,7 @@ def save(body: Any, settings=None) -> Connection:
     path = connection_path(s)
     with _store.lock:
         state = _store.read(path, s)
-        entry = _find(state, state["active"])
+        entry = _find(state, _active(s, state))
         if entry is None:
             entry = {"id": uuid.uuid4().hex, "name": name or "", "saved": {}}
             _apply(s, entry["saved"], changes)
@@ -747,15 +909,15 @@ def save(body: Any, settings=None) -> Connection:
 
 
 def forget(settings=None) -> Connection:
-    """Delete the active assistant (the first one left becomes active; none left: every field follows ``.env``
-    again) and return the new effective connection. Raises ConnectionLockedError."""
+    """Delete the caller's active assistant (as ``delete``; none left: every field follows ``.env`` again) and
+    return the new effective connection. Raises ConnectionLockedError."""
     s = _settings(settings)
     if is_locked(s):
         raise ConnectionLockedError()
     path = connection_path(s)
     with _store.lock:
         state = _store.read(path, s)
-        entry = _find(state, state["active"])
+        entry = _find(state, _active(s, state))
         if entry is None:
             _store.remove(path)
         else:

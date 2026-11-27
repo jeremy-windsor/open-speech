@@ -190,7 +190,7 @@ export function stoppedStatus(reason = 'Stopped') {
 }
 
 function lowerFirst(text) {
-  // "Another player started" -> "another player started"; an acronym ("API key changed") stays as written.
+  // "Another player started" -> "another player started"; an acronym ("API token") stays as written.
   return /^[A-Z][a-z]/.test(text) ? text[0].toLowerCase() + text.slice(1) : text;
 }
 

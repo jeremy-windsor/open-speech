@@ -219,11 +219,11 @@ export function noMatchCopy(query) {
   return `No titles match “${String(query || '').trim()}”.`;
 }
 
-/** What the Reader's own auth states say under "API key needed": the shell's connection banner carries the
+/** What the Reader's own auth states say under "Signed out": the shell's connection banner carries the
  *  refusal itself (and a lockout's countdown), so this never repeats it. */
 export const AUTH_TEXT = Object.freeze({
-  library: 'Your library shows here once the server accepts the key.',
-  document: 'This document opens once the server accepts the key.',
+  library: 'Your library shows here once you sign in.',
+  document: 'This document opens once you sign in.',
 });
 
 /** What the library's error state says for each cause (RL-02). */
@@ -246,7 +246,7 @@ export function libraryErrorCopy(error) {
   const e = error || {};
   const message = String(e.message || '').trim();
   if (e.kind === 'auth' || e.kind === 'locked' || e.status === 401) {
-    return { title: 'API key needed', text: AUTH_TEXT.library, detail: '', action: 'open-settings' };
+    return { title: 'Signed out', text: AUTH_TEXT.library, detail: '', action: 'open-settings' };
   }
   const copy = (text, detail = '') => ({ title: 'Reader unavailable', text, detail, action: 'retry' });
   if (e.status === 404) return copy(LIBRARY_ERROR_TEXT.notFound);   // FastAPI's "Not Found" adds nothing

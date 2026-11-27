@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 from scipy.io import wavfile
 
 from src.composer import MultiTrackComposer
 from src.config import settings
+from src.voice_library import VoiceLibraryManager
 
 
 def _sine(freq=440.0, sr=24000, sec=0.1, amp=0.25):
@@ -15,15 +18,17 @@ def _sine(freq=440.0, sr=24000, sec=0.1, amp=0.25):
 
 def _render_mix(tmp_path, monkeypatch, sources, sample_rate=24000):
     """Render each (samples, track fields) pair as a WAV track and return the mixed output."""
-    monkeypatch.setattr(settings, "os_voice_library_path", str(tmp_path))
     monkeypatch.setattr(settings, "os_composer_dir", str(tmp_path / "renders"))
-    composer = MultiTrackComposer()
+    library = VoiceLibraryManager(tmp_path / "voices", max_seconds=0)
+    composer = MultiTrackComposer(voice_library=library)
     monkeypatch.setattr(composer, "_save_composition", lambda **_kwargs: None)
     tracks = []
+    folder = tmp_path / "voices" / "users" / "0"   # the test admin's recordings
+    folder.mkdir(parents=True)
     for n, (samples, fields) in enumerate(sources):
-        path = tmp_path / f"track_{n}.wav"
-        wavfile.write(path, sample_rate, samples)
-        tracks.append({"source_path": str(path), **fields})
+        wavfile.write(folder / f"track_{n}.audio.wav", sample_rate, samples)   # float samples: no library.save
+        (folder / f"track_{n}.meta.json").write_text(json.dumps({"name": f"track_{n}", "content_type": "audio/wav"}))
+        tracks.append({"source": {"kind": "recording", "id": f"track_{n}"}, **fields})
     result = composer.render(tracks=tracks, sample_rate=sample_rate)
     rate, mixed = wavfile.read(composer._resolve_repo_path(result["output_path"]))
     assert rate == sample_rate
@@ -116,29 +121,3 @@ def test_load_wav_preserves_pcm_amplitude_when_downmixing(tmp_path, dtype, chann
     assert sample_rate == 24000
     assert audio.dtype == np.float32
     np.testing.assert_allclose(audio, expected, atol=2e-5)
-
-
-@pytest.mark.parametrize("setting", [
-    "os_voice_library_path", "os_conversations_dir", "os_composer_dir",
-])
-def test_composer_accepts_audio_in_configured_storage(tmp_path, monkeypatch, setting):
-    root = tmp_path / "custom-storage"
-    root.mkdir()
-    source = root / "source.wav"
-    wavfile.write(source, 24000, np.zeros(20, dtype=np.int16))
-    monkeypatch.setattr(settings, setting, str(root))
-
-    assert MultiTrackComposer()._validate_source_path(str(source)) == source.resolve()
-
-
-def test_composer_rejects_symlink_escaping_configured_storage(tmp_path, monkeypatch, create_symlink):
-    root = tmp_path / "custom-storage"
-    root.mkdir()
-    outside = tmp_path / "outside.wav"
-    wavfile.write(outside, 24000, np.zeros(20, dtype=np.int16))
-    source = root / "source.wav"
-    create_symlink(source, outside)
-    monkeypatch.setattr(settings, "os_voice_library_path", str(root))
-
-    with pytest.raises(PermissionError, match="outside allowed roots"):
-        MultiTrackComposer()._validate_source_path(str(source))

@@ -147,10 +147,10 @@ describe('Live: start', () => {
     }
   });
 
-  it('[LR-06] the model is made ready first, then the socket opens with a fresh ticket; a cancelled switch stops and closes the context', async () => {
+  it('[LR-06] the model is made ready first, then the socket opens with the session cookie (no ticket); a cancelled switch stops and closes the context', async () => {
     const ready = deferred();
     const seen = [];
-    const { engine } = await setup({ key: 'secret-key', ensureReady: (model, opts) => { seen.push([model, opts.kind]); return ready.promise; } });
+    const { engine } = await setup({ ensureReady: (model, opts) => { seen.push([model, opts.kind]); return ready.promise; } });
     engine.start();
     await settle(env);
     assert.deepEqual(seen, [['kokoro', 'tts']]);
@@ -161,13 +161,12 @@ describe('Live: start', () => {
     const url = new URL(env.sockets[0].url);
     assert.equal(url.pathname, '/v1/audio/speech/stream');
     assert.equal(url.protocol, 'ws:');
-    assert.equal(url.searchParams.get('ticket'), 't1');
-    assert.equal(url.searchParams.has('api_key'), false, 'the key never goes in the URL');
-    assert.ok(!env.sockets[0].url.includes('secret-key'));
+    assert.equal(url.searchParams.has('ticket'), false, 'the cookie goes with the handshake');
+    assert.equal(url.searchParams.has('api_key'), false);
     engine.stop();
     await settle(env);
 
-    // A second session gets its own ticket.
+    // A second session opens its own socket.
     const again = deferred();
     const second = (await load('views/speak/live-session.js')).createLiveEngine({
       editor: env.editor, getVoiceConfig: () => voiceConfig(), ensureReady: () => again.promise,
@@ -175,7 +174,7 @@ describe('Live: start', () => {
     second.start();
     again.resolve(true);
     await settle(env);
-    assert.equal(new URL(env.sockets[1].url).searchParams.get('ticket'), 't2');
+    assert.equal(env.sockets.length, 2);
     second.stop();
     await settle(env);
 
@@ -862,7 +861,7 @@ describe('Live: errors and closes', () => {
   it('[LR-18] close codes 4004, 4001, 1008 and 1013 get plain copy; a drop reads Disconnected', async () => {
     const cases = [
       [4004, 'Live TTS is disabled', 'Error', 'Live speech is turned off on this server (TTS_ENABLED or TTS_LIVE_ENABLED).', ''],
-      [4001, 'Invalid or missing API key', 'Error', 'This server needs an API key. Enter it in Settings › Connection.', 'open-settings'],
+      [4001, 'Sign in to continue', 'Error', 'Sign in to continue.', ''],
       [1008, 'Origin not allowed', 'Error', "This page's address isn't allowed to connect. Open Open Speech from its own address, or set OS_WS_ALLOWED_ORIGINS.", ''],
       [1013, 'Live Reader busy', 'Busy', 'Another Live session is running. Stop it first or try again shortly.', 'retry'],
       [1006, '', 'Disconnected', 'The connection to the server dropped.', 'retry'],
@@ -884,13 +883,6 @@ describe('Live: errors and closes', () => {
       assert.equal(FakeAudioContext.instances[0].state, 'closed');
       env.restore();
     }
-    // With a key set, a 4001 means the ticket or key was refused.
-    const { engine } = await setup({ key: 'k' });
-    engine.start();
-    await settle(env);
-    server(env.sockets[0]).close(4001, 'Invalid or missing API key');
-    await settle(env);
-    assert.equal(engine.getState().error.message, 'The server refused the API key or ticket. Check Settings › Connection.');
   });
 
   it(`[LR-18] a socket the server refused before it opened (an HTTP 403 reaches the page as 1006 without open) "didn't open": an error with Start again, never "dropped"`, async () => {
@@ -922,22 +914,6 @@ describe('Live: errors and closes', () => {
     assert.equal(state.error.message, 'The connection to the server dropped.');
   });
 
-  it(`[LR-06] a refused ticket request shows the server's message, and Details read the message and its code, never the JSON envelope`, async () => {
-    const { engine } = await setup({
-      key: 'k',
-      routes: { 'POST /api/auth/ws-ticket': () => json(503, { error: { message: 'Live is warming up', code: 'live_unavailable' } }) },
-    });
-    engine.start();
-    await settle(env);
-    const state = engine.getState();
-    assert.equal(env.sockets.length, 0, 'no socket without a ticket');
-    assert.equal(state.phase, 'error');
-    assert.equal(state.error.title, 'Live stopped');
-    assert.equal(state.error.message, 'Live is warming up');
-    assert.equal(state.error.detail, 'Live is warming up (live_unavailable)');
-    assert.equal(state.error.action, 'retry');
-  });
-
   it('[LR-18] an admission session_busy keeps Busy and the server reason through the 1013 close', async () => {
     const { engine } = await setup();
     engine.start();
@@ -957,9 +933,9 @@ describe('Live: errors and closes', () => {
     assert.match(state.error.detail, /Another Live session is active/);
   });
 
-  it('[LR-18] a Start refused right after Live\'s own stop (the server still shutting it down) is retried with a fresh ticket; a server that stays busy says so', async () => {
-    const { engine, live } = await setup({ key: 'k', text: 'Hi.', caret: 0 });
-    await connect(engine);                         // ticket t1
+  it('[LR-18] a Start refused right after Live\'s own stop (the server still shutting it down) is retried; a server that stays busy says so', async () => {
+    const { engine, live } = await setup({ text: 'Hi.', caret: 0 });
+    await connect(engine);
     engine.stop('Text changed');
     await settle(env);
     const refuse = (ws, reason) => {
@@ -971,7 +947,7 @@ describe('Live: errors and closes', () => {
     // Start again at once: the server has not let go of the last session yet.
     env.withGesture(() => engine.start());
     await settle(env);
-    refuse(env.sockets.at(-1), 'active');          // ticket t2
+    refuse(env.sockets.at(-1), 'active');
     await settle(env);
     assert.equal(engine.getState().status, 'Connecting…', 'no Busy banner');
     assert.equal(engine.getState().error, null);
@@ -979,7 +955,7 @@ describe('Live: errors and closes', () => {
     await settle(env, live.ADMISSION_RETRY_MS[0]);
     assert.equal(env.sockets.length, 3);
     const ws = env.sockets.at(-1);
-    assert.equal(new URL(ws.url).searchParams.get('ticket'), 't3', 'each attempt gets a fresh ticket');
+    assert.equal(new URL(ws.url).searchParams.has('ticket'), false, 'each attempt opens a socket of its own');
     const srv = server(ws);
     srv.open();
     srv.created();

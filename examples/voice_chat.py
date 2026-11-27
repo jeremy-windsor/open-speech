@@ -60,7 +60,7 @@ HEADPHONES_TIP = (
 )
 # A refused socket opens, then the server closes it at once with one of these codes and the reason.
 _REFUSALS = {
-    4001: "Pass the server's key with --api-key, or set OS_API_KEY in this shell.",
+    4001: "Pass an API token (Settings › Account › API tokens) with --token, or set OPEN_SPEECH_TOKEN in this shell.",
     1008: "The server allows this client's Origin only once it is listed in OS_WS_ALLOWED_ORIGINS.",
     4004: "The realtime API is turned off on the server (OS_REALTIME_ENABLED=false).",
 }
@@ -79,7 +79,7 @@ def _load_sounddevice():
     return sd
 
 
-# ── The connection: URL, TLS and the API key, as in examples/listen.py ────────
+# ── The connection: URL, TLS and the API token, as in examples/listen.py ──────
 
 
 def websocket_url(url: str, model: str | None = None) -> str:
@@ -103,9 +103,9 @@ def tls_context(url: str, insecure: bool) -> ssl.SSLContext | None:
     return None
 
 
-def auth_headers(api_key: str | None) -> dict[str, str]:
-    """The OS_API_KEY, when the server has one, as a bearer header on the handshake."""
-    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+def auth_headers(token: str | None) -> dict[str, str]:
+    """The API token as a bearer header on the handshake."""
+    return {"Authorization": f"Bearer {token}"} if token else {}
 
 
 # ── The events this client sends ──────────────────────────────────────────────
@@ -352,7 +352,7 @@ async def chat(args: argparse.Namespace) -> None:
 
     if args.interrupt:
         terminal.line("note", HEADPHONES_TIP)
-    async with connect(url, additional_headers=auth_headers(args.api_key) or None,
+    async with connect(url, additional_headers=auth_headers(args.token) or None,
                        ssl=tls_context(url, args.insecure)) as ws:
         terminal.line("connect", url)
         await ws.send(json.dumps(session_update(voice=args.voice, preset=args.preset, interrupt=args.interrupt)))
@@ -402,8 +402,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--model", help="Voice model, sent as ?model= (default: the server's TTS_MODEL)")
     parser.add_argument("--no-interrupt", dest="interrupt", action="store_false",
                         help="Don't stop a reply when the microphone hears speech: for speakers without headphones")
-    parser.add_argument("--api-key", default=os.environ.get("OS_API_KEY"),
-                        help="Bearer API key (default: the OS_API_KEY variable of this shell)")
+    parser.add_argument("--token", default=os.environ.get("OPEN_SPEECH_TOKEN"),
+                        help="An API token from Settings › Account (default: OPEN_SPEECH_TOKEN of this shell)")
     parser.add_argument("--insecure", action="store_true",
                         help="Accept a self-signed certificate on wss:// (local testing)")
     parser.add_argument("--device", type=_device, help="Microphone: a number from --list-devices, or a name")

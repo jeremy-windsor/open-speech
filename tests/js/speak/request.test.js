@@ -104,6 +104,9 @@ describe('views/speak/request (pure)', () => {
     assert.deepEqual(state.reverb, { on: true, room: 'medium' });
     assert.deepEqual(state.pitch, { on: true, semitones: -3 });
     assert.deepEqual(effectsPayload(effectsState(effectsPayload(fx))), effectsPayload(fx), 'round trip');
+    // Types as the server reads them: case and padding don't matter.
+    assert.deepEqual(effectsState([{ type: ' PITCH ', semitones: 3 }, 'Normalize']).pitch, { on: true, semitones: 3 });
+    assert.equal(effectsState(['Normalize']).normalize, true);
   });
 
   it("a model's own options (capabilities.options) are sent with their values held to range; a model without them sends none", () => {

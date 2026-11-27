@@ -1,15 +1,17 @@
 /**
  * The shell: wires the navs, sheets, status chip, connection banner, mini-player, chrome metrics, tooltips
  * and global shortcuts, and runs the boot sequence:
- *   1. prefs.load(), theme.init(), auth.init()
+ *   1. prefs.load(), theme.init(), auth.init() (which removes an older version's stored key)
  *   2. init(): the shell
- *   3. status.start(), NOT awaited: /health and /api/models fill the store in the background
+ *   3. auth.loadAccount() and status.start(), NOT awaited: /api/auth/me, /health and /api/models fill the store in
+ *      the background (the sign-in screen shows when nobody is signed in)
  *   4. router.start(): the first view mounts without waiting for the server (REV-32)
  *   5. on idle, prefetch the Speak and Reader views (and Home, where a tap on the brand goes)
  * A failure in steps 1–4 shows the boot error banner, never a blank page (GS-17).
  *
  * Screenshot hook: a route's ?shot=<state> also drives these shell states, after the view shows:
- *   app-more, app-status, app-shortcuts, app-voice-picker, app-miniplayer, app-toasts.
+ *   app-more, app-status, app-shortcuts, app-voice-picker, app-miniplayer, app-toasts. The router drops ?shot=
+ *   outside a browser under automation (router.shotsAllowed()).
  * @module shell/index
  */
 import * as prefs from '../core/prefs.js';
@@ -31,6 +33,7 @@ import { initMoreSheet, openMore } from './more-sheet.js';
 import { openShortcuts } from './shortcuts-sheet.js';
 import { initStatusChip, openStatusSheet } from './status-chip.js';
 import { initBanners, showBootError } from './banners.js';
+import { initSignIn } from './signin.js';
 import { initMiniplayer, refresh as refreshMiniplayer } from './miniplayer.js';
 import { initChrome, refresh as refreshChrome } from './chrome.js';
 
@@ -108,6 +111,7 @@ export function init({ registry } = {}) {
     initMoreSheet({ openShortcuts }),
     initStatusChip(),
     initBanners(),
+    initSignIn(),
     initMiniplayer({ isImmersive: viewHost.isImmersive, onChange: refreshChrome }),
     initChrome(),
     initTooltips(document),
@@ -115,7 +119,7 @@ export function init({ registry } = {}) {
   for (const part of parts) st.offs.push(() => part.destroy());
   st.offs.push(viewHost.onImmersive(() => { refreshMiniplayer(); refreshChrome(); }));
   st.offs.push(...registerShortcuts());
-  // A new API key: re-run the status polling and reload the current view's data (AU-09).
+  // A sign-in: re-run the status polling and reload the current view's data (AU-09).
   st.offs.push(onEvent('auth:changed', () => {
     status.start();
     viewHost.reloadCurrent('auth');
@@ -152,6 +156,7 @@ export async function boot({ registry, startRouter = router.start } = {}) {
     return fail(error);
   }
   try {
+    auth.loadAccount().catch(() => {});
     status.start();   // not awaited: the first view never waits for /health or /api/models
   } catch (error) {
     return fail(error);

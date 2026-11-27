@@ -365,7 +365,7 @@ export function mountLive(slot, {
       stopFromUi();
       paint(current());
     });
-    // The banner's only action (a retry is the Start button above it): Settings › Connection.
+    // The banner's only action (a retry is the Start button above it): Settings.
     listen(els.errorAction, 'click', () => {
       const { error } = engine.getState();
       if (!error || error.action !== 'open-settings') return;

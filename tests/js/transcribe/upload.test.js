@@ -170,12 +170,12 @@ describe('transcribe view: language, words to expect and translation', () => {
       'POST /v1/audio/translations': () => json(200, verbose()),
     } });
     t.env.change(t.$('tr-language'), 'es');
-    t.$('tr-prompt').value = ' Strata, Hermes ';   // typed, no change event yet: a file dropped now still sends them
+    t.$('tr-prompt').value = ' Kokoro, Parakeet ';   // typed, no change event yet: a file dropped now still sends them
     chooseFile(t, audioFile());
     await settle(t.env);
     await settle(t.env);
     const body = transcribeCalls()[0].body;
-    assert.deepEqual([body.get('language'), body.get('prompt')], ['es', 'Strata, Hermes']);
+    assert.deepEqual([body.get('language'), body.get('prompt')], ['es', 'Kokoro, Parakeet']);
     t.env.change(t.$('tr-translate'), true);
     chooseFile(t, audioFile('second.mp3'));
     await settle(t.env);
@@ -183,7 +183,7 @@ describe('transcribe view: language, words to expect and translation', () => {
     const translated = t.env.fetch.calls.find((c) => c.method === 'POST' && c.path === '/v1/audio/translations');
     assert.ok(translated, 'translated');
     assert.equal(translated.body.get('language'), null, 'a translation takes no language');
-    assert.equal(translated.body.get('prompt'), 'Strata, Hermes');
+    assert.equal(translated.body.get('prompt'), 'Kokoro, Parakeet');
   });
 
   it('Translate to English is off for a model that cannot translate, and says why', async () => {

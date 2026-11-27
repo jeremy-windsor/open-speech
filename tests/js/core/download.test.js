@@ -41,16 +41,7 @@ describe('core/download', () => {
     assert.deepEqual(env.revokedUrls, [clicks[0].href]);
   });
 
-  it('[AU-14] with a key a server file is fetched with the key into a Blob', async () => {
-    const d = await setup({ key: 'k1', routes: { 'GET /api/conversations/:id/audio': () => bytes(200, [1, 2], 'audio/wav') } });
-    const clicks = captureClicks();
-    await d.downloadFromApi('/api/conversations/c1/audio?format=wav', 'conversation.wav');
-    assert.equal(env.fetch.calls[0].headers.authorization, 'Bearer k1');
-    assert.equal(env.fetch.calls[0].search, '?format=wav');
-    assert.match(clicks[0].href, /^blob:/);
-  });
-
-  it('[AU-14] without a key it is a plain link and nothing is fetched', async () => {
+  it('[AU-14] a server file is a plain link (the session cookie goes with it) and nothing is fetched', async () => {
     const d = await setup();
     const clicks = captureClicks();
     await d.downloadFromApi('/api/conversations/c1/audio', 'conversation.wav');

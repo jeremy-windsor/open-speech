@@ -15,10 +15,43 @@ const JOB_ANNOUNCE_DONE_MS = 2000;
 let running = false;
 let healthTimer = null;
 let modelsTimer = null;
+let lockTimer = null;
 let failures = 0;
 let inflight = null;
 let unbind = [];
 let jobs = new Map();   // key -> {key, label, startedAt, count}
+let firstRelease = null;   // the version, revision and web release /health first reported to this page
+
+/**
+ * The release this page's scripts came from: the version in its /static/v/<version>/js/main.js URL, or '' for
+ * scripts loaded without one.
+ */
+export function pageRelease() {
+  if (typeof document === 'undefined') return '';
+  for (const script of document.querySelectorAll('script[src]')) {
+    const m = /^\/static\/v\/([^/]+)\/js\/main\.js$/.exec(script.getAttribute('src') || '');
+    if (m) return m[1];
+  }
+  return '';
+}
+
+/** The server now runs a release this page didn't load from: the banner offers Reload (app.connection.updated). */
+export function markUpdated() {
+  if (!app.get().connection.updated) setConnection({ updated: true });
+}
+
+/**
+ * Whether /health names another release than this page's: its version, revision or web release changed since the
+ * first answer, or its web release (`assets`, the version in the scripts' URLs) differs from the page's own.
+ */
+function releaseChanged(data) {
+  const assets = String(data?.assets || '');
+  const seen = `${data?.version || ''}|${data?.revision || ''}|${assets}`;
+  if (firstRelease === null) firstRelease = seen;
+  if (seen !== firstRelease) return true;
+  const page = pageRelease();
+  return !!page && !!assets && assets !== page;
+}
 
 function setConnection(patch) {
   app.set({ connection: { ...app.get().connection, ...patch } });
@@ -51,6 +84,20 @@ function scheduleModels() {
     await refreshModels({ silent: true }).catch(() => {});
     scheduleModels();
   }, MODELS_EVERY_MS);
+}
+
+/**
+ * A lockout with a known end: when its countdown reaches 0, one request that needs the key (the model list)
+ * checks again, so "Locked out" clears as soon as the server accepts requests (api.request marks the state online).
+ */
+function scheduleLockCheck(retryAt) {
+  clearTimeout(lockTimer);
+  lockTimer = null;
+  if (!running || !retryAt) return;
+  lockTimer = setTimeout(() => {
+    lockTimer = null;
+    refreshModels({ silent: true }).catch(() => {});
+  }, Math.max(0, retryAt - Date.now()));
 }
 
 function checkNow() {
@@ -87,6 +134,7 @@ export function start() {
   unbind = [
     () => window.removeEventListener('online', onOnline),
     () => document.removeEventListener('visibilitychange', onVisibility),
+    app.select((s) => (s.connection.state === 'locked' ? Number(s.connection.retryAt) || 0 : 0), scheduleLockCheck, { immediate: true }),
   ];
   refreshHealth().catch(() => {});
   refreshModels({ silent: true }).catch(() => {}).finally(scheduleModels);
@@ -97,17 +145,20 @@ export function stop() {
   running = false;
   clearTimeout(healthTimer);
   clearTimeout(modelsTimer);
+  clearTimeout(lockTimer);
   healthTimer = null;
   modelsTimer = null;
+  lockTimer = null;
   for (const off of unbind) off();
   unbind = [];
 }
 
 /**
  * One immediate GET /health (deduplicated while in flight). Updates app.connection: version, revision,
- * modelsLoaded, checkedAt and the state ('offline' on failure, with the retry delay). While polling runs, the
- * next poll is re-armed from this result however the check was made (the timer, a request that failed with a
- * network error, the banner's Retry now, 'online'), so the banner's "Retrying in N s" is the real schedule.
+ * modelsLoaded, checkedAt, updated (the server runs another release than this page's) and the state ('offline' on
+ * failure, with the retry delay). While polling runs, the next poll is re-armed from this result however the check
+ * was made (the timer, a request that failed with a network error, the banner's Retry now, 'online'), so the
+ * banner's "Retrying in N s" is the real schedule.
  * @returns {Promise<object|null>} the health payload, or null when unreachable
  */
 export function refreshHealth() {
@@ -116,6 +167,7 @@ export function refreshHealth() {
     try {
       const data = await get('/health', { timeoutMs: 5000, accept: 'json' });
       failures = 0;
+      if (releaseChanged(data)) markUpdated();
       const current = app.get().connection;
       const state = current.state === 'offline' || current.state === 'connecting' ? 'online' : current.state;
       setConnection({
@@ -203,10 +255,26 @@ export function beginJob(key, label, { detail = '' } = {}) {
 
 /**
  * Mirror a microphone capture into app.recording (the chip's top row).
- * @param {{owner: 'transcribe'|'voices', startedAt?: number}|null} rec
+ * @param {{owner: 'transcribe'|'voices'|'talk', startedAt?: number}|null} rec
  */
 export function setRecording(rec) {
   app.set({ recording: rec ? { owner: rec.owner, startedAt: rec.startedAt || Date.now() } : null });
+}
+
+/**
+ * The capture stays open but its owner isn't sending what it hears (Talk while it answers or is paused): the chip
+ * says "Mic paused" with no timer, and once sending resumes the timer goes on from where it stopped. A call from
+ * another owner than the one recording changes nothing.
+ * @param {'transcribe'|'voices'|'talk'} owner
+ * @param {boolean} paused
+ */
+export function setRecordingPaused(owner, paused) {
+  const rec = app.get().recording;
+  if (!rec || rec.owner !== owner || !!rec.paused === !!paused) return;
+  const now = Date.now();
+  app.set({ recording: paused
+    ? { owner: rec.owner, startedAt: rec.startedAt, paused: true, pausedAt: now }
+    : { owner: rec.owner, startedAt: rec.startedAt + Math.max(0, now - (rec.pausedAt || now)) } });
 }
 
 function chipName(model) {
@@ -228,7 +296,7 @@ function spokenModel(model) {
  * PURE: the status chip for an app state (the first matching row wins). Labels and accessible
  * names never contain a ticking counter: elapsed time comes from `elapsedFrom` and is rendered aria-hidden.
  * @param {object} state app.get()
- * @returns {{tone: 'rec'|'error'|'warn'|'busy'|'ok'|'idle', label: string, elapsedFrom: number,
+ * @returns {{tone: 'rec'|'paused'|'error'|'warn'|'busy'|'ok'|'idle', label: string, elapsedFrom: number,
  *   detail: string, ariaLabel: string, row: string}}
  */
 export function chipModel(state) {
@@ -249,11 +317,12 @@ export function chipModel(state) {
     return { row, tone, label, elapsedFrom, detail, ariaLabel: `${lead}${sentence}` };
   };
 
+  if (s.recording && s.recording.paused) return make('mic-paused', 'paused', 'Mic paused', 'mic paused');
   if (s.recording) {
     return make('recording', 'rec', 'Recording', 'recording', '', s.recording.startedAt || 0);
   }
   if (conn.state === 'offline') return make('offline', 'error', 'Offline', 'offline', conn.error || "Can't reach the server.");
-  if (conn.state === 'unauthorized') return make('unauthorized', 'warn', 'API key needed', 'API key needed', conn.error || '');
+  if (conn.state === 'unauthorized') return make('unauthorized', 'warn', 'Signed out', 'Signed out', conn.error || '');
   if (conn.state === 'locked') return make('locked', 'error', 'Locked out', 'locked out', conn.error || '');
   if (jobsList.length) {
     const job = jobsList[0];
@@ -283,4 +352,5 @@ export function __resetForTests() {
   failures = 0;
   inflight = null;
   jobs = new Map();
+  firstRelease = null;
 }

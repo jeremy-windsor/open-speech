@@ -59,7 +59,7 @@ def test_transcribe_diarize_disabled_returns_400():
         r = c.post(
             "/v1/audio/transcriptions?diarize=true",
             files={"file": ("a.wav", _wav_bytes(), "audio/wav")},
-            data={"model": "x"},
+            data={"model": "Systran/faster-whisper-tiny"},
         )
         assert r.status_code == 400
 
@@ -75,7 +75,7 @@ def test_transcribe_diarize_form_field_disabled_returns_400():
         r = c.post(
             "/v1/audio/transcriptions",
             files={"file": ("a.wav", _wav_bytes(), "audio/wav")},
-            data={"model": "x", "diarize": "true"},
+            data={"model": "Systran/faster-whisper-tiny", "diarize": "true"},
         )
         assert r.status_code == 400
 
@@ -92,7 +92,7 @@ def test_transcribe_diarize_import_error_returns_400():
         r = c.post(
             "/v1/audio/transcriptions?diarize=true",
             files={"file": ("a.wav", _wav_bytes(), "audio/wav")},
-            data={"model": "x"},
+            data={"model": "Systran/faster-whisper-tiny"},
         )
         assert r.status_code == 400
 
@@ -111,7 +111,7 @@ def test_transcribe_diarize_success_shape():
         r = c.post(
             "/v1/audio/transcriptions?diarize=true",
             files={"file": ("a.wav", _wav_bytes(), "audio/wav")},
-            data={"model": "x"},
+            data={"model": "Systran/faster-whisper-tiny"},
         )
         assert r.status_code == 200
         data = r.json()
@@ -150,7 +150,7 @@ def test_transcribe_still_works_without_diarize():
     fake_router.transcribe.return_value = {"text": "ok"}
     with patch.object(main_module, "backend_router", fake_router):
         c = TestClient(app)
-        r = c.post("/v1/audio/transcriptions", files={"file": ("a.wav", _wav_bytes(), "audio/wav")}, data={"model": "x"})
+        r = c.post("/v1/audio/transcriptions", files={"file": ("a.wav", _wav_bytes(), "audio/wav")}, data={"model": "Systran/faster-whisper-tiny"})
         assert r.status_code == 200
 
 

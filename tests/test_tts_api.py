@@ -46,6 +46,36 @@ def tts_client():
         yield TestClient(app), mock_router
 
 
+class TestSpeechErrors:
+    def test_an_error_echoing_half_an_emoji_keeps_its_status(self):
+        # A refusal that quotes the request (an unknown model or voice) can hold a lone UTF-16 surrogate, which the
+        # JSON response can't encode as UTF-8: it keeps its own status.
+        from fastapi import FastAPI, HTTPException
+
+        app_ = FastAPI()
+        main_module._register_exception_handlers(app_)
+
+        @app_.get("/refuse")
+        def refuse():
+            raise HTTPException(status_code=400, detail={"message": "Unknown voice '\ud83d'", "code": "bad_voice"})
+
+        resp = TestClient(app_).get("/refuse")
+        assert resp.status_code == 400
+        assert resp.json()["error"] == {"message": "Unknown voice '\ufffd'", "code": "bad_voice"}
+
+    def test_a_synthesis_failure_names_no_server_path(self, tts_client):
+        client, mock = tts_client
+        mock.synthesize.side_effect = RuntimeError(
+            "[Errno 2] No such file or directory: '/home/openspeech/.cache/huggingface/hub/kokoro/model.onnx'"
+        )
+        resp = client.post("/v1/audio/speech", json={
+            "model": "kokoro", "input": "Hello", "voice": "af_heart", "response_format": "wav",
+        })
+        assert resp.status_code == 500
+        message = resp.json()["error"]["message"]
+        assert "model.onnx" in message and "/home/openspeech" not in message
+
+
 class TestSpeechEndpoint:
     def test_basic_synthesis(self, tts_client):
         client, mock = tts_client

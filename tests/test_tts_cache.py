@@ -250,7 +250,7 @@ def test_write_under_the_cap_does_not_rescan_the_directory(tmp_path, monkeypatch
 
 
 def test_shared_cache_is_one_instance_per_directory(tmp_path):
-    # HTTP speech and Wyoming share cache entries, so they share one instance and its lock.
+    # One instance per directory, so every user of a directory shares its lock.
     from src.cache.tts_cache import get_shared_tts_cache
 
     shared = get_shared_tts_cache(str(tmp_path / "a"), 10, True)
@@ -287,3 +287,40 @@ async def test_tts_cache_cleanup_loop_survives_a_failed_pass(monkeypatch):
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+def test_a_request_that_produced_no_audio_is_not_cached(monkeypatch, tmp_path):
+    from unittest.mock import MagicMock
+
+    import numpy as np
+    from fastapi.testclient import TestClient
+
+    from src import main as main_module
+    from src.cache.tts_cache import TTSCache
+    from src.main import app
+
+    router = MagicMock()
+    router.loaded_models.return_value = []
+    router.synthesize.side_effect = lambda **kwargs: iter([np.zeros(0, dtype=np.float32)])
+    cache = TTSCache(cache_dir=str(tmp_path), max_size_mb=10, enabled=True)
+    monkeypatch.setattr(main_module, "tts_router", router)
+    monkeypatch.setattr(main_module, "tts_cache", cache)
+    monkeypatch.setattr(main_module.settings, "tts_cache_enabled", True)
+    body = {"model": "kokoro", "input": "...", "voice": "af_heart", "response_format": "wav"}
+    client = TestClient(app)
+
+    first = client.post("/v1/audio/speech", json=body)
+    router.synthesize.side_effect = lambda **kwargs: iter([np.full(2400, 0.2, dtype=np.float32)])
+    second = client.post("/v1/audio/speech", json=body)
+
+    assert first.status_code == 200 and second.status_code == 200
+    assert second.headers.get("X-Cache") != "HIT"
+    assert len(second.content) > len(first.content)
+
+
+def test_a_new_cache_revision_keys_every_request_anew(monkeypatch):
+    from src.cache import tts_cache
+
+    before = TTSCache.make_key("hi", "af_heart", 1.0, "mp3", "kokoro")
+    monkeypatch.setattr(tts_cache, "CACHE_REVISION", tts_cache.CACHE_REVISION + 1)
+    assert TTSCache.make_key("hi", "af_heart", 1.0, "mp3", "kokoro") != before

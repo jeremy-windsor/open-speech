@@ -221,11 +221,10 @@ describe('components/voice-picker', () => {
     assert.equal(await result, null);
   });
 
-  it('closing the picker (Use, Esc) stops its preview, which has no other control, and revokes a recording preview only after the element let go', async () => {
+  it('closing the picker (Use, Esc) stops its preview, which has no other control, and a recording preview plays from its own URL', async () => {
     // The preview used to play on with no mini-player after the sheet closed, and a recording
     // preview's object URL was revoked while the element still read it.
-    const ctx = await setup({ seed: { 'open-speech-api-key': 'k1' }, routes: { 'GET /api/voices/library/:name/audio': () => bytes(200, [1, 2, 3], 'audio/wav') } });
-    (await load('core/auth.js')).init();
+    const ctx = await setup({ routes: { 'GET /api/voices/library/:name/audio': () => bytes(200, [1, 2, 3], 'audio/wav') } });
     const { result } = await open(ctx, { include: { recordings: true } });
     const el = document.getElementById('app-audio');
     env.key('Enter', { shiftKey: true });              // preview Heart
@@ -242,16 +241,10 @@ describe('components/voice-picker', () => {
     await settle(env);
     await settle(env);
     const src = el.getAttribute('src');
-    assert.match(src, /^blob:/, 'with a key the recording plays from an object URL');
-    assert.equal(env.revokedUrls.includes(src), false, 'not revoked while it plays');
-    const order = [];
-    const revoke = URL.revokeObjectURL;
-    URL.revokeObjectURL = (u) => { order.push(['revoke', u, el.paused]); revoke(u); };
+    assert.match(src, /\/api\/voices\/library\/demo_reference\/audio/, 'the session cookie goes with the plain URL');
     env.key('Escape');
-    URL.revokeObjectURL = revoke;
     assert.equal(await again, null);
     assert.equal(el.paused, true, 'Esc stops it too');
-    assert.deepEqual(order, [['revoke', src, true]], 'revoked once, after the element was paused and released');
   });
 
   it('a preview that was still starting when the picker closed is stopped as soon as it starts', async () => {
@@ -322,10 +315,10 @@ describe('components/voice-picker', () => {
     assert.equal(await result, null);
   });
 
-  it('a refused key says how to fix it (Settings › Connection), not that the model has no voices', async () => {
-    const ctx = await setup({ routes: { 'GET /v1/audio/voices': () => json(401, { error: { message: 'Invalid API key' } }) } });
+  it('a refused sign-in says so, not that the model has no voices', async () => {
+    const ctx = await setup({ routes: { 'GET /v1/audio/voices': () => json(401, { error: { message: 'Sign in to continue.', code: 'login_required' } }) } });
     await open(ctx);
-    assert.match(document.getElementById('vp-failed-msg').textContent, /Settings › Connection/);
+    assert.match(document.getElementById('vp-failed-msg').textContent, /Sign in to continue/);
     assert.doesNotMatch(document.getElementById('app-voice-picker').textContent, /no voices to choose from/);
   });
 

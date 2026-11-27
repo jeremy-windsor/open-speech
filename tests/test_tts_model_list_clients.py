@@ -135,7 +135,8 @@ def test_the_real_inventory_lists_installed_providers_models(tmp_path):
     stt.loaded_models.return_value = []
     stt.list_cached_models.return_value = []
     manager = ModelManager(stt_router=stt, tts_router=router)
-    (tmp_path / "models--pocket-tts").mkdir()
+    (tmp_path / "models--pocket-tts" / "snapshots" / "rev").mkdir(parents=True)
+    (tmp_path / "models--pocket-tts" / "snapshots" / "rev" / "model.safetensors").write_bytes(b"w")
 
     with patch.object(manager, "_hf_cache_roots", return_value=[tmp_path]):
         response = _get(router, manager)

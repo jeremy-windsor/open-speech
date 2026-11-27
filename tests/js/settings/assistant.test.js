@@ -944,11 +944,11 @@ describe('settings/assistant: the section', () => {
     assert.deepEqual(t.server.puts[1].body.fillers, []);
   });
 
-  it('a load the server refused runs again after a new key (the shell\'s auth reload); one that worked is not repeated (AU-12: Clear reloads no data)', async () => {
+  it('a load the server refused runs again after a sign-in (the shell\'s auth reload); one that worked is not repeated', async () => {
     let refuse = true;
     const fake = fakeAssistant();
-    await mountAssistant({ routes: { 'GET /api/assistant': (req) => (refuse ? json(401, { error: { message: 'Invalid or missing API key', code: 'unauthorized' } }) : fake.routes['GET /api/assistant'](req)) } });
-    assert.match(textOf($('se-ai-load')), /API key/);
+    await mountAssistant({ routes: { 'GET /api/assistant': (req) => (refuse ? json(401, { error: { message: 'Sign in to continue.', code: 'login_required' } }) : fake.routes['GET /api/assistant'](req)) } });
+    assert.match(textOf($('se-ai-load')), /Sign in/);
     refuse = false;
     t.ctl.show(t.route, { focus: 'keep', scrolled: true, reason: 'auth' });
     await settle(t.env);

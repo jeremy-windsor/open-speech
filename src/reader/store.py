@@ -1,4 +1,9 @@
-"""SQLite persistence for Reader documents, positions and rendered audio parts."""
+"""SQLite persistence for Reader documents, positions and rendered audio parts.
+
+Each document is its owner's (src/auth/ownership.py), with its position and parts: every method but the cache's own
+upkeep works for the current owner, so another account's document reads as missing. The same book imported by two
+accounts is two documents (``content_hash`` is unique per owner).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +18,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from src import storage
+from src.auth.ownership import owner_id
 from src.live_tts.segmenter import split_sentences
 from src.reader.document import Document
 
@@ -26,6 +32,8 @@ _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
 _conn_path: str | None = None
 RECENTLY_PLAYED_S = 300
+# The current owner's document ``?``: its id, then the owner, as parameters.
+_OWN_DOCUMENT = "SELECT 1 FROM reader_documents WHERE id = ? AND owner_id = ?"
 
 
 def get_db() -> sqlite3.Connection:
@@ -111,21 +119,23 @@ class ReaderStore:
                 sentences = json.dumps(split_sentences(block.text, SENTENCE_MAX_CHARS))
                 blocks.append((document_id, block_index, chapter_index, block.kind, block.text, sentences))
                 block_index += 1
+        owner = owner_id()
         with _writing() as db:
-            existing = db.execute("SELECT id FROM reader_documents WHERE content_hash = ?", (digest,)).fetchone()
+            existing = db.execute("SELECT id FROM reader_documents WHERE content_hash = ? AND owner_id = ?",
+                                  (digest, owner)).fetchone()
             if not existing and document.source_type == AI_RESULT_SOURCE_TYPE:
                 # An AI result stored before its title counted: the same one only under the same title.
                 existing = db.execute(
-                    "SELECT id FROM reader_documents WHERE content_hash = ? AND title = ?",
-                    (content_hash(document, titled=False), document.title),
+                    "SELECT id FROM reader_documents WHERE content_hash = ? AND title = ? AND owner_id = ?",
+                    (content_hash(document, titled=False), document.title, owner),
                 ).fetchone()
             if existing:
                 return existing["id"], False
             now = _now_iso()
             db.execute(
-                "INSERT INTO reader_documents (id, title, author, source_type, content_hash, char_count, created_at, updated_at, meta_json) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (document_id, document.title, document.author, document.source_type, digest, document.char_count, now, now, "{}"),
+                "INSERT INTO reader_documents (id, owner_id, title, author, source_type, content_hash, char_count, created_at, updated_at, meta_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (document_id, owner, document.title, document.author, document.source_type, digest, document.char_count, now, now, "{}"),
             )
             db.executemany(
                 "INSERT INTO reader_chapters (document_id, chapter_index, title, first_block, block_count) VALUES (?, ?, ?, ?, ?)",
@@ -159,13 +169,15 @@ class ReaderStore:
     def list_documents(self) -> list[dict]:
         with _lock:
             db = get_db()
-            rows = db.execute("SELECT * FROM reader_documents ORDER BY updated_at DESC").fetchall()
+            rows = db.execute("SELECT * FROM reader_documents WHERE owner_id = ? ORDER BY updated_at DESC",
+                              (owner_id(),)).fetchall()
             return [self._summary(db, row) for row in rows]
 
     def get_document(self, document_id: str, *, include_blocks: bool = True) -> dict | None:
         with _lock:
             db = get_db()
-            row = db.execute("SELECT * FROM reader_documents WHERE id = ?", (document_id,)).fetchone()
+            row = db.execute("SELECT * FROM reader_documents WHERE id = ? AND owner_id = ?",
+                             (document_id, owner_id())).fetchone()
             if row is None:
                 return None
             document = self._summary(db, row)
@@ -193,8 +205,9 @@ class ReaderStore:
     def get_blocks(self, document_id: str, first: int, last: int) -> list[dict]:
         with _lock:
             rows = get_db().execute(
-                "SELECT * FROM reader_blocks WHERE document_id = ? AND block_index BETWEEN ? AND ? ORDER BY block_index",
-                (document_id, first, last),
+                "SELECT * FROM reader_blocks WHERE document_id = ? AND block_index BETWEEN ? AND ? "
+                f"AND EXISTS ({_OWN_DOCUMENT}) ORDER BY block_index",
+                (document_id, first, last, document_id, owner_id()),
             ).fetchall()
         return [
             {
@@ -211,10 +224,12 @@ class ReaderStore:
         """Return ``(block_index, chapter_index, char_count, kind)`` per block, or None if missing."""
         with _lock:
             db = get_db()
-            if db.execute("SELECT 1 FROM reader_documents WHERE id = ?", (document_id,)).fetchone() is None:
+            if db.execute(_OWN_DOCUMENT, (document_id, owner_id())).fetchone() is None:
                 return None
+            # LENGTH() stops at a NUL. Import strips them; a block that still holds one is sized by its bytes.
             rows = db.execute(
-                "SELECT block_index, chapter_index, LENGTH(text) AS chars, kind FROM reader_blocks "
+                "SELECT block_index, chapter_index, kind, CASE WHEN INSTR(CAST(text AS BLOB), x'00') > 0 "
+                "THEN LENGTH(CAST(text AS BLOB)) ELSE LENGTH(text) END AS chars FROM reader_blocks "
                 "WHERE document_id = ? ORDER BY block_index",
                 (document_id,),
             ).fetchall()
@@ -223,7 +238,7 @@ class ReaderStore:
     def delete_document(self, document_id: str) -> list[str] | None:
         """Delete a document and its rows. Returns the audio paths to remove, or None if missing."""
         with _writing() as db:
-            if db.execute("SELECT 1 FROM reader_documents WHERE id = ?", (document_id,)).fetchone() is None:
+            if db.execute(_OWN_DOCUMENT, (document_id, owner_id())).fetchone() is None:
                 return None
             paths = [r["path"] for r in db.execute("SELECT path FROM reader_parts WHERE document_id = ?", (document_id,))]
             db.execute("DELETE FROM reader_documents WHERE id = ?", (document_id,))
@@ -231,7 +246,7 @@ class ReaderStore:
 
     def set_progress(self, document_id: str, *, block_index: int, offset_ms: int, model: str | None, voice: str | None, speed: float) -> dict | None:
         with _writing() as db:
-            if db.execute("SELECT 1 FROM reader_documents WHERE id = ?", (document_id,)).fetchone() is None:
+            if db.execute(_OWN_DOCUMENT, (document_id, owner_id())).fetchone() is None:
                 return None
             blocks = db.execute("SELECT COUNT(*) FROM reader_blocks WHERE document_id = ?", (document_id,)).fetchone()[0]
             # block_index == blocks is the position after the last block: the document was listened to the end.
@@ -248,27 +263,51 @@ class ReaderStore:
             db.execute("UPDATE reader_documents SET updated_at = ? WHERE id = ?", (now, document_id))
             return _progress_row(db.execute("SELECT * FROM reader_progress WHERE document_id = ?", (document_id,)).fetchone())
 
+    def remove_owner(self, owner: int) -> tuple[list[str], list[str]]:
+        """Delete every document of ``owner`` (its account was deleted), with its position, parts and book jobs.
+        Returns the document ids and the audio paths to remove."""
+        with _writing() as db:
+            ids = [r["id"] for r in db.execute("SELECT id FROM reader_documents WHERE owner_id = ?", (owner,))]
+            paths = [r["path"] for r in db.execute(
+                "SELECT path FROM reader_parts WHERE document_id IN (SELECT id FROM reader_documents WHERE owner_id = ?)",
+                (owner,))]
+            db.execute("DELETE FROM assistant_jobs WHERE owner_id = ?", (owner,))
+            db.execute("DELETE FROM reader_documents WHERE owner_id = ?", (owner,))
+        return ids, paths
+
     # ── Rendered audio parts ────────────────────────────────────────────────
 
     def ready_parts(self, document_id: str, model: str, voice: str) -> dict[int, dict]:
         """Ready parts keyed by first block (the longest one wins when several start there)."""
         with _lock:
             rows = get_db().execute(
-                "SELECT * FROM reader_parts WHERE document_id = ? AND model = ? AND voice = ? ORDER BY first_block, last_block",
-                (document_id, model, voice),
+                "SELECT * FROM reader_parts WHERE document_id = ? AND model = ? AND voice = ? "
+                f"AND EXISTS ({_OWN_DOCUMENT}) ORDER BY first_block, last_block",
+                (document_id, model, voice, document_id, owner_id()),
             ).fetchall()
         return {r["first_block"]: dict(r) for r in rows}
 
-    def get_part(self, part_id: str) -> dict | None:
+    def get_part(self, part_id: str, owner: int | None = None) -> dict | None:
+        """A part of one of the owner's documents (``owner``'s, or the current owner's)."""
         with _lock:
-            row = get_db().execute("SELECT * FROM reader_parts WHERE id = ?", (part_id,)).fetchone()
+            row = get_db().execute(
+                "SELECT p.* FROM reader_parts p JOIN reader_documents d ON d.id = p.document_id "
+                "WHERE p.id = ? AND d.owner_id = ?",
+                (part_id, owner_id() if owner is None else owner),
+            ).fetchone()
         return dict(row) if row else None
+
+    def document_owner(self, document_id: str) -> int | None:
+        """Whose document this is, for the cache's upkeep; None for none."""
+        with _lock:
+            row = get_db().execute("SELECT owner_id FROM reader_documents WHERE id = ?", (document_id,)).fetchone()
+        return None if row is None else row["owner_id"]
 
     def save_part(self, *, part_id: str, document_id: str, first_block: int, last_block: int, model: str, voice: str,
                   path: str, size: int, duration_ms: int, sentences: list[dict]) -> bool:
         """Record a rendered part; returns False if its document was deleted meanwhile."""
         with _writing() as db:
-            if db.execute("SELECT 1 FROM reader_documents WHERE id = ?", (document_id,)).fetchone() is None:
+            if db.execute(_OWN_DOCUMENT, (document_id, owner_id())).fetchone() is None:
                 return False
             db.execute(
                 "INSERT OR REPLACE INTO reader_parts (id, document_id, first_block, last_block, model, voice, path, bytes, "

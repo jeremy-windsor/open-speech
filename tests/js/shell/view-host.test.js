@@ -1,7 +1,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { delay, text } from '../harness/fakes.js';
-import { shellEnv, load, settle, partialRoute } from './helpers.js';
+import { shellEnv, load, settle, partialRoute, RELEASE } from './helpers.js';
 
 let env;
 afterEach(() => env?.restore());
@@ -187,6 +187,41 @@ describe('shell/view-host', () => {
     assert.match(section.innerHTML, /mo-title/);
     await router.navigate('speak');
     assert.deepEqual(shown(), ['view-speak'], 'the rest of the app keeps working');
+  });
+
+  it('a view that fails to load after a server upgrade says reload, not Retry', async () => {
+    env = await shellEnv({ routes: { 'GET /static/partials/models.html': () => text(500, 'boom') } });
+    document.querySelector('script[src="/static/js/main.js"]').setAttribute('src', '/static/v/old1/js/main.js');
+    const host = await load('shell/view-host.js');
+    const router = await load('core/router.js');
+    const store = await load('core/store.js');
+    host.initViewHost({ registry: registry([]) });
+    await router.start(host.show);
+    await settle(env);
+    // The server runs another release now: it answers 404 for this page's main.js.
+    await router.navigate('models');
+    await settle(env);
+    const section = document.getElementById('view-models');
+    assert.match(section.textContent, /Open Speech was updated/);
+    assert.equal(section.querySelector('[data-view-retry]'), null);
+    assert.equal(store.app.get().connection.updated, true, 'the banner offers Reload too');
+    assert.equal(env.fetch.callsTo('HEAD /static/v/old1/js/main.js').length, 1);
+    env.click(section.querySelector('[data-view-reload]'));
+    assert.equal(env.window.__reloads, 1);
+  });
+
+  it('a view that fails to load while its release is still served keeps Retry', async () => {
+    env = await shellEnv({ routes: { 'GET /static/partials/models.html': () => text(500, 'boom') } });
+    document.querySelector('script[src="/static/js/main.js"]').setAttribute('src', `/static/v/${RELEASE}/js/main.js`);
+    const host = await load('shell/view-host.js');
+    const router = await load('core/router.js');
+    host.initViewHost({ registry: registry([]) });
+    await router.start(host.show);
+    await router.navigate('models');
+    await settle(env);
+    const section = document.getElementById('view-models');
+    assert.match(section.textContent, /This section didn't load/);
+    assert.ok(section.querySelector('[data-view-retry]'));
   });
 
   it('sets document.title from the view (with the server version) or from the controller', async () => {

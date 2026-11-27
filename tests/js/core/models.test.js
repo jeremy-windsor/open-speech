@@ -508,7 +508,7 @@ describe('core/models.refresh', () => {
   });
 });
 
-describe('core/models: freshness, joining and timeouts (foundation repair)', () => {
+describe('core/models: freshness, joining and timeouts', () => {
   const turn = async (n = 10) => { for (let i = 0; i < n; i += 1) await new Promise((r) => setImmediate(r)); };
 
   it('[SP-12] an inventory request that started before a load finished never overwrites the merged "loaded" row', async () => {
@@ -714,53 +714,30 @@ describe('core/models: an offline worker with a loaded model, refresh after a ke
     assert.deepEqual(paths().filter((p) => p.startsWith('POST')), [], 'nothing is loaded either way');
   });
 
-  it('[AU-09] a refresh after a key change never joins the request still out without it: a second request carries the new key', async () => {
+  it('[AU-09] a refresh after a sign-in never joins the request still out from before it: a second request goes out', async () => {
     const answers = [];
-    const { models, app } = await setup({ routes: { 'GET /api/models': (req) => new Promise((r) => answers.push({ req, r })) } });
+    const { models, app } = await setup({ routes: {
+      'GET /api/models': (req) => new Promise((r) => answers.push({ req, r })),
+      'POST /api/auth/login': () => json(200, { user: { id: 2, username: 'mia', role: 'member' }, must_change_password: false }),
+    } });
     const auth = await import('../../../src/static/js/core/auth.js');
+    auth.__resetForTests();
     auth.init();
-    const old = models.refresh().catch((e) => e);   // the 60 s poll, sent without a key on a keyed server
+    const old = models.refresh().catch((e) => e);   // the 60 s poll, sent before signing in
     await turn();
     assert.equal(answers.length, 1);
-    assert.equal(answers[0].req.headers.authorization, undefined);
-    assert.equal(models.refresh() === models.refresh(), true, 'the same key still shares one request');
-    auth.setKey('k-new');
+    assert.equal(models.refresh() === models.refresh(), true, 'the same account still shares one request');
+    await auth.signIn('mia', 'the right one');
     const fresh = models.refresh();
     await turn();
-    assert.equal(answers.length, 2, 'a request with the new key goes out at once');
-    assert.equal(answers[1].req.headers.authorization, 'Bearer k-new');
-    // The old request's 401 arrives first: it is about the key no longer in use, and it is not recorded.
-    answers[0].r(json(401, { error: { message: 'Invalid API key' } }));
-    const oldError = await old;
-    assert.match(oldError.message, /The API key changed while this request was running/);
-    assert.equal(app.get().models.error, '', "the replaced request's failure is not the inventory's state");
-    assert.equal(auth.isRefused(), false, 'the new key was not judged by the old answer');
+    assert.equal(answers.length, 2, 'a request for the signed-in account goes out at once');
     answers[1].r(json(200, { models: [row('kokoro', 'loaded')], default_tts_model: 'kokoro' }));
     await fresh;
-    assert.deepEqual(app.get().models.list.map((m) => m.id), ['kokoro']);
-    assert.equal(app.get().connection.state, 'online');
+    answers[0].r(json(200, { models: [], default_tts_model: 'kokoro' }));
+    await old;
+    assert.deepEqual(app.get().models.list.map((m) => m.id), ['kokoro'], 'the older answer never replaces the newer one');
   });
 
-  it("[AU-09] an old key's success never stands for a new, wrong key: the new key's own answer is the one callers get", async () => {
-    const answers = [];
-    const { models, app } = await setup({ routes: { 'GET /api/models': (req) => new Promise((r) => answers.push({ req, r })) } });
-    const auth = await import('../../../src/static/js/core/auth.js');
-    auth.init();
-    const old = models.refresh({ silent: true });
-    await turn();
-    auth.setKey('k-wrong');
-    const check = models.refresh().catch((e) => e);
-    await turn();
-    assert.equal(answers.length, 2);
-    answers[0].r(json(200, { models: [row('kokoro', 'loaded')] }));   // the keyless server answered the old request
-    await old;
-    answers[1].r(json(401, { error: { message: 'Invalid API key' } }));
-    const error = await check;
-    assert.equal(error.kind, 'auth', 'the caller that checks the new key learns it was refused');
-    assert.equal(auth.isRefused(), true);
-    assert.equal(app.get().connection.state, 'unauthorized');
-    assert.equal(app.get().models.error, error.message);
-  });
 });
 
 describe('core/models: the Piper entry of a model select', () => {

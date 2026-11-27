@@ -214,11 +214,54 @@ function applyPatch(current, patch, rules, objects = {}) {
   return next;
 }
 
-/** Read both objects from storage into app.prefs and app.reading, validating each field. */
+/** The two stored objects: their key, defaults, rules and nested objects. */
+const KINDS = {
+  prefs: { key: KEYS.prefs, defaults: PREF_DEFAULTS, rules: PREF_RULES, objects: PREF_OBJECTS },
+  reading: { key: KEYS.reading, defaults: READING_DEFAULTS, rules: READING_RULES, objects: {} },
+};
+
+/** Kinds whose last write storage refused: storage no longer holds this tab's copy, so the copy in memory is kept. */
+const unsynced = new Set();
+let watching = null;   // the window whose 'storage' events this tab follows
+
+/** The object as stored now (validated), or null when storage holds none or can't be read. */
+function stored(kind) {
+  const { key, defaults, rules, objects } = KINDS[kind];
+  const raw = readJson(key, null, isPlainObject);
+  return raw ? Object.freeze(clean(raw, defaults, rules, objects)) : null;
+}
+
+/** Merge a patch into what storage holds now (another tab may have written it), persist it, publish it. */
+function update(kind, current, patch) {
+  const { key, rules, objects } = KINDS[kind];
+  const base = (!unsynced.has(kind) && stored(kind)) || current;
+  const next = Object.freeze(applyPatch(base, patch, rules, objects));
+  if (writeJson(key, next)) unsynced.delete(kind);
+  else unsynced.add(kind);
+  app.set({ [kind]: next });
+  return next;
+}
+
+/** Another tab (or the installed app) wrote the preferences or the reading appearance: take its copy. */
+function onStorage(event) {
+  for (const kind of Object.keys(KINDS)) {
+    if (event.key !== null && event.key !== KINDS[kind].key) continue;
+    if (unsynced.has(kind)) continue;
+    const { defaults, rules, objects } = KINDS[kind];
+    const next = stored(kind) || Object.freeze(clean(null, defaults, rules, objects));
+    if (JSON.stringify(next) !== JSON.stringify(app.get()[kind])) app.set({ [kind]: next });
+  }
+}
+
+/** Read both objects from storage into app.prefs and app.reading, validating each field, and follow other tabs. */
 export function load() {
-  const prefs = Object.freeze(clean(readJson(KEYS.prefs, null, isPlainObject), PREF_DEFAULTS, PREF_RULES, PREF_OBJECTS));
-  const reading = Object.freeze(clean(readJson(KEYS.reading, null, isPlainObject), READING_DEFAULTS, READING_RULES));
+  const prefs = stored('prefs') || Object.freeze(clean(null, PREF_DEFAULTS, PREF_RULES, PREF_OBJECTS));
+  const reading = stored('reading') || Object.freeze(clean(null, READING_DEFAULTS, READING_RULES));
   app.set({ prefs, reading });
+  if (!watching && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    watching = window;
+    window.addEventListener('storage', onStorage);
+  }
   return prefs;
 }
 
@@ -234,15 +277,13 @@ export function get() {
 }
 
 /**
- * Merge valid fields into the preferences and persist them. Invalid fields are ignored.
+ * Merge valid fields into the preferences and persist them. Invalid fields are ignored. Only the patch's fields
+ * change: the rest come from storage as it is now, so another tab's changes stay.
  * @param {Partial<typeof PREF_DEFAULTS>} patch
  * @returns {typeof PREF_DEFAULTS}
  */
 export function set(patch) {
-  const next = Object.freeze(applyPatch(get(), patch, PREF_RULES, PREF_OBJECTS));
-  writeJson(KEYS.prefs, next);
-  app.set({ prefs: next });
-  return next;
+  return update('prefs', get(), patch);
 }
 
 /** @returns {typeof READING_DEFAULTS} the reading appearance (frozen). */
@@ -257,16 +298,32 @@ export function getReading() {
  * @returns {typeof READING_DEFAULTS}
  */
 export function setReading(patch) {
-  const next = Object.freeze(applyPatch(getReading(), patch, READING_RULES));
-  writeJson(KEYS.reading, next);
-  app.set({ reading: next });
-  return next;
+  return update('reading', getReading(), patch);
 }
 
 /** Restore the reading appearance defaults (the appearance sheet's Reset). */
 export function resetReading() {
   const next = Object.freeze({ ...READING_DEFAULTS });
-  writeJson(KEYS.reading, next);
+  if (writeJson(KEYS.reading, next)) unsynced.delete('reading');
+  else unsynced.add('reading');
   app.set({ reading: next });
   return next;
+}
+
+/**
+ * Forget the preferences that belong to a person rather than the device, at sign-out: Talk's and Ask AI's choices
+ * (the recent questions with them), Transcribe's words to expect and the last page.
+ * @returns {typeof PREF_DEFAULTS}
+ */
+export function forgetPersonal() {
+  return set({ talk: TALK_DEFAULTS, askAi: ASK_AI_DEFAULTS, sttPrompt: PREF_DEFAULTS.sttPrompt, lastRoute: '' });
+}
+
+/** Test hook. */
+export function __resetForTests() {
+  if (watching) {
+    try { watching.removeEventListener('storage', onStorage); } catch { /* an old test window */ }
+  }
+  watching = null;
+  unsynced.clear();
 }

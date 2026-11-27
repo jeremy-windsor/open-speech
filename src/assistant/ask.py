@@ -48,10 +48,12 @@ from src.assistant.errors import ASSISTANT_EMPTY_REPLY, ASSISTANT_TIMEOUT, Assis
 from src.assistant.speech import speakable_segments
 from src.cache.tts_cache import PCM_SAMPLE_RATE
 from src.reader import assistant_jobs
+from src.reader.document import MAX_TITLE_CHARS
 from src.services import tts as tts_service
 from src.tts.external import ExternalProviderError
 from src.tts.pipeline import encode_audio, get_content_type
 from src.tts.router import NoTTSBackendsError
+from src.utils.text import has_lone_surrogate
 from src.voice_identities import resolve_named_voice
 
 logger = logging.getLogger(__name__)
@@ -71,7 +73,6 @@ ID_MAX_CHARS = 64
 NAME_MAX_CHARS = 200  # a model's or a voice's name, as the Reader's render takes them
 SPEED_RANGE = (0.25, 4.0)
 DEFAULT_FORMAT = "mp3"
-TITLE_MAX_CHARS = assistant_jobs.TITLE_MAX_CHARS
 TRANSCRIPT_TITLE = "Transcript"
 SNIPPET_CHARS = 60
 MB = 1024 * 1024
@@ -169,7 +170,7 @@ def _question(value: Any) -> str | None:
         return None
     if not isinstance(value, str) or not value.strip():
         raise _invalid("question", "question must be the text of your question, or left out for none")
-    if presets.has_lone_surrogate(value):
+    if has_lone_surrogate(value):
         raise _invalid("question", presets.lone_surrogate_message("question"))
     if len(value) > QUESTION_MAX_CHARS:
         raise _invalid("question", f"question must be at most {QUESTION_MAX_CHARS:,} characters")
@@ -201,7 +202,7 @@ def check_text(value: Any, settings, param: str = "input.text") -> str:
     Reader document (READER_MAX_DOCUMENT_CHARS and READER_MAX_UPLOAD_MB)."""
     if not isinstance(value, str) or not value.strip():
         raise _invalid(param, f"{param} must be the text to send")
-    if presets.has_lone_surrogate(value):
+    if has_lone_surrogate(value):
         raise _invalid(param, presets.lone_surrogate_message(param))
     limit = settings.reader_max_document_chars
     if len(value) > limit or len(value.encode("utf-8")) > settings.reader_max_upload_mb * MB:
@@ -316,7 +317,7 @@ def _name(param: str, value: Any, default: str) -> str:
     if value is None:
         return default
     if (not isinstance(value, str) or not value.strip() or len(value) > NAME_MAX_CHARS
-            or presets.has_lone_surrogate(value)):
+            or has_lone_surrogate(value)):
         raise _invalid(param, f"{param} must be a name of 1 to {NAME_MAX_CHARS} characters")
     return value.strip()
 
@@ -324,8 +325,8 @@ def _name(param: str, value: Any, default: str) -> str:
 def _title(value: Any) -> str | None:
     if value is None:
         return None
-    if not isinstance(value, str) or len(value) > TITLE_MAX_CHARS or presets.has_lone_surrogate(value):
-        raise _invalid("output.document.title", f"output.document.title must be text of up to {TITLE_MAX_CHARS} characters")
+    if not isinstance(value, str) or len(value) > MAX_TITLE_CHARS or has_lone_surrogate(value):
+        raise _invalid("output.document.title", f"output.document.title must be text of up to {MAX_TITLE_CHARS} characters")
     return value.strip() or None
 
 
@@ -404,6 +405,14 @@ class Speaker:
                     f"The reply has more than {most:,} characters to speak, the most TTS_MAX_INPUT_LENGTH speaks at "
                     f"once: save it as a document and play it in the Reader",
                 )
+            pronounce = getattr(self.pronunciation_dict, "apply", None)
+            spoken = " ".join(pronounce(segment) for segment in segments) if callable(pronounce) else " ".join(segments)
+            spelled_out = await asyncio.to_thread(
+                tts_service.spelled_out_error, tts_router=self.tts_router, model_id=speech.model,
+                text=spoken, max_input_length=most,
+            )
+            if spelled_out:
+                raise _SpeechFailed("speech_too_long", spelled_out)
             samples = await tts_service.run_on_provider(
                 self.tts_router, speech.model, self._synthesize, segments, speech, limit,
             )
@@ -485,10 +494,9 @@ def _read_source(request: AskRequest, chosen, runner, settings) -> _Source:
 
 
 def _history_text(history_id: str, settings) -> str:
-    from src import storage
+    from src.history import HistoryManager
 
-    with storage.snapshot() as db:
-        row = db.execute("SELECT full_text, text_preview FROM history_entries WHERE id = ?", (history_id,)).fetchone()
+    row = HistoryManager().get(history_id)
     if row is None:
         raise AskError(404, "history_not_found", "History entry not found", "input.history_id")
     text = row["full_text"] or row["text_preview"] or ""
@@ -573,11 +581,11 @@ def _save_reply(store, request: AskRequest, source: _Source, chosen, text: str) 
     """The reply saved as a Reader document, as a job's result is made."""
     if source.kind == "document":
         chapter, _piece = source.pieces[0]
-        name = f"{source.plan.title}: {request.title or chosen.name}"[:TITLE_MAX_CHARS]
+        name = f"{source.plan.title}: {request.title or chosen.name}"[:MAX_TITLE_CHARS]
         chapters = [(chapter.title, chapter.headings, [text])]
         author = source.plan.author
     else:
-        name = (request.title or f"{chosen.name}: {_snippet(source.text)}")[:TITLE_MAX_CHARS]
+        name = (request.title or f"{chosen.name}: {_snippet(source.text)}")[:MAX_TITLE_CHARS]
         chapters = [(name, (), [text])]
         author = None
     try:

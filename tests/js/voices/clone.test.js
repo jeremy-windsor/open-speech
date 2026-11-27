@@ -313,6 +313,37 @@ describe('views/voices clone wizard: capture', () => {
     assert.match(text($('vo-draft-meta')), /^3\.0 s/);
   });
 
+  it('[VL-05] a file that can\'t be used is refused before it is read whole or decoded: too large to open, a WAV too long, not audio', async () => {
+    await wizard();
+    const reads = [];
+    const standIn = (name, type, size, head = new ArrayBuffer(64)) => ({
+      name, type, size,
+      slice(start, end) { reads.push(`slice ${start}-${end}`); return { arrayBuffer: async () => head }; },
+      async arrayBuffer() { reads.push('whole'); return new ArrayBuffer(64); },
+    });
+    const decodes = FakeOfflineAudioContext.instances.length;
+    await upload(stereo(3), standIn('film.wav', 'audio/wav', 3 * 1024 ** 3));
+    assert.equal(text($('vo-capture-error').querySelector('.banner__msg')), 'That file is too large to open here (3072 MB); the most is 512 MB.');
+    assert.equal(reads.includes('whole'), false, 'never read whole');
+    // A 30-second phone video of 200 MB opens: only its decoded clip is uploaded.
+    await upload(stereo(30), standIn('clip.mp4', 'video/mp4', 200 * 1024 * 1024));
+    assert.equal($('vo-capture-error').hidden, true);
+    assert.match(text($('vo-draft-meta')), /^30\.0 s/);
+    reads.length = 0;   // that one is read whole, as it should be
+    // A 10-minute WAV, by its header: refused with the server's wording before decoding.
+    const header = await wavFile(24000).arrayBuffer();
+    new DataView(header).setUint32(52, 24000 * 2 * 600, true);   // its data chunk: 10 minutes of 16-bit mono
+    await upload(stereo(3), standIn('long.wav', 'audio/wav', 56 + 24000 * 2 * 600, header));
+    assert.equal(text($('vo-capture-error').querySelector('.banner__msg')), 'Reference audio is too long (600.00s). Max: 60s');
+    await upload(stereo(3), new File([new Uint8Array([1, 2])], 'notes.txt', { type: 'text/plain' }));
+    assert.equal(text($('vo-capture-error').querySelector('.banner__msg')), "That file isn't audio. Choose a WAV, MP3, M4A, FLAC, OGG or WebM file.");
+    assert.equal(reads.includes('whole'), false);
+    assert.equal(FakeOfflineAudioContext.instances.length, decodes + 1, 'only the video was decoded');
+    const { wavDurationS } = await load('views/voices/clone.js');
+    assert.equal(wavDurationS(header, 56 + 24000 * 2 * 10), 10);
+    assert.equal(wavDurationS(new ArrayBuffer(10), 1000), 0, 'not a WAV');
+  });
+
   it('[VL-05] a clip longer than the maximum is refused with the server\'s wording; a new draft resets the transcript checks', async () => {
     await wizard();
     await upload(stereo(61));

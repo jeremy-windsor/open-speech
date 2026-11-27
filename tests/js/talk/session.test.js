@@ -659,9 +659,9 @@ describe('Talk session: keeping the conversation', () => {
     assert.equal(t.audio.current(), null);
   });
 
-  it('closes that a retry can\'t fix stop at once: a refused key (Settings), Realtime turned off, a socket that never opened', async () => {
+  it('closes that a retry can\'t fix stop at once: signed out, Realtime turned off, a socket that never opened', async () => {
     for (const [code, opened, message, action] of [
-      [4001, true, /API key/, 'open-settings'],
+      [4001, true, /Sign in to continue/, ''],
       [4004, true, /turned off on this server \(OS_REALTIME_ENABLED\)/, ''],
       [1006, false, /didn't open/, 'retry'],
     ]) {
@@ -687,7 +687,7 @@ describe('Talk session: keeping the conversation', () => {
   // at once with why, never tries again (NO_RETRY), and offers what helps.
   it('a reconnect the server refuses (opened, then closed with its code and reason) stops at once with why: no more tries', async () => {
     for (const [code, reason, message, action] of [
-      [4001, 'Invalid or missing API key', /API key/, 'open-settings'],
+      [4001, 'Sign in to continue', /Sign in to continue/, ''],
       [1008, 'Origin not allowed. List it in OS_WS_ALLOWED_ORIGINS to allow it.', /^This page's address isn't allowed to connect\./, ''],
       [4004, 'Realtime API is disabled', /turned off on this server \(OS_REALTIME_ENABLED\)/, ''],
     ]) {
@@ -813,22 +813,22 @@ describe('Talk session: choices, the microphone and the audio session', () => {
   it('an assistant chosen in Talk goes in session.update with the preset; one the server refuses is reported and the accepted one stays', async () => {
     t = await engineSetup();
     const ws = await startConnected(t, { mic: false });
-    t.choices = { ...t.choices, assistant: 'a-strata' };
+    t.choices = { ...t.choices, assistant: 'a-office' };
     t.engine.update();
     await settle(t.env);
     const up = sent(ws).at(-1);
     assert.equal(up.type, 'session.update');
-    assert.deepEqual(up.session.assistant, { preset: 'voice', assistant: 'a-strata' });
+    assert.deepEqual(up.session.assistant, { preset: 'voice', assistant: 'a-office' });
     ws.serverSend(ga.updated({ preset: 'voice' }));
     await settle(t.env);
-    assert.equal(t.state().accepted.assistant, 'a-strata');
+    assert.equal(t.state().accepted.assistant, 'a-office');
     t.choices = { ...t.choices, assistant: 'a-gone' };
     t.engine.update();
     await settle(t.env);
     ws.serverSend(ga.error('invalid_request', "Invalid AI assistant setting: assistant 'a-gone' not found", { event_id: sent(ws).at(-1).event_id }));
     await settle(t.env);
     assert.match(t.state().choiceError, /assistant 'a-gone' not found/);
-    assert.equal(t.state().accepted.assistant, 'a-strata');
+    assert.equal(t.state().accepted.assistant, 'a-office');
     assert.equal(t.state().phase, 'ready', 'the conversation carries on');
   });
 
@@ -1004,5 +1004,134 @@ describe('Talk session: nothing is left behind', () => {
     assert.equal(t.state().active, false);
     assert.equal(t.mic.currentSession(), null);
     assert.ok(PRESETS.length);
+  });
+});
+
+describe('Talk session: paused', () => {
+  it('sends no microphone audio while paused, and streams again on Resume', async () => {
+    t = await engineSetup();
+    const ws = await startConnected(t);
+    await settle(t.env, 50);
+    const appends = () => ws.sentJson.filter((e) => e.type === 'input_audio_buffer.append').length;
+    for (let i = 0; i < 6; i += 1) micFrame(t.env);
+    await settle(t.env);
+    assert.ok(appends() > 0, 'the microphone streams while the conversation runs');
+
+    t.audio.current().controls.pause();   // the mini-player's Pause and the lock screen's
+    await settle(t.env);
+    assert.equal(t.state().status.label, 'Paused');
+    const before = appends();
+    for (let i = 0; i < 12; i += 1) micFrame(t.env);
+    await settle(t.env);
+    assert.equal(appends(), before, 'nothing is sent while paused');
+
+    t.audio.current().controls.play();
+    for (let i = 0; i < 12; i += 1) micFrame(t.env);
+    await settle(t.env);
+    assert.ok(appends() > before, 'Resume streams again');
+    t.engine.stop();
+  });
+
+  it('pausing while you speak ends the turn with silence, so the server is not left mid-speech', async () => {
+    t = await engineSetup();
+    const ws = await startConnected(t);
+    ws.serverSend(ga.speechStarted());
+    await settle(t.env);
+    assert.equal(t.state().hearing, true);
+    const before = ws.sentJson.length;
+    t.audio.current().controls.pause();
+    await settle(t.env);
+    const silence = ws.sentJson.slice(before).filter((e) => e.type === 'input_audio_buffer.append');
+    assert.equal(silence.length, 1, 'one append of silence');
+    assert.ok(samplesIn(silence[0].audio) > 0 && [...atob(silence[0].audio)].every((c) => c.charCodeAt(0) === 0), 'all zero');
+    assert.equal(t.state().hearing, false);
+    t.engine.stop();
+  });
+});
+
+describe("Talk session: the status chip while the microphone's audio is dropped", () => {
+  const chip = async () => (await load('core/status.js')).chipModel(t.app.get());
+
+  it('held while it answers: the chip says "Mic paused" with no timer; listening again it says Recording, its timer leaving out the pause', async () => {
+    t = await engineSetup({ choices: NO_INTERRUPT });
+    const ws = await startConnected(t);
+    const track = t.env.mediaDevices.streams[0].getTracks()[0];
+    await settle(t.env, 2000);
+    assert.deepEqual([(await chip()).row, (await chip()).label], ['recording', 'Recording']);
+    const recordedFrom = (await chip()).elapsedFrom;
+    await committedTurn(ws);
+    assert.equal(t.state().micHeld, true);
+    const held = await chip();
+    assert.deepEqual([held.row, held.tone, held.label, held.elapsedFrom], ['mic-paused', 'paused', 'Mic paused', 0]);
+    assert.equal(held.ariaLabel, 'Status: mic paused. Open status.');
+    ws.serverSend(ga.responseCreated('resp_1'));
+    await settle(t.env, 4000);
+    assert.equal((await chip()).label, 'Mic paused', 'while it thinks');
+    for (const ev of [ga.textDelta('resp_1', 'Sunny.'), ga.audio('resp_1'), ga.audio('resp_1'), ga.audioDone('resp_1'), ga.done('resp_1')]) ws.serverSend(ev);
+    await settle(t.env, 1000);
+    assert.equal(t.state().micHeld, false, 'listening again');
+    const again = await chip();
+    assert.deepEqual([again.row, again.tone, again.label], ['recording', 'rec', 'Recording']);
+    assert.ok(again.elapsedFrom > recordedFrom + 4000, 'the paused time is not counted');
+    assert.equal(track.readyState, 'live', 'the microphone stayed open: no new prompt');
+    assert.equal(t.env.mediaDevices.calls.length, 1);
+    t.engine.stop();
+    assert.equal(t.app.get().recording, null);
+    assert.notEqual((await chip()).row, 'mic-paused');
+  });
+
+  it('paused from the mini-player or the lock screen: "Mic paused" until Resume', async () => {
+    t = await engineSetup();
+    await startConnected(t);
+    t.audio.current().controls.pause();
+    await settle(t.env);
+    assert.equal((await chip()).label, 'Mic paused');
+    t.env.withGesture(() => t.engine.resume());
+    await settle(t.env);
+    assert.equal((await chip()).label, 'Recording');
+    t.audio.current().controls.pause();
+    await settle(t.env);
+    t.engine.stop();
+    assert.equal(t.app.get().recording, null, 'Stop while paused clears it');
+  });
+
+  it("the Microphone toggle off releases the microphone's track, so the device's indicator goes off; on asks for it again", async () => {
+    t = await engineSetup({ choices: NO_INTERRUPT });
+    const ws = await startConnected(t);
+    await committedTurn(ws);
+    assert.equal((await chip()).label, 'Mic paused');
+    const track = t.env.mediaDevices.streams[0].getTracks()[0];
+    let stops = 0;
+    const stop = track.stop.bind(track);
+    track.stop = () => { stops += 1; stop(); };
+    assert.equal(t.engine.setMic(false), true);
+    await settle(t.env);
+    assert.equal(stops, 1, 'the track is stopped');
+    assert.equal(t.mic.currentSession(), null);
+    assert.equal(t.app.get().recording, null);
+    assert.notEqual((await chip()).row, 'recording');
+    assert.notEqual((await chip()).row, 'mic-paused');
+    assert.equal(t.env.withGesture(() => t.engine.setMic(true)), true);
+    await settle(t.env);
+    assert.equal(t.env.mediaDevices.calls.length, 2, 'asked for again');
+    assert.equal(t.env.mediaDevices.streams[1].getTracks()[0].readyState, 'live');
+    assert.equal(t.state().mic, 'on');
+    assert.equal((await chip()).label, 'Mic paused', 'still held while it answers');
+    spokenAnswer(ws);
+    await settle(t.env, 1000);
+    assert.equal((await chip()).label, 'Recording');
+  });
+
+  it('the Microphone toggle on again when the browser refuses it: the problem is said and the chip is not left recording', async () => {
+    t = await engineSetup();
+    await startConnected(t);
+    t.engine.setMic(false);
+    await settle(t.env);
+    t.env.mediaDevices.policy = 'NotAllowedError';
+    t.env.withGesture(() => t.engine.setMic(true));
+    await settle(t.env);
+    assert.equal(t.state().mic, 'off');
+    assert.match(t.state().micProblem.message, /blocked/);
+    assert.equal(t.app.get().recording, null);
   });
 });

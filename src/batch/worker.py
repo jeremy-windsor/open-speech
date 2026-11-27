@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from src.auth.ownership import current_owner
 from src.batch.store import BatchJobStore
 from src.config import settings
 from src.formatters import format_transcription
@@ -30,7 +31,7 @@ def recover_interrupted_jobs(store: BatchJobStore, batch_size: int = 200) -> int
 
     recovered = 0
     for status in ("queued", "running"):
-        while jobs := store.list_jobs(limit=batch_size, status=status):
+        while jobs := store.list_jobs(limit=batch_size, status=status, everyone=True):
             recovered_in_batch = 0
             for job in jobs:
                 logger.warning(
@@ -94,6 +95,7 @@ class BatchWorker:
         # file to wait for, whatever OS_BATCH_WORKERS allows for decoding.
         self._inference_gate = asyncio.Lock()
         self._tasks: dict[str, asyncio.Task] = {}
+        self._owners: dict[str, int | None] = {}   # job id -> the account that submitted it
 
     async def submit(
         self,
@@ -108,10 +110,16 @@ class BatchWorker:
         """
         task = asyncio.create_task(self._run_with_semaphore(job_id, audio_files, options))
         self._tasks[job_id] = task
+        self._owners[job_id] = current_owner()
         task.add_done_callback(lambda t: self._job_ended(job_id))
+
+    def pending(self, owner: int | None) -> int:
+        """How many of ``owner``'s jobs are queued or running (OS_BATCH_MAX_PENDING counts per account)."""
+        return sum(1 for job_id in self._tasks if self._owners.get(job_id) == owner)
 
     def _job_ended(self, job_id: str) -> None:
         self._tasks.pop(job_id, None)
+        self._owners.pop(job_id, None)
         # A done callback also covers a job cancelled before its coroutine started.
         shutil.rmtree(self._store.audio_dir(job_id), ignore_errors=True)
 

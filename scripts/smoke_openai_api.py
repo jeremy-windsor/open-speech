@@ -151,7 +151,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--url", default="https://localhost:8100")
     p.add_argument("--insecure", action="store_true", help="accept the self-signed TLS cert")
-    p.add_argument("--api-key-env", default="OS_API_KEY", help="env var holding the API key, if auth is on")
+    p.add_argument("--api-key-env", default="OPEN_SPEECH_TOKEN", help="env var holding the API token")
     p.add_argument("--stt-model", default="Systran/faster-whisper-tiny.en")
     p.add_argument("--tts-model", default="kokoro")
     p.add_argument("--voice", default="af_heart")

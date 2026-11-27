@@ -18,6 +18,12 @@ const DESKTOP = Object.freeze({
   media: { 'prefers-color-scheme: dark': false, 'prefers-reduced-motion: reduce': false, 'min-width: 960px': true },
 });
 
+/** Signed in as an admin: Account and Users show. */
+async function asAdmin(t) {
+  t.app.set({ account: { checked: true, user: { id: 1, username: 'boss', role: 'admin' }, mustChange: false } });
+  await settle(t.env);
+}
+
 /** The marked contents link's text. */
 const current = (links) => (links.find((l) => l.getAttribute('aria-current') === 'location') || { textContent: '' }).textContent.trim();
 
@@ -28,9 +34,10 @@ const current = (links) => (links.find((l) => l.getAttribute('aria-current') ===
  * scroll event and its frame. `offset` moves every card that much further down (a taller page head).
  */
 function layoutPage(t, { offset = 0 } = {}) {
-  const sections = t.root.querySelectorAll('.se-section');
-  const tops = [100, 450, 800, 1250, 1600, 2650, 2950, 3250, 3450].map((top) => top + offset);
-  const heights = [300, 300, 400, 300, 1000, 250, 250, 150, 200];
+  const sections = t.root.querySelectorAll('.se-section').filter((el) => !el.hidden);
+  // Signed in as an admin: Account, then a short Users card, where Connection used to be.
+  const tops = [100, 450, 800, 1210, 1250, 1600, 2650, 2950, 3250, 3450].map((top) => top + offset);
+  const heights = [300, 300, 400, 30, 300, 1000, 250, 250, 150, 200];
   assert.equal(sections.length, tops.length, 'one place per section card');
   const height = 900;
   const scrollHeight = 3700 + offset;
@@ -337,17 +344,18 @@ describe('settings: on screen', () => {
 
   it('The table of contents scrolls to a section and focuses its heading without changing the hash; scrolling marks the current one', async () => {
     t = await mountSettings({ env: DESKTOP });
+    await asAdmin(t);
     const page = layoutPage(t);
-    const links = t.$('se-toc').querySelectorAll('.se-toc__link');
-    assert.deepEqual(links.map(textOf), ['Appearance', 'Playback', 'Connection', 'Server', 'AI assistant', 'History', 'Shortcuts', 'Developer', 'About']);
+    const links = t.$('se-toc').querySelectorAll('.se-toc__link').filter((l) => !l.closest('li').hidden);
+    assert.deepEqual(links.map(textOf), ['Appearance', 'Playback', 'Account', 'Users', 'Server', 'AI assistant', 'History', 'Shortcuts', 'Developer', 'About']);
     assert.equal(t.$('se-toc').getAttribute('aria-label'), 'Settings sections');
     assert.equal(current(links), 'Appearance');
-    const connection = links[2];
+    const connection = links[2];   // Account
     const click = new MouseEvent('click', { bubbles: true, cancelable: true });
     connection.dispatchEvent(click);
     assert.equal(click.defaultPrevented, true, 'the link never changes the route');
     assert.equal(location.hash, '#settings');
-    const heading = t.$('se-connection-title');
+    const heading = t.$('se-account-title');
     assert.equal(t.doc.activeElement, heading);
     assert.equal(heading.getAttribute('tabindex'), '-1');
     assert.equal(heading.closest('section').__scrolledIntoView.length, 1, 'the whole section card scrolls into view');
@@ -356,7 +364,7 @@ describe('settings: on screen', () => {
     // The jump's own scrolling (frames passing other sections) never re-marks.
     page.scrollTo(400);
     page.scrollTo(900);
-    assert.equal(current(links), 'Connection');
+    assert.equal(current(links), 'Account');
     await settle(t.env, 200);
     // The listener scrolls: the first section crossing the band 15–45 % down the viewport is the current one.
     page.scrollTo(1200);
@@ -367,11 +375,12 @@ describe('settings: on screen', () => {
 
   it('The table of contents at the end of the page: a jump to a late section keeps it marked; scrolling to the end marks the last section', async () => {
     t = await mountSettings({ env: DESKTOP });
+    await asAdmin(t);
     const page = layoutPage(t);
-    const links = t.$('se-toc').querySelectorAll('.se-toc__link');
+    const links = t.$('se-toc').querySelectorAll('.se-toc__link').filter((l) => !l.closest('li').hidden);
     // About is at the very end: the page can't scroll its card to the top, so it never reaches the band.
-    assert.equal(textOf(links[8]), 'About');
-    t.env.click(links[8]);
+    assert.equal(textOf(links[9]), 'About');
+    t.env.click(links[9]);
     page.scrollTo(page.max);
     await settle(t.env, 200);
     page.scrollTo(page.max);   // a late scroll event at the end (layout settling) after the jump
@@ -380,8 +389,8 @@ describe('settings: on screen', () => {
     // History is on screen at the end too.
     page.scrollTo(1000);
     await settle(t.env, 200);
-    assert.equal(textOf(links[5]), 'History');
-    t.env.click(links[5]);
+    assert.equal(textOf(links[6]), 'History');
+    t.env.click(links[6]);
     page.scrollTo(page.max);
     await settle(t.env, 200);
     page.scrollTo(page.max);
@@ -404,8 +413,9 @@ describe('settings: on screen', () => {
   // marks its section.
   it('Coming back to Settings marks where the page is: the first section at the top, else the one in view; a remembered jump is forgotten', async () => {
     t = await mountSettings({ env: DESKTOP });
+    await asAdmin(t);
     const page = layoutPage(t);
-    const links = t.$('se-toc').querySelectorAll('.se-toc__link');
+    const links = t.$('se-toc').querySelectorAll('.se-toc__link').filter((l) => !l.closest('li').hidden);
     const shown = { focus: 'heading', scrolled: false, reason: 'route' };
     /** Another view on the left, then Settings again, the way the view host does it (shell/view-host.js). */
     const leaveAndComeBack = async (y, route = t.route) => {
@@ -416,7 +426,7 @@ describe('settings: on screen', () => {
       await settle(t.env);
     };
     // AI assistant, jumped to from the contents and read: Talk, then Settings, at the top.
-    t.env.click(links[4]);
+    t.env.click(links[5]);
     page.scrollTo(1500);
     await settle(t.env, 200);
     assert.equal(current(links), 'AI assistant');
@@ -434,7 +444,7 @@ describe('settings: on screen', () => {
     // A jump remembered at the end of the page is forgotten: back at the end, the last section is marked.
     page.scrollTo(1000);
     await settle(t.env, 200);
-    t.env.click(links[5]);
+    t.env.click(links[6]);
     page.scrollTo(page.max);
     await settle(t.env, 200);
     assert.equal(current(links), 'History');
@@ -450,25 +460,26 @@ describe('settings: on screen', () => {
 
   it('At the top of the page the first section is marked, even before any card reaches the band', async () => {
     t = await mountSettings({ env: DESKTOP });
+    await asAdmin(t);
     const page = layoutPage(t, { offset: 400 });   // the first card starts below the band 15–45 % down
-    const links = t.$('se-toc').querySelectorAll('.se-toc__link');
+    const links = t.$('se-toc').querySelectorAll('.se-toc__link').filter((l) => !l.closest('li').hidden);
     page.scrollTo(1200);
-    assert.equal(current(links), 'Connection');
+    assert.equal(current(links), 'Account');
     page.scrollTo(0);
     assert.equal(current(links), 'Appearance');
   });
 
-  it('The screenshot hook ?shot=connection jumps to the Connection section', async () => {
-    t = await mountSettings({ shot: 'connection' });
-    assert.equal(t.doc.activeElement, t.$('se-connection-title'));
+  it('The screenshot hook ?shot=server jumps to the Server section', async () => {
+    t = await mountSettings({ shot: 'server' });
+    assert.equal(t.doc.activeElement, t.$('se-server-title'));
   });
 
-  it('every control has a name and a type; the live regions are the key status line and the AI assistant\'s four status lines', async () => {
+  it('every control has a name and a type; the live regions are the Account and Users lines and the AI assistant\'s four status lines', async () => {
     t = await mountSettings();
     assertAccessibleNames(t.root);
     const regions = t.root.querySelectorAll('[role="status"], [role="alert"], [aria-live]').map((el) => el.id);
     // The AI assistant's are its Assistants, Connection, Test and Save lines.
     // This server has no /api/assistant, which the section says in a plain note, not a live region.
-    assert.deepEqual(regions, ['se-key-status', 'se-ai-assts-status', 'se-ai-conn-status', 'se-ai-test-status', 'se-ai-status']);
+    assert.deepEqual(regions, ['se-account-status', 'se-users-status', 'se-ai-assts-status', 'se-ai-conn-status', 'se-ai-test-status', 'se-ai-status']);
   });
 });

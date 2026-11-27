@@ -32,7 +32,7 @@ describe('shell/status-chip', () => {
     assert.equal(rail.getAttribute('data-tooltip'), 'Kokoro · GPU', 'the icon-rail chip shows its label as a tooltip');
     app.set({ connection: { ...app.get().connection, state: 'unauthorized' } });
     assert.equal(pillOf(button).className, 'pill pill--warn');
-    assert.equal(button.querySelector('.pill__label').textContent, 'API key needed');
+    assert.equal(button.querySelector('.pill__label').textContent, 'Signed out');
   });
 
   it('the elapsed counter ticks in an aria-hidden span only while a job or a recording runs; the name never ticks', async () => {
@@ -56,6 +56,31 @@ describe('shell/status-chip', () => {
     env.clock.tick(42000);
     assert.equal(elapsed.textContent, '0:42');
     for (const region of liveRegions(document)) assert.equal(region.el.contains(elapsed), false, 'never inside a live region');
+  });
+
+  it('"Mic paused": its own pill and still dot, no counter and no ticking timer; sending again it says Recording and counts on', async () => {
+    const { status, button, rail } = await setup();
+    status.setRecording({ owner: 'talk', startedAt: Date.now() });
+    env.clock.tick(26000);
+    const elapsed = button.querySelector('.pill__elapsed');
+    assert.equal(elapsed.textContent, '0:26');
+    status.setRecordingPaused('talk', true);
+    for (const b of [button, rail]) {
+      assert.equal(pillOf(b).className, 'pill pill--paused');
+      assert.equal(b.querySelector('.pill__label').textContent, 'Mic paused');
+      assert.equal(b.querySelector('.pill__dot').classList.contains('rec-dot'), false, 'not the recording dot');
+      assert.equal(b.getAttribute('data-row'), 'mic-paused');
+    }
+    assert.equal(button.getAttribute('aria-label'), 'Status: mic paused. Open status.');
+    assert.equal(elapsed.textContent, '');
+    assert.equal(env.clock.pending().filter((x) => x.every).length, 0, 'no ticking timer while paused');
+    env.clock.tick(60000);
+    status.setRecordingPaused('talk', false);
+    assert.equal(pillOf(button).className, 'pill pill--rec');
+    assert.equal(button.querySelector('.pill__label').textContent, 'Recording');
+    assert.equal(elapsed.textContent, '0:26');
+    env.clock.tick(4000);
+    assert.equal(elapsed.textContent, '0:30');
   });
 
   it('a chip opens the status sheet: server state, version, address, secure connection, loaded models and activity', async () => {

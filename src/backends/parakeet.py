@@ -40,6 +40,7 @@ from typing import Any
 import numpy as np
 
 from src.backends import parakeet_fp16
+from src.backends.base import ModelFetchRunningError
 from src.backends.faster_whisper import _disk_size_mb, refuse_network_model_path
 from src.config import hf_hub_cache_dir, settings
 from src.formatters import _fmt_time_srt, _fmt_time_vtt
@@ -125,12 +126,6 @@ class ModelFilesUnavailableError(RuntimeError):
     """The files this device needs aren't in the cache and Hugging Face can't be reached. HTTP answers it 503."""
 
     code = "model_files_unavailable"
-
-
-class ModelFetchRunningError(RuntimeError):
-    """The cache can't be deleted while a fetch is writing to it."""
-
-    code = "model_fetching"
 
 
 def _without_paths(exc: Exception, context: str) -> Exception:

@@ -234,7 +234,7 @@ export function renderBanner(host, { tone = 'error', title = '', message = '', d
 
 /**
  * Banner props for an error, with Retry / Open Settings as api.explain() suggests. A refused or locked key
- * reads "API key needed" (or "Too many wrong keys") with Open Settings and no message: the shell's
+ * reads "Signed out" (or "Too many failed sign-ins") with Open Settings and no message: the shell's
  * connection banner carries the details, so the sentence isn't repeated.
  * Details show explain()'s `detailText`: the server's message and code, never its JSON
  * envelope; a proxy's page or a validation repr as it came.

@@ -240,7 +240,7 @@ class ChatterboxRuntime(common.WorkerRuntime):
 runtime = ChatterboxRuntime()
 operation_lock = asyncio.Lock()
 restart_task: asyncio.Task[None] | None = None
-app = common.create_app("Open Speech Chatterbox Worker")
+app = common.create_app("Open Speech Chatterbox Worker", max_reference_bytes=MAX_REFERENCE_BYTES)
 
 
 def _cancel_restart() -> None:

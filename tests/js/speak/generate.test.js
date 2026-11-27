@@ -375,7 +375,7 @@ describe('views/speak generate (view)', () => {
     assert.equal(audio.current() && audio.current().id, 'studio:render');
   });
 
-  it('[SP-13] a refused key shows "API key needed" with Open Settings', async () => {
+  it('[SP-13] a refused key shows "Signed out" with Open Settings', async () => {
     t = await mountSpeak({ routes: { 'POST /v1/audio/speech': () => json(401, { error: { message: 'Invalid API key', code: 'unauthorized' } }) } });
     await ready(t);
     type(t, 'Refused.');
@@ -383,7 +383,7 @@ describe('views/speak generate (view)', () => {
     await settle(t.env);
     await settle(t.env);
     const banner = t.$('sp-gen-error');
-    assert.equal(banner.querySelector('.banner__title').textContent, 'API key needed');
+    assert.equal(banner.querySelector('.banner__title').textContent, 'Signed out');
     assert.ok([...banner.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Open Settings'));
   });
 
@@ -490,7 +490,7 @@ describe('views/speak generate (view)', () => {
     t.env.restore();
     t = await mountSpeak({ routes: { 'GET /api/tts/capabilities': () => json(401, { error: { message: 'Invalid API key' } }) } });
     await ready(t);
-    assert.equal(t.$('sp-inspector-error').querySelector('.banner__title').textContent, 'API key needed');
+    assert.equal(t.$('sp-inspector-error').querySelector('.banner__title').textContent, 'Signed out');
     assert.equal(t.$('sp-inspector-error').querySelector('.banner__msg'), null, 'the shell banner carries the sentence; it is not repeated');
     assert.ok([...t.$('sp-inspector-error').querySelectorAll('button')].some((b) => b.textContent.trim() === 'Open Settings'));
   });

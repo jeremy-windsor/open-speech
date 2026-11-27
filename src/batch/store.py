@@ -1,4 +1,9 @@
-"""SQLite-backed batch job store for async transcription jobs."""
+"""SQLite-backed batch job store for async transcription jobs.
+
+Each job is its submitter's (src/auth/ownership.py): get, list, count and delete see only the current owner's jobs.
+``update`` is the worker's, by a job id it was handed. Jobs from before accounts (``owner_id`` LEGACY_OWNER) go to the
+first admin at startup (claim_legacy).
+"""
 
 from __future__ import annotations
 
@@ -10,6 +15,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+from src.auth.ownership import LEGACY_OWNER, owner_id
 
 
 @dataclass
@@ -56,7 +63,8 @@ CREATE TABLE IF NOT EXISTS batch_jobs (
     created_at REAL NOT NULL,
     started_at REAL,
     finished_at REAL,
-    payload TEXT NOT NULL
+    payload TEXT NOT NULL,
+    owner_id INTEGER
 );
 """
 
@@ -113,6 +121,23 @@ class BatchJobStore:
     def _init_db(self) -> None:
         with self._writing() as conn:
             conn.executescript(_SCHEMA)
+            if "owner_id" not in {row[1] for row in conn.execute("PRAGMA table_info(batch_jobs)")}:
+                # A batch_jobs.db from before accounts: its jobs are marked until claim_legacy gives them an owner.
+                conn.execute("ALTER TABLE batch_jobs ADD COLUMN owner_id INTEGER")
+                conn.execute("UPDATE batch_jobs SET owner_id = ?", (LEGACY_OWNER,))
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_batch_jobs_owner ON batch_jobs(owner_id, created_at DESC)")
+
+    def claim_legacy(self, owner: int) -> int:
+        """The jobs from before accounts become ``owner``'s. Returns how many."""
+        with self._writing() as conn:
+            return conn.execute("UPDATE batch_jobs SET owner_id = ? WHERE owner_id = ?", (owner, LEGACY_OWNER)).rowcount
+
+    def remove_owner(self, owner: int) -> list[str]:
+        """Delete every job of ``owner`` (its account was deleted). Returns their ids."""
+        with self._writing() as conn:
+            ids = [row[0] for row in conn.execute("SELECT job_id FROM batch_jobs WHERE owner_id = ?", (owner,))]
+            conn.execute("DELETE FROM batch_jobs WHERE owner_id = ?", (owner,))
+        return ids
 
     def _job_from_row(self, row: sqlite3.Row) -> BatchJob:
         # A job stored by an earlier version can hold NaN or Infinity (a temperature); JSON responses can't carry them.
@@ -140,25 +165,28 @@ class BatchJobStore:
         })
 
     def create(self, job: BatchJob) -> BatchJob:
-        """Insert a new job into the store."""
+        """Insert a new job of the current owner into the store."""
         with self._writing() as conn:
             conn.execute(
-                "INSERT INTO batch_jobs (job_id, status, created_at, started_at, finished_at, payload) VALUES (?, ?, ?, ?, ?, ?)",
-                (job.job_id, job.status, job.created_at, job.started_at, job.finished_at, self._payload(job)),
+                "INSERT INTO batch_jobs (job_id, status, created_at, started_at, finished_at, payload, owner_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job.job_id, job.status, job.created_at, job.started_at, job.finished_at, self._payload(job),
+                 owner_id()),
             )
         return job
 
     def get(self, job_id: str) -> BatchJob | None:
-        """Get a job by ID, or None if not found."""
+        """One of the owner's jobs by ID, or None."""
         with self._lock:
             conn = self._get_conn()
-            row = conn.execute("SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT * FROM batch_jobs WHERE job_id = ? AND owner_id = ?",
+                               (job_id, owner_id())).fetchone()
         if row is None:
             return None
         return self._job_from_row(row)
 
     def update(self, job_id: str, **fields: Any) -> bool:
-        """Update specific fields of a job. Returns True if updated."""
+        """Update specific fields of a job (the worker's, by the id it was handed). Returns True if updated."""
         with self._writing() as conn:
             row = conn.execute("SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,)).fetchone()
             if row is None:
@@ -191,34 +219,36 @@ class BatchJobStore:
             )
         return True
 
-    def list_jobs(self, limit: int = 50, status: str | None = None) -> list[BatchJob]:
-        """List jobs, optionally filtered by status."""
+    def list_jobs(self, limit: int = 50, status: str | None = None, *, everyone: bool = False) -> list[BatchJob]:
+        """List the owner's jobs (every account's with ``everyone``: startup's recovery), optionally filtered by
+        status."""
+        conditions, params = [], []
+        if not everyone:
+            conditions.append("owner_id = ?")
+            params.append(owner_id())
+        if status:
+            conditions.append("status = ?")
+            params.append(status)
+        where = f"WHERE {' AND '.join(conditions)} " if conditions else ""
         with self._lock:
-            conn = self._get_conn()
-            if status:
-                rows = conn.execute(
-                    "SELECT * FROM batch_jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM batch_jobs ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            rows = self._get_conn().execute(
+                f"SELECT * FROM batch_jobs {where}ORDER BY created_at DESC LIMIT ?", (*params, limit)
+            ).fetchall()
         return [self._job_from_row(r) for r in rows]
 
     def count(self, status: str | None = None) -> int:
-        """Count jobs, optionally filtered by status, ignoring any list limit."""
+        """Count the owner's jobs, optionally filtered by status, ignoring any list limit."""
         with self._lock:
             conn = self._get_conn()
             if status:
-                row = conn.execute("SELECT COUNT(*) FROM batch_jobs WHERE status = ?", (status,)).fetchone()
+                row = conn.execute("SELECT COUNT(*) FROM batch_jobs WHERE status = ? AND owner_id = ?",
+                                   (status, owner_id())).fetchone()
             else:
-                row = conn.execute("SELECT COUNT(*) FROM batch_jobs").fetchone()
+                row = conn.execute("SELECT COUNT(*) FROM batch_jobs WHERE owner_id = ?", (owner_id(),)).fetchone()
         return row[0]
 
     def delete(self, job_id: str) -> bool:
-        """Delete a job by ID. Returns True if deleted."""
+        """Delete one of the owner's jobs by ID. Returns True if deleted."""
         with self._writing() as conn:
-            cursor = conn.execute("DELETE FROM batch_jobs WHERE job_id = ?", (job_id,))
+            cursor = conn.execute("DELETE FROM batch_jobs WHERE job_id = ? AND owner_id = ?", (job_id, owner_id()))
         return cursor.rowcount > 0

@@ -28,9 +28,10 @@ from src.live_tts import server as live_tts_server
 from src.realtime import server as realtime_server
 from src.routes import realtime, streaming, studio, tts
 from src.storage import SCHEMA_SQL
+from tests.conftest import TEST_AUTH_HEADER
 
-API_KEY = "test-only-api-key"
-AUTH_HEADERS = {"Authorization": f"Bearer {API_KEY}"}
+# Signed in as the test admin (tests/conftest.py); a request here without credentials is signed out.
+AUTH_HEADERS = dict(TEST_AUTH_HEADER)
 UPGRADE_HEADERS = [
     pytest.param([], id="ordinary-http"),
     pytest.param([("Upgrade", "websocket")], id="upgrade-only"),
@@ -49,12 +50,14 @@ UPGRADE_HEADERS = [
     ),
 ]
 
+# Raw HTTP and WebSocket clients: one that sends no credentials is signed out, as on a real server.
+pytestmark = pytest.mark.headerless_is_anonymous
+
 
 @pytest.fixture
 def security_app(monkeypatch, tmp_path):
     settings = Settings(
         _env_file=None,
-        os_api_key=API_KEY,
         os_rate_limit=0,
         os_rate_limit_burst=0,
         os_trust_proxy=False,
@@ -201,14 +204,10 @@ async def test_authenticated_history_reads_and_deletes_work(live_server, securit
         assert security_app.history.list_entries()["total"] == 0
 
 
-@pytest.mark.parametrize("auth_enabled", [True, False])
-async def test_upgrade_header_cannot_skip_rate_limit(live_server, security_app, auth_enabled):
-    security_app.settings.os_api_key = API_KEY if auth_enabled else ""
+async def test_upgrade_header_cannot_skip_rate_limit(live_server, security_app):
     security_app.settings.os_rate_limit = 1
     security_app.settings.os_rate_limit_burst = 2
-    headers = {"Upgrade": "websocket"}
-    if auth_enabled:
-        headers.update(AUTH_HEADERS)
+    headers = {"Upgrade": "websocket", **AUTH_HEADERS}
     async with live_server() as url, httpx.AsyncClient(base_url=url, trust_env=False) as client:
         for _ in range(2):
             response = await client.get("/api/history", headers=headers)
@@ -218,7 +217,7 @@ async def test_upgrade_header_cannot_skip_rate_limit(live_server, security_app, 
         assert response.status_code == 429
         assert "Retry-After" in response.headers
         # Ordinary HTTP shares the same exhausted bucket.
-        response = await client.get("/api/history", headers=AUTH_HEADERS if auth_enabled else {})
+        response = await client.get("/api/history", headers=AUTH_HEADERS)
         assert response.status_code == 429
         for path in ("/health", "/web", "/docs", "/openapi.json"):
             response = await client.get(path, headers={"Upgrade": "websocket"})
@@ -259,10 +258,8 @@ async def test_actual_websockets_keep_route_auth(live_server, path):
         for headers in ({}, {"Authorization": "Bearer wrong-key"}):
             # Accepted, then closed with 4001 and
             # the reason, before the route's session sends anything.
-            assert await _refusal(ws_url, extra_headers=headers) == (4001, "Invalid or missing API key")
+            assert await _refusal(ws_url, extra_headers=headers) == (4001, "Sign in to continue")
         async with connect(ws_url, extra_headers=AUTH_HEADERS) as websocket:
-            assert await websocket.recv() == "authenticated"
-        async with connect(ws_url + f"?api_key={API_KEY}") as websocket:
             assert await websocket.recv() == "authenticated"
 
 
@@ -330,7 +327,7 @@ async def test_websocket_ticket_opens_exactly_one_connection(live_server):
         async with connect(ws_url) as websocket:
             assert await websocket.recv() == "authenticated"
         # A used ticket is accepted and closed with 4001; no second session starts.
-        assert await _refusal(ws_url) == (4001, "Invalid or missing API key")
+        assert await _refusal(ws_url) == (4001, "Sign in to continue")
 
 
 async def test_websocket_handshakes_count_against_the_rate_limit(live_server, security_app):

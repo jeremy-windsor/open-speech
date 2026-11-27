@@ -20,6 +20,7 @@ from src.model_manager import ModelManager
 from src.services import voice_design
 from src.tts.router import TTSRouter
 from src.voice_library import VoiceLibraryManager
+from tests.conftest import TEST_AUTH_HEADER
 from tests.test_breeze_worker import (  # noqa: F401 (fixture)
     DESCRIPTION,
     MODEL,
@@ -253,7 +254,7 @@ def test_a_designed_voice_is_a_recording_any_openai_client_can_name(core):
     # openai-python's audio.speech.create(model=..., voice=..., input=..., response_format="wav").
     response = client.post("/v1/audio/speech", json={
         "model": MODEL, "voice": voice, "input": "Reading in the voice I designed.", "response_format": "wav",
-    }, headers={"Authorization": "Bearer sk-anything", "User-Agent": "OpenAI/Python 1.99.0"})
+    }, headers={**TEST_AUTH_HEADER, "User-Agent": "OpenAI/Python 1.99.0"})
     assert response.status_code == 200, response.text
     with wave.open(io.BytesIO(response.content)) as clip:
         assert clip.getframerate() == 24000

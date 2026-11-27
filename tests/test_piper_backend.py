@@ -252,3 +252,29 @@ class TestPiperBackendVoices:
 
         assert backend.sample_rate == 22050
         assert backend.get_sample_rate("piper/en_US-lessac-low") == 16000
+
+
+class TestOffline:
+    """The hub can't be reached and the voice's config isn't cached."""
+
+    @pytest.fixture
+    def offline(self, monkeypatch):
+        import huggingface_hub
+
+        def unreachable(*_args, **_kwargs):
+            raise OSError("no route to host")
+
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", unreachable)
+        monkeypatch.setattr(huggingface_hub, "try_to_load_from_cache", lambda *_args, **_kwargs: None)
+
+    def test_checking_a_speaker_is_a_client_error_naming_the_cause(self, offline):
+        from src.tts.backends.piper_backend import PiperConfigUnavailableError
+
+        model = "piper/en_US-libritts_r-medium"
+        with pytest.raises(PiperConfigUnavailableError, match="speaker list"):
+            PiperBackend().validate_voice(f"{model}/p225", model)
+
+    def test_listing_voices_shows_the_model_as_one_voice(self, offline):
+        model = "piper/en_US-libritts_r-medium"
+        voices = PiperBackend().list_voices(model)
+        assert [voice.id for voice in voices] == [model]

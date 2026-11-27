@@ -30,6 +30,8 @@ BIG_MODEL_MB = 2048
 DEFAULT_GPU_MB = 2000
 # How long a worker may take to give an unloaded model's memory back (its process restarts).
 RELEASE_WAIT_S = 20.0
+# Longest an admission waits for another admission's unload, or a worker's release, before it is refused.
+ADMISSION_WAIT_S = 30.0
 RELEASE_POLL_S = 0.5
 # OS_GPU_MAX_BIG_MODELS=auto: (card below this many MiB, cap).
 _AUTO_CAPS = ((11 * 1024, 1), (22 * 1024, 2))
@@ -194,7 +196,7 @@ class GpuMemoryGuard:
         self._clock = clock
         self._lock = threading.Lock()
         # Admitted loads still running (token -> model id, MiB): they haven't taken their memory yet.
-        self._reserved: dict[int, tuple[str, int]] = {}
+        self._reserved: dict[int, tuple[str, int, bool]] = {}  # token -> (model id, MiB, pinned)
         # Models an admission is unloading right now.
         self._unloading: set[str] = set()
         self._tokens = itertools.count()
@@ -220,7 +222,7 @@ class GpuMemoryGuard:
         )
 
     def _pending_mb(self, model_id: str) -> int:
-        return sum(mb for reserved_id, mb in tuple(self._reserved.values()) if reserved_id != model_id)
+        return sum(mb for reserved_id, mb, _pinned in tuple(self._reserved.values()) if reserved_id != model_id)
 
     @contextlib.contextmanager
     def admission(
@@ -259,21 +261,25 @@ class GpuMemoryGuard:
         The lock is held only to decide: unloads and release waits run without it."""
         refused: dict[str, str] = {}  # model id -> "busy" or LOCKED
         unloaded: list[GpuResident] = []
+        waiting_since: float | None = None
         while True:
             with self._lock:
-                if any(reserved_id == model_id for reserved_id, _ in self._reserved.values()):
+                if any(reserved_id == model_id for reserved_id, _mb, _pinned in self._reserved.values()):
                     return None
                 memory = self.read()
+                may_wait = waiting_since is None or self._clock() - waiting_since < ADMISSION_WAIT_S
                 step, available, target = (None, None, 0) if memory is None else self._next_step(
-                    model_id, need_mb, memory, residents, pinned, releasing, refused, unloaded
+                    model_id, need_mb, memory, residents, pinned, releasing, refused, unloaded, may_wait
                 )
                 if step is None:
                     token = next(self._tokens)
-                    self._reserved[token] = (model_id, need_mb)
+                    self._reserved[token] = (model_id, need_mb, pinned)
                     return token
                 if step is not _WAIT:
                     self._unloading.add(step.id)
             if step is _WAIT:
+                if waiting_since is None:
+                    waiting_since = self._clock()
                 self._sleep(RELEASE_POLL_S)
                 continue
             try:
@@ -302,8 +308,10 @@ class GpuMemoryGuard:
         releasing: Callable[[], bool],
         refused: dict[str, str],
         unloaded: list[GpuResident],
+        may_wait: bool = True,
     ) -> tuple[object, Callable[[], int], int]:
-        """(None when the load fits, else a resident to unload or _WAIT; the free-memory reader; the target)."""
+        """(None when the load fits, else a resident to unload or _WAIT; the free-memory reader; the target).
+        Once ``may_wait`` is False (ADMISSION_WAIT_S has passed), a load that would wait is refused instead."""
         gone = {resident.id for resident in unloaded}
         loaded = [resident for resident in residents() if resident.id != model_id and resident.id not in gone]
         credit = sum(resident.gpu_mb for resident in loaded if resident.replaced_by_load)
@@ -332,22 +340,41 @@ class GpuMemoryGuard:
         def refusal() -> InsufficientGpuMemoryError:
             return self._refusal(model_id, need_mb, growth, free_now(), memory.total_mb, refused, loaded)
 
+        free = available()
+        waiting = may_wait and (releasing() or bool(self._unloading))
+        cant_fit = free < target and free + sum(resident.gpu_mb for resident in idle) + freed_growth < target
+        if cant_fit and not waiting:
+            raise refusal()  # unloading every idle model wouldn't do: unload none
+        if cant_fit:
+            return _WAIT, available, target  # another unload may make room; unloading more here would not
         cap = max_big_models(memory.total_mb)
         if cap is not None and need_mb >= BIG_MODEL_MB and not pinned:
             big = [resident for resident in candidates if resident.gpu_mb >= BIG_MODEL_MB]
-            if len(big) >= cap:
+            # Big models another admission is unloading still count until they are gone, and big loads admitted and
+            # still running count too (pinned defaults aside), so two that start at once can't both get in.
+            unloading_big = [
+                resident for resident in loaded
+                if resident.id in self._unloading and not resident.pinned and resident.gpu_mb >= BIG_MODEL_MB
+            ]
+            loaded_ids = {resident.id for resident in loaded}
+            loading_big = {
+                reserved_id for reserved_id, mb, reserved_pinned in tuple(self._reserved.values())
+                if reserved_id != model_id and mb >= BIG_MODEL_MB and not reserved_pinned
+                and reserved_id not in loaded_ids
+            }
+            over = len(big) + len(unloading_big) + len(loading_big) - cap + 1
+            if over > 0:
                 idle_big = [resident for resident in big if resident.id not in refused]
-                if not idle_big:
-                    raise self._cap_refusal(model_id, need_mb, growth, memory, cap, refused, big)
-                return idle_big[0], available, target
-        free = available()
+                if len(idle_big) >= over:
+                    return idle_big[0], available, target
+                if unloading_big and may_wait:
+                    return _WAIT, available, target  # until that unload ends, one way or the other
+                raise self._cap_refusal(model_id, need_mb, growth, memory, cap, refused, big, loading_big)
         if free >= target:
             return None, available, target
-        if free + sum(resident.gpu_mb for resident in idle) + freed_growth < target and not releasing():
-            raise refusal()  # unloading every idle model wouldn't do: unload none
         if idle:
             return idle[0], available, target
-        if releasing() or self._unloading:
+        if waiting:
             return _WAIT, available, target
         raise refusal()
 
@@ -413,14 +440,15 @@ class GpuMemoryGuard:
         )
 
     def _cap_refusal(self, model_id: str, need_mb: int, growth_mb: int, memory: GpuMemory, cap: int,
-                     refused: dict[str, str], big: list[GpuResident]) -> InsufficientGpuMemoryError:
-        named = ", ".join(self._label(resident, refused) for resident in big)
-        one = len(big) == 1
+                     refused: dict[str, str], big: list[GpuResident],
+                     loading: Iterable[str] = ()) -> InsufficientGpuMemoryError:
+        named = [self._label(resident, refused) for resident in big] + [f"{name} (loading)" for name in sorted(loading)]
+        one = len(named) == 1
         message = (
             f"{model_id} is a big model (about {gib(need_mb)} of GPU memory), and this {gib(memory.total_mb)} card "
             f"holds at most {cap} big model{'s' if cap != 1 else ''} next to the pinned defaults "
-            f"(OS_GPU_MAX_BIG_MODELS). {named} {'is' if one else 'are'} loaded and can't be unloaded now: unload "
-            f"{'it' if one else 'one'}, or try again once {'it is' if one else 'they are'} idle."
+            f"(OS_GPU_MAX_BIG_MODELS). {', '.join(named)} {'is' if one else 'are'} loaded or loading and can't be "
+            f"unloaded now: unload {'it' if one else 'one'}, or try again once {'it is' if one else 'they are'} idle."
         )
         return InsufficientGpuMemoryError(
             message,

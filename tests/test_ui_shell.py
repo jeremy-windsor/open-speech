@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import re
-from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -378,18 +377,18 @@ TYPES = {".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", 
 def test_the_shell_is_served_revalidated_with_the_web_ui_csp(client):
     """[GS-01] /static/index.html: 200, text/html, Cache-Control: no-cache (an ETag revalidates to 304), and the
     web-UI CSP; /web serves the same shell from disk, its scripts under a URL per release (/static/v/<version>/js/)."""
-    from src.middleware import WEB_UI_CSP
+    from src.middleware import web_ui_csp
 
     page = client.get("/static/index.html")
     assert page.status_code == 200
     assert page.headers["content-type"].startswith("text/html")
     assert page.headers["cache-control"] == "no-cache"
-    assert page.headers["content-security-policy"] == WEB_UI_CSP
+    assert page.headers["content-security-policy"] == web_ui_csp("testserver")
     again = client.get("/static/index.html", headers={"If-None-Match": page.headers["etag"]})
     assert again.status_code == 304 and again.headers["cache-control"] == "no-cache"
     web = client.get("/web")
     assert web.status_code == 200 and web.headers["cache-control"] == "no-cache"
-    assert web.headers["content-security-policy"] == WEB_UI_CSP
+    assert web.headers["content-security-policy"] == web_ui_csp("testserver")
     version = re.search(r'src="/static/v/(\w+)/js/main\.js"', web.text).group(1)
     shell = ui.shell_path().read_text(encoding="utf-8")
     assert web.text == shell.replace('"/static/js/', f'"/static/v/{version}/js/'), "/web serves the shell, scripts per release"
@@ -409,20 +408,14 @@ def test_every_shell_asset_partial_and_the_sprite_are_served_with_their_types(cl
 
 
 def test_the_shell_and_its_assets_are_auth_exempt_but_the_api_is_not(client):
-    """[GS-02] With OS_API_KEY set, /static/* (the shell, modules, partials, sprite, manifest, icons), /web and
-    /health answer without a key; the API needs it."""
-    import src.middleware as mw
-    from src.config import Settings
+    """[GS-02] /static/* (the shell, modules, partials, sprite, manifest, icons), /web and /health answer without
+    signing in; the API needs a signed-in account."""
+    anonymous = {"Authorization": ""}
+    for path in ("/static/index.html", "/static/js/main.js", "/static/js/shell/index.js", "/static/partials/speak.html",
+                 "/static/icons/sprite.svg", "/static/icons/icon.svg", "/static/manifest.webmanifest",
+                 "/static/icons/apple-touch-icon.png", "/web", "/health"):
+        assert client.get(path, headers=anonymous).status_code == 200, path
+    assert client.get("/api/models", headers=anonymous).status_code == 401
+    from tests.conftest import TEST_AUTH_HEADER
 
-    settings = Settings(_env_file=None, os_api_key="shell-secret")
-    mw.reset_security_state_for_tests()
-    try:
-        with patch("src.middleware.settings", settings):
-            for path in ("/static/index.html", "/static/js/main.js", "/static/js/shell/index.js", "/static/partials/speak.html",
-                         "/static/icons/sprite.svg", "/static/icons/icon.svg", "/static/manifest.webmanifest",
-                         "/static/icons/apple-touch-icon.png", "/web", "/health"):
-                assert client.get(path).status_code == 200, path
-            assert client.get("/api/models").status_code == 401
-            assert client.get("/api/models", headers={"Authorization": "Bearer shell-secret"}).status_code == 200
-    finally:
-        mw.reset_security_state_for_tests()
+    assert client.get("/api/models", headers=TEST_AUTH_HEADER).status_code == 200, "the test admin (tests/conftest.py)"

@@ -5,7 +5,7 @@
  */
 import { pauseAll, holdCaptureAudioSession } from './audio.js';
 import { KEYS, read, write, remove } from './storage.js';
-import { setRecording } from './status.js';
+import { setRecording, setRecordingPaused } from './status.js';
 import { toast } from './toast.js';
 import { FRAME_SIZE, PROCESSOR_NAME } from './mic-worklet.js';
 import { rms as rmsOf, peak as peakOf, toDb } from './pcm.js';
@@ -194,7 +194,9 @@ const CALLER_TURNS = 4;
  * this one fail with MicBusyError. Its AudioContext is still made inside the gesture, before the wait.
  *
  * MicSession: {owner, stream, sampleRate, onFrame(cb(Float32Array)) -> off, level() -> {rms, peak, db},
- *   stop()}. Frames are 2048 samples from the AudioWorklet, or 4096 from the ScriptProcessor fallback.
+ *   setPaused(bool), stop()}. Frames are 2048 samples from the AudioWorklet, or 4096 from the ScriptProcessor
+ *   fallback. setPaused(true) says the owner isn't sending what it hears while the capture stays open: the status
+ *   chip reads "Mic paused" until setPaused(false).
  * @param {{owner: 'transcribe'|'voices'|'talk', deviceId?: string, echoCancellation?: boolean,
  *   noiseSuppression?: boolean}} options
  * @returns {Promise<object>} the MicSession
@@ -313,6 +315,9 @@ function makeSession(who, ctx, stream, graph, releaseAudioSession = () => {}) {
       const frame = graph.last();
       const r = rmsOf(frame);
       return { rms: r, peak: peakOf(frame), db: toDb(r) };
+    },
+    setPaused(paused) {
+      if (!stopped && session === s) setRecordingPaused(who, !!paused);
     },
     stop() {
       if (stopped) return;

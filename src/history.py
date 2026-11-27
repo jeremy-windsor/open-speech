@@ -1,4 +1,5 @@
-"""History manager for TTS/STT records."""
+"""History manager for TTS/STT records: each account's own (src/auth/ownership.py). OS_HISTORY_MAX_ENTRIES is per
+account, and clearing History clears only the caller's."""
 
 from __future__ import annotations
 
@@ -7,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from src.auth.ownership import owner_id
 from src.config import settings
 from src.storage import get_db, snapshot, transaction
 
@@ -41,11 +43,12 @@ class HistoryManager:
         with transaction() as db:
             db.execute(
                 """
-                INSERT INTO history_entries (id, type, created_at, model, voice, speed, format, text_preview, full_text, output_path, output_bytes, streamed, meta_json)
-                VALUES (?, 'tts', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO history_entries (id, owner_id, type, created_at, model, voice, speed, format, text_preview, full_text, output_path, output_bytes, streamed, meta_json)
+                VALUES (?, ?, 'tts', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     entry_id,
+                    owner_id(),
                     _now_iso(),
                     model,
                     voice,
@@ -67,11 +70,12 @@ class HistoryManager:
         with transaction() as db:
             db.execute(
                 """
-                INSERT INTO history_entries (id, type, created_at, model, text_preview, full_text, input_filename, streamed, meta_json)
-                VALUES (?, 'stt', ?, ?, ?, ?, ?, 0, ?)
+                INSERT INTO history_entries (id, owner_id, type, created_at, model, text_preview, full_text, input_filename, streamed, meta_json)
+                VALUES (?, ?, 'stt', ?, ?, ?, ?, ?, 0, ?)
                 """,
                 (
                     entry_id,
+                    owner_id(),
                     _now_iso(),
                     model,
                     _preview(result_text),
@@ -84,8 +88,8 @@ class HistoryManager:
         return entry_id
 
     def list_entries(self, type_filter=None, limit=50, offset=0, search=None) -> dict:
-        conditions: list[str] = []
-        params: list = []
+        conditions: list[str] = ["owner_id = ?"]
+        params: list = [owner_id()]
         if type_filter in {"tts", "stt"}:
             conditions.append("type = ?")
             params.append(type_filter)
@@ -94,7 +98,7 @@ class HistoryManager:
             # A literal, case-insensitive substring of the whole text or file name, not the preview.
             conditions.append("(os_contains_casefold(full_text, ?) OR os_contains_casefold(input_filename, ?))")
             params.extend([search.casefold()] * 2)
-        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+        where = f"WHERE {' AND '.join(conditions)}"
 
         with snapshot() as db:  # the total counts the same entries the page is cut from
             total = db.execute(f"SELECT COUNT(*) FROM history_entries {where}", tuple(params)).fetchone()[0]
@@ -108,22 +112,43 @@ class HistoryManager:
             item["meta"] = _parse_meta(item.pop("meta_json", None))
         return {"items": items, "total": total, "limit": int(limit), "offset": int(offset)}
 
+    def get(self, entry_id: str) -> dict | None:
+        """One of the owner's entries, or None."""
+        with snapshot() as db:
+            row = db.execute("SELECT * FROM history_entries WHERE id = ? AND owner_id = ?",
+                             (entry_id, owner_id())).fetchone()
+        return None if row is None else dict(row)
+
     def delete_entry(self, entry_id: str) -> bool:
+        owner = owner_id()
         with transaction() as db:
-            row = db.execute("SELECT output_path FROM history_entries WHERE id = ?", (entry_id,)).fetchone()
+            row = db.execute("SELECT output_path FROM history_entries WHERE id = ? AND owner_id = ?",
+                             (entry_id, owner)).fetchone()
             if not row:
                 return False
             output_path = row["output_path"]
-            db.execute("DELETE FROM history_entries WHERE id = ?", (entry_id,))
+            db.execute("DELETE FROM history_entries WHERE id = ? AND owner_id = ?", (entry_id, owner))
         if output_path:
             self._delete_file_if_exists(output_path)
         return True
 
     def clear_all(self) -> int:
+        owner = owner_id()
         with transaction() as db:
-            rows = db.execute("SELECT output_path FROM history_entries WHERE output_path IS NOT NULL").fetchall()
-            count = db.execute("SELECT COUNT(*) FROM history_entries").fetchone()[0]
-            db.execute("DELETE FROM history_entries")
+            rows = db.execute("SELECT output_path FROM history_entries WHERE output_path IS NOT NULL AND owner_id = ?",
+                              (owner,)).fetchall()
+            count = db.execute("SELECT COUNT(*) FROM history_entries WHERE owner_id = ?", (owner,)).fetchone()[0]
+            db.execute("DELETE FROM history_entries WHERE owner_id = ?", (owner,))
+        for row in rows:
+            self._delete_file_if_exists(row["output_path"])
+        return count
+
+    def remove_owner(self, owner: int) -> int:
+        """Delete every entry of ``owner`` (its account was deleted), with its audio."""
+        with transaction() as db:
+            rows = db.execute("SELECT output_path FROM history_entries WHERE output_path IS NOT NULL AND owner_id = ?",
+                              (owner,)).fetchall()
+            count = db.execute("DELETE FROM history_entries WHERE owner_id = ?", (owner,)).rowcount
         for row in rows:
             self._delete_file_if_exists(row["output_path"])
         return count
@@ -135,8 +160,8 @@ class HistoryManager:
         max_entries = max(0, int(settings.os_history_max_entries))
         if max_entries > 0:
             overflow = db.execute(
-                f"SELECT id FROM history_entries ORDER BY {_NEWEST_FIRST} LIMIT -1 OFFSET ?",
-                (max_entries,),
+                f"SELECT id FROM history_entries WHERE owner_id = ? ORDER BY {_NEWEST_FIRST} LIMIT -1 OFFSET ?",
+                (owner_id(), max_entries),
             ).fetchall()
             for row in overflow:
                 if self.delete_entry(row["id"]):

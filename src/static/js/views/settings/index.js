@@ -1,13 +1,15 @@
 /**
- * Settings: one column of sections (Appearance, Playback, Connection, Server, AI assistant,
- * History, Shortcuts, Developer, About) with an in-page table of contents on desktop. Every control works; all
+ * Settings: one column of sections (Appearance, Playback, Account, Users, Server, AI assistant, History, Shortcuts,
+ * Developer, About) with an in-page table of contents on desktop. Every control works; all
  * but the AI preset editor apply at once.
  *
  * - Appearance: the theme (System / Light / Dark), reduce motion (System / On / Off), and the reading
  *   appearance summary with "Change in the Reader", which hands off through the frozen `open-appearance`
  *   intent (REV-36): the Reader opens its appearance sheet over the last document.
- * - Playback: playback.js. Connection: connection.js (the API key). AI assistant: assistant.js (the status
- *   and the AI preset editor, with Save, Preview and Test).
+ * - Playback: playback.js. Account (the password, two-step sign-in, API tokens, signed-in devices) and Users
+ *   (admins): account.js, twostep.js and users.js. A member has no AI assistant section: only an admin may change the AI connection and the
+ *   presets. AI assistant: assistant.js (the status and the AI preset
+ *   editor, with Save, Preview and Test).
  * - Server and About: read-only, from /health (app.connection) and the model inventory; Check again asks
  *   /health now. History: only working controls (SE-06, BUG-04): the server's two settings by name and a
  *   link to History, where the one Clear all lives.
@@ -23,7 +25,7 @@
  *   already at the top doesn't scroll, so no scroll event says so.
  * - The reading summary follows the reading appearance, and the 960 px breakpoint (the Reader's default size
  *   differs on either side). The default speed follows the Reader's speed shortcuts while Settings shows.
- * - Screenshot hook: `#settings?shot=<section>` (connection, playback, …) jumps to that section.
+ * - Screenshot hook: `#settings?shot=<section>` (account, playback, …) jumps to that section.
  * @module views/settings/index
  */
 import { setBusy } from '../../core/dom.js';
@@ -37,9 +39,11 @@ import { classifyKind, deviceLabel } from '../../core/models.js';
 import { openShortcuts } from '../../shell/shortcuts-sheet.js';
 import { loadedName } from '../models/cards.js';
 import { readingSummary, STATE_WORDS, SECTIONS } from './logic.js';
-import { bindConnection } from './connection.js';
 import { bindPlayback } from './playback.js';
 import { bindAssistant } from './assistant.js';
+import { bindAccount } from './account.js';
+import { bindUsers } from './users.js';
+import { bindTwoStep } from './twostep.js';
 
 /** The loaded models in words: "Kokoro on GPU, whisper base on CPU", or "None". */
 export function loadedModelsText(list) {
@@ -114,10 +118,13 @@ function createView(root) {
     frame: 0,
     tracking: null,      // the scroll/resize listeners' remover while Settings shows
   };
-  const connection = bindConnection(root);
   const playback = bindPlayback(root);
   const assistant = bindAssistant(root);
-  st.offs.push(() => connection.destroy(), () => playback.destroy(), () => assistant.destroy());
+  const account = bindAccount(root);
+  const users = bindUsers(root);
+  const twoStep = bindTwoStep(root);
+  st.offs.push(() => playback.destroy(), () => assistant.destroy(), () => account.destroy(), () => users.destroy(),
+    () => twoStep.destroy());
 
   const listen = (el, type, fn) => {
     if (!el) return;
@@ -125,6 +132,23 @@ function createView(root) {
     st.offs.push(() => el.removeEventListener(type, fn));
   };
   const setText = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
+  const assistantTitle = $('se-assistant-title');
+  const assistantLink = root.querySelector('.se-toc__link[data-target="se-assistant-title"]');
+
+  /** A member: the AI assistant section goes (admins define the AI assistants; a member picks one in Talk). */
+  function isMember() {
+    const { account } = app.get();
+    return !!account.user && account.user.role !== 'admin';
+  }
+
+  function syncRole() {
+    const member = isMember();
+    const section = assistantTitle ? assistantTitle.closest('section') : null;
+    if (section) section.hidden = member;
+    const item = assistantLink ? assistantLink.closest('li') : null;
+    if (item) item.hidden = member;
+    return member;
+  }
 
   /* ── appearance ── */
 
@@ -227,7 +251,8 @@ function createView(root) {
   });
 
   const sectionList = () => SECTIONS.map((name) => $(`se-${name}-title`)).filter(Boolean)
-    .map((heading) => ({ id: heading.id, el: heading.closest('section') || heading }));
+    .map((heading) => ({ id: heading.id, el: heading.closest('section') || heading }))
+    .filter((s) => !s.el.hidden);   // Account and Users show once signed in
 
   /** Mark the section the page shows now (see the module header). */
   function locateCurrent() {
@@ -296,6 +321,11 @@ function createView(root) {
 
   /* ── sync from the store ── */
 
+  st.offs.push(app.select((s) => s.account, () => {
+    const wasHidden = assistantTitle && assistantTitle.closest('section').hidden;
+    if (!syncRole() && wasHidden && st.visible) assistant.show({ reason: 'route' });
+  }));
+  syncRole();
   st.offs.push(app.select((s) => s.prefs, () => { playback.sync(); syncAppearance(); }));
   st.offs.push(app.select((s) => s.reading, () => syncAppearance()));
   st.offs.push(app.select((s) => [s.connection, s.models], () => syncServer(), { equals: (a, b) => a[0] === b[0] && a[1] === b[1] }));
@@ -312,11 +342,13 @@ function createView(root) {
   return {
     show(route, nav) {
       st.visible = true;
-      connection.sync();
       playback.sync();
       syncAppearance();
       syncServer();
-      assistant.show(nav);
+      if (!syncRole()) assistant.show(nav);
+      account.show();
+      twoStep.show();
+      users.show();
       startTracking();
       const shot = route && route.shot;
       if (shot && SECTIONS.includes(shot)) {
@@ -331,16 +363,19 @@ function createView(root) {
     hide() {
       st.visible = false;
       stopTracking();
-      connection.mask();
       assistant.hide();
+      account.hide();
+      twoStep.hide();
+      users.hide();
     },
     /** For tests. */
     get state() {
       return { visible: st.visible, current: st.current };
     },
     goTo,
-    connection,
     assistant,
+    account,
+    users,
     destroy() {
       stopTracking();
       for (const off of st.offs.splice(0)) off();

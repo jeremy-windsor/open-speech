@@ -350,6 +350,12 @@ async def _one_session() -> tuple[Exception | None, float]:
     return None, time.monotonic() - started
 
 
+@pytest.fixture(autouse=True)
+def _no_earlier_download_failure(monkeypatch):
+    # The back-off after a failed download is process-wide: each test starts without one.
+    monkeypatch.setattr(silero, "_last_failure", None)
+
+
 class TestModelDownload:
     @pytest.fixture
     def fake_model(self, monkeypatch, tmp_path):
@@ -366,6 +372,27 @@ class TestModelDownload:
         monkeypatch.setattr(urllib.request, "urlretrieve", no_network)
         monkeypatch.setattr(urllib.request, "urlopen", no_network)
         return content
+
+    async def test_after_a_failed_download_the_async_load_waits_before_trying_again(self, monkeypatch, fake_model):
+        # Offline, every Wyoming voice command and stream retried the download (up to 60 s each).
+        attempts = []
+
+        def urlopen(url, timeout=None):
+            attempts.append(url)
+            raise OSError("no route to host")
+
+        monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+        model_path = silero.SILERO_CACHE_DIR / silero.SILERO_ONNX_FILENAME
+        with pytest.raises((OSError, RuntimeError)):
+            await silero._ensure_model_file(model_path)
+        with pytest.raises(RuntimeError, match="tried again after"):
+            await silero._ensure_model_file(model_path)
+        assert len(attempts) == 1
+
+        monkeypatch.setattr(silero, "_last_failure", (time.monotonic() - silero.SILERO_RETRY_AFTER_S - 1, OSError("x")))
+        with pytest.raises((OSError, RuntimeError)):
+            await silero._ensure_model_file(model_path)
+        assert len(attempts) == 2  # tried again once the wait has passed
 
     async def test_download_is_bounded_and_does_not_hold_the_vad_lock(self, monkeypatch, tmp_path, fake_model):
         """A stalled download inside _vad_lock blocked every later streaming and realtime
@@ -423,8 +450,12 @@ class TestModelDownload:
         assert all("timed out" in str(result) for result in results)
         assert list(tmp_path.iterdir()) == []
 
-        # The failure is not cached: the next session tries again.
+        # The next session within SILERO_RETRY_AFTER_S is told at once; once that has passed, it tries again.
         monkeypatch.setattr(urllib.request, "urlopen", lambda _url, timeout=None: io.BytesIO(fake_model))
+        with pytest.raises(RuntimeError, match="tried again after"):
+            await asyncio.wait_for(silero.get_vad_model(), timeout=5)
+        failed_at, error = silero._last_failure
+        monkeypatch.setattr(silero, "_last_failure", (failed_at - silero.SILERO_RETRY_AFTER_S - 1, error))
         assert isinstance(await asyncio.wait_for(silero.get_vad_model(), timeout=5), SileroVAD)
 
     async def test_cached_model_is_loaded_without_a_download(self, tmp_path, fake_model):

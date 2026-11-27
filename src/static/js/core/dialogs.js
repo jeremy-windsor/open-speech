@@ -275,15 +275,16 @@ export function confirm({ title, message = '', confirmLabel = 'OK', cancelLabel 
  * Ask for a short text in #app-prompt. Returns the trimmed value, or null when cancelled. A `validate`
  * error (or `required` with an empty value) shows in the field's error slot (aria-invalid,
  * aria-describedby) and keeps the dialog open. Pass `error` to open it with a message already shown,
- * for example a 409 conflict from the server on the previous attempt.
+ * for example a 409 conflict from the server on the previous attempt. `secret` asks for a password: a password
+ * field, returned as typed (not trimmed).
  * @param {{title: string, label: string, value?: string, hint?: string, placeholder?: string,
  *   maxLength?: number, validate?: ((value: string) => string|null)|null, confirmLabel?: string,
- *   required?: boolean, error?: string}} options
+ *   required?: boolean, error?: string, secret?: boolean}} options
  * @returns {Promise<string|null>}
  */
 export function prompt({
   title, label, value = '', hint = '', placeholder = '', maxLength = 200, validate = null,
-  confirmLabel = 'Save', required = true, error = '',
+  confirmLabel = 'Save', required = true, error = '', secret = false,
 } = {}) {
   const run = () => new Promise((resolve) => {
     const dialog = ensurePrompt();
@@ -298,6 +299,8 @@ export function prompt({
     hintEl.textContent = String(hint || '');
     hintEl.hidden = !hint;
     ok.textContent = confirmLabel;
+    input.type = secret ? 'password' : 'text';
+    input.setAttribute('autocomplete', secret ? 'current-password' : 'off');
     input.value = String(value ?? '');
     input.setAttribute('placeholder', placeholder || '');
     if (!placeholder) input.removeAttribute('placeholder');
@@ -324,7 +327,7 @@ export function prompt({
     let answer = null;
     const onSubmit = (event) => {
       event.preventDefault();
-      const text = String(input.value || '').trim();
+      const text = secret ? String(input.value || '') : String(input.value || '').trim();
       let problem = null;
       if (required && !text) problem = 'This field is required.';
       if (!problem && typeof validate === 'function') {
@@ -350,6 +353,11 @@ export function prompt({
         form.removeEventListener('submit', onSubmit);
         cancel.removeEventListener('click', onCancel);
         input.removeEventListener('input', onInput);
+        if (secret) {
+          input.value = '';
+          input.type = 'text';
+          input.setAttribute('autocomplete', 'off');
+        }
         resolve(answer);
       },
     });

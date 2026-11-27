@@ -30,6 +30,7 @@ from src.tts.external import ExternalProviderError
 from src.tts.models import ModelOptionValues
 from src.tts.pipeline import encode_audio
 from src.tts.router import NoTTSBackendsError
+from src.utils.redact import redact_paths
 
 logger = logging.getLogger(__name__)
 
@@ -113,10 +114,10 @@ async def design_voice_sample_response(*, request: VoiceDesignRequest, settings,
     except NoTTSBackendsError as exc:
         raise _provider_missing(exc) from exc
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=redact_paths(str(exc))) from exc
     except Exception as exc:
         logger.exception("Voice design failed")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail=redact_paths(str(exc))) from exc
     if not samples.size:
         raise HTTPException(status_code=502, detail="The model returned no audio")
     seconds = samples.size / sample_rate

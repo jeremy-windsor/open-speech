@@ -104,6 +104,7 @@ function createEngine() {
     waitText: '',         // a one-off waiting text ("Voice changed. Re-rendering from here.")
     lastSaved: '',
     lastSaveAt: 0,
+    savedAt: '',          // updated_at of the saved position this tab knows (opened with, or its last save)
     raf: 0,
     preparingTimer: null,
     slowTimer: null,
@@ -765,7 +766,15 @@ function createEngine() {
     stopTicker();
   }
 
-  async function startAt(index, offsetMs = 0, { reason = 'jump', resume = false } = {}) {
+  /** Where a block's last sentence starts in a part (ms from the part's start), or null when the part has no marks for it. */
+  function lastSentenceMs(part, block) {
+    const marks = (part?.sentences || []).filter((m) => m.block === block);
+    if (!marks.length) return null;
+    return marks.reduce((a, b) => ((b.start_ms || 0) > (a.start_ms || 0) ? b : a)).start_ms || 0;
+  }
+
+  /** lastSentence: start at the block's last sentence once its part is known (Previous sentence across parts). */
+  async function startAt(index, offsetMs = 0, { reason = 'jump', resume = false, lastSentence = false } = {}) {
     const doc = r.doc;
     if (!doc?.blocks.length) return;
     if (app.get().recording) {
@@ -837,8 +846,9 @@ function createEngine() {
         return;
       }
       if (found?.part.status === 'ready' && found.part.url) {
+        const last = lastSentence ? lastSentenceMs(found.part, at) : null;
         try {
-          await beginPart(found.part, found.offsetMs + offset, token);
+          await beginPart(found.part, last !== null ? last : found.offsetMs + offset, token);
         } catch (error) {
           if (token === r.token) fail(error?.message || String(error));
         }
@@ -1312,11 +1322,22 @@ function createEngine() {
     r.lastSaved = body;
     return apiPut(docUrl(doc.id, '/progress'), payload, { keepalive, accept: 'json', timeoutMs: REQUEST_TIMEOUT_MS })
       .then((data) => {
+        if (data?.progress?.updated_at && r.doc?.id === doc.id) r.savedAt = String(data.progress.updated_at);
         if (data?.progress) emit('progress', { docId: doc.id, progress: data.progress });
       })
       .catch((error) => {
         if (isRetryable(error) && r.lastSaved === body) r.lastSaved = '';   // try again with the next save
       });
+  }
+
+  /** Whether a saved position is newer than the one this tab knows (another tab or device saved it since). */
+  function newerProgress(progress) {
+    // The server's times carry microseconds, which not every browser's Date.parse reads: milliseconds suffice.
+    const ms = (text) => Date.parse(String(text || '').replace(/(\.\d{3})\d+/, '$1'));
+    const at = ms(progress?.updated_at);
+    if (!Number.isFinite(at)) return false;
+    const known = ms(r.savedAt);
+    return !Number.isFinite(known) || at > known;
   }
 
   /* ───────────── page lifecycle ───────────── */
@@ -1410,7 +1431,10 @@ function createEngine() {
      */
     load(doc) {
       if (!doc || !doc.id) throw new TypeError('load() needs a document with an id');
-      if (r.doc && r.doc.id === doc.id) return;
+      if (r.doc && r.doc.id === doc.id) {
+        engine.adoptProgress(doc.id, doc.progress);
+        return;
+      }
       if (r.doc) engine.unload();
       bindGlobal();
       elements();
@@ -1420,6 +1444,7 @@ function createEngine() {
       r.chapterAt = chapterMap(blocks.length, chapters);
       r.voice = null;   // resolved when playback starts: the models may still be loading
       r.resume = doc.progress || null;
+      r.savedAt = String(doc.progress?.updated_at || '');
       r.parts = [];
       r.renderKey = '';
       r.known = new Map();
@@ -1463,10 +1488,32 @@ function createEngine() {
         r.resume = null;
         r.parts = [];
         r.lastSaved = '';
+        r.savedAt = '';
       }
       updateWakeLock();
       flushState();
       return saving;
+    },
+
+    /**
+     * Take a position saved elsewhere (another tab or device) for the loaded document when it is newer than the one
+     * this tab knows and nothing plays here: the cursor and the next Play go there, and this tab never saves its
+     * older position over it. A paused part is let go (Play starts from the newer position).
+     * @returns {boolean} whether the position moved to it
+     */
+    adoptProgress(docId, progress) {
+      const doc = r.doc;
+      if (!doc?.blocks.length || doc.id !== docId || r.playing || !newerProgress(progress)) return false;
+      r.token += 1;
+      haltAudio();
+      r.resume = progress;
+      r.savedAt = String(progress.updated_at);
+      r.speed = documentSpeed(progress, r.speed);
+      for (const el of elements()) applyRate(el);
+      setCursor(clamp(progress.block_index ?? 0, 0, doc.blocks.length - 1), -1, 'open');
+      r.lastSaved = JSON.stringify(progressPayload());
+      flushState();
+      return true;
     },
 
     /** Play from the cursor (unlocking the elements inside this gesture), or resume the paused part (RE-30). */
@@ -1585,7 +1632,10 @@ function createEngine() {
       engine.jumpTo(target);
     },
 
-    /** Previous or next sentence inside the playing part; elsewhere it falls back to the paragraph. */
+    /**
+     * Previous or next sentence inside the playing part; back from a part's first sentence, the last sentence of the
+     * paragraph before when its part is known; elsewhere it falls back to the paragraph.
+     */
     skipSentence(delta) {
       const active = r.active;
       if (active && !r.waiting) {
@@ -1599,6 +1649,22 @@ function createEngine() {
           emitState();
           return;
         }
+        const prev = r.cursor - 1;
+        if (delta < 0 && prev >= 0) {
+          const parts = [...r.parts, ...knownFor(candidateVoice()).values()];
+          const part = parts.find((p) => p && p.first_block <= prev && prev <= p.last_block && lastSentenceMs(p, prev) !== null);
+          if (part) {
+            const start = locate(prev, [part]);
+            engine.jumpTo(prev, { offsetMs: Math.max(0, lastSentenceMs(part, prev) - (start ? start.offsetMs : 0)) });
+            return;
+          }
+          if (r.playing) {
+            // Its part isn't known yet: it starts at that sentence once it is.
+            r.resume = null;
+            startAt(prev, 0, { lastSentence: true });
+            return;
+          }
+        }
       }
       engine.skipBlock(delta);
     },
@@ -1610,9 +1676,10 @@ function createEngine() {
     },
 
     /**
-     * Skip by seconds from where the element plays (a parked seek counts): before 0 goes to the previous block,
-     * past the part's end to the next; ignored while waiting (RE-43). With prefs.snapToSentence it lands on the
-     * start of the sentence there (never backwards for a forward skip).
+     * Skip by seconds from where the element plays (a parked seek counts); ignored while waiting (RE-43). A skip
+     * past the part's edge moves the same seconds on the chapter timeline (seekChapterMs); one past the chapter's
+     * start or end goes to the previous or next block. With prefs.snapToSentence a skip lands on the start of the
+     * sentence there (never backwards for a forward skip inside the part).
      */
     seekBy(seconds) {
       const active = r.active;
@@ -1620,13 +1687,21 @@ function createEngine() {
       const el = active.el;
       const from = positionOf(el);
       let to = from + (Number(seconds) || 0);
-      if (to < 0) {
-        engine.jumpTo(active.part.first_block - 1);
-        return;
-      }
       const duration = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : (active.part.duration_ms || 0) / 1000;
-      if (duration && to >= duration) {
-        if (active.part.last_block + 1 < blockCount()) engine.jumpTo(active.part.last_block + 1);
+      if (to < 0 || (duration && to >= duration)) {
+        const t = currentTimeline();
+        let ms = t ? t.elapsedMs + (Number(seconds) || 0) * 1000 : -1;
+        if (t && ms >= 0 && ms < t.durationMs) {
+          const target = prefs.get().snapToSentence !== false
+            ? timeline.seekTarget(t.segments, ms, { blocks: r.doc.blocks }) : null;
+          // In another part, a skip lands on the start of the sentence there, as one inside the part does.
+          if (target && target.part) ms -= target.partOffsetMs - sentenceStartMs(target.part, target.partOffsetMs);
+          engine.seekChapterMs(ms);
+        } else if (to < 0) {
+          engine.jumpTo(active.part.first_block - 1);
+        } else if (active.part.last_block + 1 < blockCount()) {
+          engine.jumpTo(active.part.last_block + 1);
+        }
         return;
       }
       if (prefs.get().snapToSentence !== false) {

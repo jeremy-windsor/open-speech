@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import ssl
 import subprocess
 import time
@@ -14,7 +15,6 @@ import urllib.request
 import wave
 from pathlib import Path
 from typing import Any
-
 
 DEFAULT_TEXT = (
     "In the beginning God created the heaven and the earth. "
@@ -235,7 +235,8 @@ def main() -> int:
     parser.add_argument("--mode", choices=("oneshot", "live"), default="oneshot")
     parser.add_argument("--output", default="tts-benchmark.wav")
     parser.add_argument("--results", default="tts-benchmark.json")
-    parser.add_argument("--api-key", default="")
+    parser.add_argument("--token", dest="api_key", default=os.environ.get("OPEN_SPEECH_TOKEN", ""),
+                        help="An API token (default: the OPEN_SPEECH_TOKEN environment variable)")
     parser.add_argument("--insecure", action="store_true")
     parser.add_argument("--no-load", action="store_true")
     parser.add_argument("--voice-library-ref")

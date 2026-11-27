@@ -61,7 +61,7 @@ describe('Talk view: off and loading', () => {
     assert.equal(t.env.location.hash, '#settings');
   });
 
-  it('a load that fails shows why with Retry; a refused key says "API key needed"', async () => {
+  it('a load that fails shows why with Retry; a refused key says "Signed out"', async () => {
     let fail = true;
     t = await mountView({ routes: { 'GET /api/assistant': () => (fail ? json(500, { error: { message: 'boom' } }) : json(200, { enabled: true, host: 'x', model: 'm' })) } });
     const banner = t.$('tk-load-error');
@@ -76,7 +76,7 @@ describe('Talk view: off and loading', () => {
     t.ctl.destroy();
     t.env.restore();
     t = await mountView({ routes: { 'GET /api/assistant': () => json(401, { error: { message: 'Invalid API key' } }) } });
-    assert.match(t.$('tk-load-error').textContent, /API key needed/);
+    assert.match(t.$('tk-load-error').textContent, /Signed out/);
   });
 });
 
@@ -248,14 +248,13 @@ describe('Talk view: talking', () => {
     assert.equal(visible(help), true);
     assert.match(help.textContent, /Microphone problem/);
     assert.match(help.textContent, /You can still type your questions\./);
-    ws.serverClose(4001, 'Invalid or missing API key');
+    ws.serverClose(4001, 'Sign in to continue');
     await settle(t.env);
     const banner = t.$('tk-error');
     assert.equal(visible(banner), true);
     assert.equal(banner.getAttribute('role'), 'alert');
     assert.match(banner.textContent, /Talk stopped/);
-    assert.match(banner.textContent, /API key/);
-    assert.ok(banner.querySelector('[data-action="open-settings"]'));
+    assert.match(banner.textContent, /Sign in to continue/);
     assert.equal(label(t.$('tk-start')), 'Start talking');
   });
 
@@ -990,12 +989,12 @@ describe('Talk view: Interrupt by talking off', () => {
 /* ───────────── who answers ───────────── */
 
 const ASSISTANTS = Object.freeze([
-  { id: 'a-hermes', name: 'Hermes', url: 'http://hermes.lan:8642/v1', model: 'hermes-agent', api_key_set: true, sources: {}, enabled: true },
-  { id: 'a-strata', name: 'Strata', url: 'http://strata.lan:9000/v1', model: 'strata-1', api_key_set: false, sources: {}, enabled: true },
+  { id: 'a-laptop', name: 'Laptop', url: 'http://laptop.lan:8081/v1', model: 'laptop-agent', api_key_set: true, sources: {}, enabled: true },
+  { id: 'a-office', name: 'Office', url: 'http://office.lan:9000/v1', model: 'office-1', api_key_set: false, sources: {}, enabled: true },
 ]);
 
 /** The assistant routes: the status names the one in use; activate puts another in use. */
-function assistantRoutes({ active = 'a-hermes', presets = null, refuse = false } = {}) {
+function assistantRoutes({ active = 'a-laptop', presets = null, refuse = false } = {}) {
   const state = { active, activates: [] };
   const list = () => ({ active: state.active, locked: false, assistants: ASSISTANTS.map((a) => ({ ...a, active: a.id === state.active })) });
   const routes = {
@@ -1021,8 +1020,8 @@ describe('Talk view: who answers', () => {
     t = await mountView({ routes: fake.routes });
     const pick = t.$('tk-assistant');
     assert.equal(visible(t.$('tk-assistant-field')), true);
-    assert.deepEqual(Array.from(pick.querySelectorAll('option')).map((o) => [o.value, o.textContent]), [['a-hermes', 'Hermes (in use)'], ['a-strata', 'Strata']]);
-    assert.equal(pick.value, 'a-hermes');
+    assert.deepEqual(Array.from(pick.querySelectorAll('option')).map((o) => [o.value, o.textContent]), [['a-laptop', 'Laptop (in use)'], ['a-office', 'Office']]);
+    assert.equal(pick.value, 'a-laptop');
     assertAccessibleNames(t.root);
     t.env.click(t.$('tk-start'));
     await settle(t.env);
@@ -1032,17 +1031,17 @@ describe('Talk view: who answers', () => {
     const store = await load('core/store.js');
     let told = 0;
     const off = store.on('assistants:changed', () => { told += 1; });
-    t.env.change(pick, 'a-strata');
+    t.env.change(pick, 'a-office');
     await settle(t.env);
     await settle(t.env);
     off();
-    assert.deepEqual(fake.state.activates, ['a-strata']);
+    assert.deepEqual(fake.state.activates, ['a-office']);
     assert.equal(told, 1, 'the other views hear of it');
     const update = sent(ws).filter((e) => e.type === 'session.update').at(-1);
-    assert.deepEqual(update.session.assistant, { preset: 'voice', assistant: 'a-strata' });
+    assert.deepEqual(update.session.assistant, { preset: 'voice', assistant: 'a-office' });
     assert.equal(ws.readyState, 1, 'the conversation goes on');
-    assert.deepEqual(Array.from(pick.querySelectorAll('option')).map((o) => o.textContent), ['Hermes', 'Strata (in use)']);
-    assert.equal(pick.value, 'a-strata');
+    assert.deepEqual(Array.from(pick.querySelectorAll('option')).map((o) => o.textContent), ['Laptop', 'Office (in use)']);
+    assert.equal(pick.value, 'a-office');
     // Another preset follows its own assistant again.
     t.env.change(t.$('tk-preset'), 'short');
     await settle(t.env);
@@ -1057,38 +1056,38 @@ describe('Talk view: who answers', () => {
     await settle(t.env);
     const ws = lastSocket(t.env);
     await accept(t.env, ws);
-    t.env.change(t.$('tk-assistant'), 'a-strata');
+    t.env.change(t.$('tk-assistant'), 'a-office');
     await settle(t.env);
     await settle(t.env);
-    fake.state.active = 'a-hermes';
+    fake.state.active = 'a-laptop';
     const store = await load('core/store.js');
     store.emit('assistants:changed');
     await settle(t.env);
     await settle(t.env);
     const update = sent(ws).filter((e) => e.type === 'session.update').at(-1);
-    assert.deepEqual(update.session.assistant, { preset: 'voice', assistant: 'a-hermes' });
-    assert.equal(t.$('tk-assistant').value, 'a-hermes');
+    assert.deepEqual(update.session.assistant, { preset: 'voice', assistant: 'a-laptop' });
+    assert.equal(t.$('tk-assistant').value, 'a-laptop');
   });
 
   it('a preset that names a saved assistant shows it as the one that answers; one that names a gone one shows the one in use', async () => {
-    const presets = [{ id: 'voice', name: 'Voice', builtin: true, assistant: 'a-strata' }, { id: 'short', name: 'Short answers', builtin: false, assistant: 'a-gone' }];
+    const presets = [{ id: 'voice', name: 'Voice', builtin: true, assistant: 'a-office' }, { id: 'short', name: 'Short answers', builtin: false, assistant: 'a-gone' }];
     t = await mountView({ routes: assistantRoutes({ presets }).routes });
-    assert.equal(t.$('tk-assistant').value, 'a-strata');
+    assert.equal(t.$('tk-assistant').value, 'a-office');
     t.env.change(t.$('tk-preset'), 'short');
     await settle(t.env);
-    assert.equal(t.$('tk-assistant').value, 'a-hermes');
+    assert.equal(t.$('tk-assistant').value, 'a-laptop');
   });
 
   it('a switch the server refuses says so in a toast and the select shows who answers still; nothing is sent', async () => {
     const fake = assistantRoutes({ refuse: true });
     t = await mountView({ routes: fake.routes });
-    t.env.change(t.$('tk-assistant'), 'a-strata');
+    t.env.change(t.$('tk-assistant'), 'a-office');
     await settle(t.env);
     await settle(t.env);
-    assert.equal(t.$('tk-assistant').value, 'a-hermes');
+    assert.equal(t.$('tk-assistant').value, 'a-laptop');
     const toast = t.doc.querySelector('.toast');
     assert.ok(toast, 'a toast');
-    assert.match(toast.textContent, /Couldn't switch to “Strata”/);
+    assert.match(toast.textContent, /Couldn't switch to “Office”/);
   });
 
   it('with no saved assistants (an older server, or none saved) there is no Assistant select and the list is never asked for', async () => {
@@ -1149,5 +1148,34 @@ describe('Talk view: a model that only designs voices', () => {
     await settle(t.env);
     assert.match(t.$('tk-voice').textContent, /Same as Speak · Bella/);
     assert.equal(t.$('tk-voice-hint').hidden, true);
+  });
+});
+
+describe('Talk view: Play on an answer during a conversation', () => {
+  it('reads the answer and the conversation goes on, its socket open', async () => {
+    t = await mountView({ routes: { 'POST /v1/audio/speech': () => bytes(200, new Uint8Array([1, 2, 3]), 'audio/mpeg') } });
+    const audio = await load('core/audio.js');
+    t.$('tk-text-only').checked = true;
+    t.env.change(t.$('tk-text-only'));
+    t.env.input(t.$('tk-text'), 'What is a good name for a gray cat?');
+    t.env.click(t.$('tk-send'));
+    await settle(t.env);
+    const ws = lastSocket(t.env);
+    await accept(t.env, ws);
+    const create = sent(ws).find((e) => e.type === 'conversation.item.create');
+    ws.serverSend(ga.typedAdded(create.item.id, 'What is a good name for a gray cat?'));
+    ws.serverSend(ga.responseCreated('resp_1'));
+    ws.serverSend({ type: 'response.output_text.delta', response_id: 'resp_1', item_id: 'ai_resp_1', output_index: 0, content_index: 0, delta: 'How about Pebble?' });
+    ws.serverSend({ type: 'response.output_text.done', response_id: 'resp_1', item_id: 'ai_resp_1', output_index: 0, content_index: 0, text: 'How about Pebble?' });
+    ws.serverSend(ga.done('resp_1'));
+    await settle(t.env, 1000);
+    assert.equal(t.ctl.engine.getState().phase, 'ready');
+
+    t.env.click(t.doc.querySelector('#tk-log [data-action="play-answer"]'));
+    await settle(t.env);
+    await settle(t.env);
+    assert.equal(audio.current().id, 'talk-answer', 'the answer plays');
+    assert.equal(t.ctl.engine.isActive(), true, 'the conversation goes on');
+    assert.equal(ws.readyState, 1, 'its socket is open, so the AI keeps the conversation');
   });
 });

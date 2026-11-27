@@ -192,10 +192,12 @@ _LOAD_REQUESTS = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("first", "second"), [("unified", "tts_route"), ("tts_route", "tts_route")])
-async def test_concurrent_tts_loads_leave_one_tts_model_loaded(first, second):
-    # README: "Loading a TTS model always unloads the previously loaded one first, so only one TTS
-    # model is loaded at a time." Both load routes take ModelManager's TTS operation lock.
+async def test_concurrent_tts_loads_leave_one_tts_model_loaded(first, second, monkeypatch):
+    # A load unloads the other loaded TTS models (the pinned TTS_MODEL aside: pinning is off here). Both load routes
+    # take ModelManager's TTS operation lock.
     from src.model_manager import ModelManager
+
+    monkeypatch.setattr(main_module.settings, "os_pin_default_models", False)
     from src.services.models import ModelProgressService
 
     router = _OverlappingLoadTTSRouter()

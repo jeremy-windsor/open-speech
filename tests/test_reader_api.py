@@ -3,7 +3,6 @@ from __future__ import annotations
 import time
 import warnings
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -12,7 +11,6 @@ from fastapi.testclient import TestClient
 
 from src import main as main_module
 from src import storage as storage_module
-from src.config import Settings
 from src.main import app
 from src.reader.renderer import ReaderRenderer
 from src.routes import reader as reader_routes
@@ -125,6 +123,23 @@ def test_import_reads_the_saved_document_back_off_the_event_loop(client, monkeyp
     monkeypatch.setattr(main_module.reader_store, "get_document", get_document_noting_the_loop)
     assert _paste(client).status_code == 201
     assert on_event_loop == [False]
+
+
+@pytest.mark.parametrize("body", [
+    b'{"type": "text", "text": "x", "n": ' + b"1" * 5000 + b"}",
+    b"[" * 100_000 + b"]" * 100_000,
+], ids=["huge-number", "deep-nesting"])
+def test_json_python_cannot_read_is_a_400_with_a_fixed_message(client, body):
+    response = client.post("/v1/reader/documents", content=body, headers={"content-type": "application/json"})
+    assert response.status_code == 400
+    assert response.json()["error"]["message"] == "Request body is not valid JSON"
+
+
+@pytest.mark.parametrize("data", [b"\xff\xfe\x00\xd8a\x00", b"\xfe\xff\xd8\x00\x00a", b"\xff\xfe\x00"])
+def test_a_text_file_its_encoding_cannot_decode_gets_a_fixed_message(client, data):
+    response = client.post("/v1/reader/documents", files={"file": ("notes.txt", data, "text/plain")})
+    assert response.status_code == 422
+    assert response.json()["error"]["message"] == "The file's text isn't in an encoding the Reader can read"
 
 
 def test_epub_upload(client):
@@ -242,12 +257,14 @@ def test_render_parts_and_signed_media(client):
     path, query = url.split("?")
     params = dict(item.split("=") for item in query.split("&"))
     flipped = ("1" if params["sig"][0] == "0" else "0") + params["sig"][1:]
-    assert client.get(f"{path}?exp={params['exp']}&sig={flipped}").status_code == 403
-    assert client.get(f"{path}?exp={int(params['exp']) + 1}&sig={params['sig']}").status_code == 403
-    assert client.get(f"{path}?exp={int(time.time()) - 5}&sig={'0' * 32}").status_code == 403
+    owner = params["u"]
+    assert client.get(f"{path}?exp={params['exp']}&u={owner}&sig={flipped}").status_code == 403
+    assert client.get(f"{path}?exp={int(params['exp']) + 1}&u={owner}&sig={params['sig']}").status_code == 403
+    assert client.get(f"{path}?exp={params['exp']}&u={int(owner) + 1}&sig={params['sig']}").status_code == 403
+    assert client.get(f"{path}?exp={int(time.time()) - 5}&u={owner}&sig={'0' * 32}").status_code == 403
     other = path.replace(parts[0]["id"], parts[1]["id"])
     assert client.get(f"{other}?{query}").status_code == 403
-    assert client.get(f"{path}?exp={params['exp']}&sig={'é' * 8}").status_code == 422
+    assert client.get(f"{path}?exp={params['exp']}&u={owner}&sig={'é' * 8}").status_code == 422
 
 
 def test_missing_audio_file_is_rendered_again(client):
@@ -261,16 +278,15 @@ def test_missing_audio_file_is_rendered_again(client):
     assert client.get(again["url"]).status_code == 200
 
 
-def test_media_links_skip_api_key_but_library_needs_it(client):
+def test_media_links_need_no_sign_in_but_the_library_does(client):
     document_id = _paste(client).json()["id"]
     url = _render_ready(client, document_id)[0]["url"]
-    secured = Settings(os_api_key="secret123", stt_model="test-model", stt_device="cpu")
+    anonymous = {"Authorization": ""}
 
-    with patch("src.middleware.settings", secured):
-        assert client.get("/v1/reader/documents").status_code == 401
-        assert client.get("/v1/reader/documents", headers={"Authorization": "Bearer secret123"}).status_code == 200
-        assert client.get(url).status_code == 200
-        assert client.get(url.split("?")[0]).status_code == 422
+    assert client.get("/v1/reader/documents", headers=anonymous).status_code == 401
+    assert client.get("/v1/reader/documents").status_code == 200
+    assert client.get(url, headers=anonymous).status_code == 200
+    assert client.get(url.split("?")[0], headers=anonymous).status_code == 422
 
 
 def test_progress_offset_is_bounded_by_what_sqlite_stores(client):
@@ -348,10 +364,7 @@ def test_media_supports_head(client):
     document_id = _paste(client).json()["id"]
     url = _render_ready(client, document_id)[0]["url"]
     whole = client.get(url).content
-    secured = Settings(os_api_key="secret123", stt_model="test-model", stt_device="cpu")
-
-    with patch("src.middleware.settings", secured):
-        response = client.head(url)
+    response = client.head(url, headers={"Authorization": ""})
 
     assert response.status_code == 200
     assert response.headers["content-type"] == "audio/mpeg"
@@ -782,3 +795,53 @@ def test_reader_media_follows_tts_normalize_output_after_a_restart(tmp_path, mon
     finally:
         for renderer in running:
             renderer.stop()
+
+
+def test_a_stored_block_holding_a_nul_is_sized_past_it_by_the_part_planner(client):
+    # SQLite's LENGTH() stops at a NUL. Import strips them; the planner still sizes a block that holds one.
+    from src.reader import store as reader_store_module
+
+    imported = _paste(client, text="Short first paragraph.\n\nSecond paragraph here.", title="nul")
+    assert imported.status_code == 201
+    document_id = imported.json()["id"]
+    held = "Hi" + chr(0) + "x" * 2000
+    with reader_store_module._writing() as db:
+        db.execute("UPDATE reader_blocks SET text = ? WHERE document_id = ? AND block_index = 1", (held, document_id))
+
+    outline = main_module.reader_store.outline(document_id)
+    assert [chars for _block, _chapter, chars, _kind in outline][1] >= len(held)
+
+
+def test_the_document_limit_counts_the_title(client, monkeypatch):
+    monkeypatch.setattr(main_module.settings, "reader_max_document_chars", 30)
+    assert _paste(client, text="Twenty-five characters ok", title="T").status_code == 201
+    too_long = _paste(client, text="Twenty-five characters ok", title="A title of thirty characters.")
+    assert too_long.status_code == 413
+
+
+def test_an_epub_found_too_long_while_it_is_read_is_a_413(client, monkeypatch):
+    from tests.test_reader_sources import _epub
+
+    monkeypatch.setattr(main_module.settings, "reader_max_document_chars", 50)
+    data = _epub([("One", "<p>" + "A sentence of plain words. " * 20 + "</p>")])
+    response = client.post("/v1/reader/documents", files={"file": ("long.epub", data, "application/epub+zip")})
+    assert response.status_code == 413
+    assert response.json()["error"]["message"] == "Document is longer than the limit of 50 characters"
+
+
+def test_a_reader_part_follows_how_its_models_backend_reads_text(monkeypatch):
+    from types import SimpleNamespace
+
+    from src import main as main_module
+    from src.reader.renderer import part_id
+
+    backends = {"supertonic": SimpleNamespace(text_revision=2), "kokoro": SimpleNamespace()}
+    router = SimpleNamespace(get_backend=lambda model: backends[model])
+    monkeypatch.setattr(main_module, "tts_router", router)
+
+    assert main_module._text_revision_key("kokoro") == ""
+    assert main_module._text_revision_key("unrouted") == ""
+    revised = main_module._text_revision_key("supertonic")
+    assert revised
+    assert part_id("d", 0, 1, "supertonic", "M1", speech_key=revised) != part_id("d", 0, 1, "supertonic", "M1")
+    assert main_module.reader_renderer.model_key_fn("kokoro") == ""

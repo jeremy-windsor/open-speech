@@ -855,3 +855,108 @@ def test_markdown_heading_and_inline_markup_parse_as_before():
             "A bold and soft and quiet and gone word, a link and image, tags **kept**, not closed and <!-- open.",
         ),
     ]
+
+
+NUL, ESC = chr(0), chr(27)
+
+
+def test_control_characters_are_removed_at_import_whitespace_ones_still_separate_words():
+    document = parse_pasted("One" + NUL + "word" + ESC + " and" + chr(11) + "two.", title="Ti" + NUL + "tle")
+
+    assert document.chapters[0].blocks[0].text == "Oneword and two."
+    assert document.title == "Title"
+
+
+@pytest.mark.parametrize("codec", ["utf-16-le", "utf-16-be"])
+def test_utf16_text_without_a_byte_order_mark_is_read_as_utf16(codec):
+    text = "Hello world. This is a plain sentence.\n\nA second paragraph."
+    document = parse_upload("notes.txt", text.encode(codec), max_uncompressed=MB)
+
+    assert [block.text for block in document.chapters[0].blocks] == [
+        "Hello world. This is a plain sentence.", "A second paragraph.",
+    ]
+
+
+def test_eight_bit_text_with_no_zero_bytes_is_not_taken_for_utf16():
+    document = parse_upload("notes.txt", "Café au lait.".encode("cp1252"), max_uncompressed=MB)
+    assert document.chapters[0].blocks[0].text == "Café au lait."
+
+
+def test_author_and_chapter_titles_are_cut_to_200_characters():
+    from src.reader.document import MAX_TITLE_CHARS, Block, Chapter, Document
+
+    parsed = Document(title="T", source_type="epub", author="W" * 5000, chapters=[Chapter("C" * 5000, [Block("Text.")])])
+    document = finalize(parsed, "fallback")
+
+    assert len(document.author) == MAX_TITLE_CHARS == 200
+    assert len(document.chapters[0].title) == MAX_TITLE_CHARS
+
+
+def test_stored_chars_counts_the_title_author_and_chapter_titles():
+    data = _epub([("Contents label", "<p>Text.</p>")])
+    document = parse_upload("tiny.epub", data, max_uncompressed=10 * MB)
+
+    # The label is also the chapter's spoken opening heading: it is counted once, as text.
+    assert document.chapters[0].blocks[0].text == "Contents label"
+    assert document.stored_chars == document.char_count + len("Tiny Book") + len("A. Writer")
+
+    pasted = parse_pasted("Just a paragraph with no heading.", title="Notes")
+    assert pasted.stored_chars == pasted.char_count + len("Notes")
+
+
+def test_an_epub_past_the_character_limit_stops_unpacking_at_its_byte_budget(monkeypatch):
+    from src.reader.document import DocumentTooLongError
+    from src.reader.sources import epub
+
+    unpacked = []
+    real_read = epub._Members.read
+
+    def read(self, name, limit=None):
+        data = real_read(self, name, limit)
+        unpacked.append((name, len(data)))
+        return data
+
+    monkeypatch.setattr(epub._Members, "read", read)
+    import random
+
+    rng = random.Random(7)  # words that don't compress far, as a real book's don't
+    text = " ".join("".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(6)) for _ in range(20_000))
+    data = _epub([("One", f"<p>{text}</p>")])
+
+    with pytest.raises(DocumentTooLongError, match="larger than a document of 1,000 characters"):
+        parse_upload("big.epub", data, max_uncompressed=100 * MB, max_chars=1000)
+    chapter_bytes = [size for name, size in unpacked if name.endswith("ch0.xhtml")]
+    assert chapter_bytes == [1000 * epub.TEXT_BYTES_PER_CHAR + 1]
+
+
+def _deflated(data: bytes) -> bytes:
+    """The same EPUB with its files compressed (_epub stores them as they are)."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            target.writestr(info.filename, source.read(info))
+    return out.getvalue()
+
+
+@pytest.mark.parametrize(("files", "repeat"), [(1, 400_000), (40, 30_000)], ids=["one-large-file", "many-small-files"])
+def test_epub_chapters_that_unpack_past_100_to_1_are_refused_before_they_are_parsed(monkeypatch, files, repeat):
+    from src.reader.sources import epub
+
+    parsed = []
+    real_parse = epub.parse_page
+    monkeypatch.setattr(epub, "parse_page", lambda markup: parsed.append(len(markup)) or real_parse(markup))
+    markup = "<div><span></span></div>" * repeat  # 9.6 MB in one file, or 40 files of 0.7 MB, in a few KB packed
+    data = _deflated(_epub([(f"C{i}", markup) for i in range(files)]))
+
+    with pytest.raises(ValueError, match="more than 100 times their packed size"):
+        parse_upload("markup.epub", data, max_uncompressed=100 * MB, max_chars=5_000_000)
+    assert sum(parsed) <= 2 * MB
+
+
+def test_an_unclosed_footnote_marker_ends_with_its_paragraph():
+    html = ("<html><body><p>Before.<sup>1</p><p>The rest of the page.</p><p>Closed<sup>2</sup> marker.</p>"
+            "<table><tr><td>a<sup>3</td><td>b</td></tr><tr><td>c</td></tr></table></body></html>")
+    document = parse_upload("page.html", html.encode(), max_uncompressed=MB)
+    texts = [block.text for block in document.chapters[0].blocks]
+    assert texts[:3] == ["Before.", "The rest of the page.", "Closed marker."]
+    assert "b" in " ".join(texts[3:]) and "c" in " ".join(texts[3:]), texts

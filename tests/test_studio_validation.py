@@ -19,12 +19,12 @@ from src.main import app
     ("/api/conversations/example/render", "conversation_manager", {"sample_rate": 48001}),
     ("/api/composer/render", "composer_manager", {"sample_rate": 0, "tracks": []}),
     ("/api/composer/render", "composer_manager", {"sample_rate": -16000, "tracks": []}),
-    ("/api/composer/render", "composer_manager", {"sample_rate": 10**9, "tracks": [{"source_path": "a.wav"}]}),
+    ("/api/composer/render", "composer_manager", {"sample_rate": 10**9, "tracks": [{"source": {"kind": "recording", "id": "a"}}]}),
     ("/api/composer/render", "composer_manager", {"format": "flac", "tracks": []}),
-    ("/api/composer/render", "composer_manager", {"tracks": [{"source_path": "a.wav", "volume": "NaN"}]}),
-    ("/api/composer/render", "composer_manager", {"tracks": [{"source_path": "a.wav", "offset_s": "Infinity"}]}),
-    ("/api/composer/render", "composer_manager", {"tracks": [{"source_path": "a.wav", "offset_s": 365 * 86400.0}]}),
-    ("/api/composer/render", "composer_manager", {"tracks": [{"source_path": "a.wav"}] * 65}),
+    ("/api/composer/render", "composer_manager", {"tracks": [{"source": {"kind": "recording", "id": "a"}, "volume": "NaN"}]}),
+    ("/api/composer/render", "composer_manager", {"tracks": [{"source": {"kind": "recording", "id": "a"}, "offset_s": "Infinity"}]}),
+    ("/api/composer/render", "composer_manager", {"tracks": [{"source": {"kind": "recording", "id": "a"}, "offset_s": 365 * 86400.0}]}),
+    ("/api/composer/render", "composer_manager", {"tracks": [{"source": {"kind": "recording", "id": "a"}}] * 65}),
 ])
 def test_invalid_render_parameters_never_reach_renderer(monkeypatch, endpoint, manager, payload):
     renderer = MagicMock(return_value={"duration_ms": 1})
@@ -39,7 +39,7 @@ def test_invalid_render_parameters_never_reach_renderer(monkeypatch, endpoint, m
 @pytest.mark.parametrize("sample_rate", [8000, 16000, 22050, 44100, 48000])
 @pytest.mark.parametrize("endpoint,manager,payload", [
     ("/api/conversations/example/render", "conversation_manager", {}),
-    ("/api/composer/render", "composer_manager", {"tracks": [{"source_path": "a.wav", "offset_s": 7200}]}),
+    ("/api/composer/render", "composer_manager", {"tracks": [{"source": {"kind": "recording", "id": "a"}, "offset_s": 7200}]}),
 ])
 def test_common_render_sample_rates_reach_renderer(monkeypatch, endpoint, manager, payload, sample_rate):
     renderer = MagicMock(return_value={"duration_ms": 1})

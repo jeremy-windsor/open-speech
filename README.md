@@ -2,14 +2,21 @@
 
 **Self-hosted speech-to-text and text-to-speech with OpenAI-compatible APIs and a web app.**
 
-[![Version](https://img.shields.io/badge/version-0.18.1-blue?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.19.0-blue?style=flat-square)](CHANGELOG.md)
 [![Docker Hub](https://img.shields.io/docker/pulls/jwindsor1/open-speech?style=flat-square&logo=docker)](https://hub.docker.com/r/jwindsor1/open-speech)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue?style=flat-square&logo=python)](https://python.org)
 
 Open Speech runs speech models on your own machine, CPU or NVIDIA GPU, and serves them through OpenAI-style
 endpoints, a WebSocket streaming API, Wyoming for Home Assistant, and a web app for reading, speaking,
-transcribing and making voices. Current release: **v0.18.1** ([changelog](CHANGELOG.md)).
+transcribing and making voices. Current release: **v0.19.0** ([changelog](CHANGELOG.md)).
+
+<p align="center">
+  <img src="docs/images/home.png" alt="The web app's Home screen: Reader, Speak, Transcribe and Talk" width="860">
+</p>
+
+[Features](#features) · [Quick start](#quick-start) · [Use it from other apps](#use-it-from-other-apps) ·
+[Models](#models) · [Configuration](#configuration) · [Documentation](#documentation)
 
 Use it in three ways:
 
@@ -39,9 +46,24 @@ Use it in three ways:
   `/v1/models` and `/v1/realtime`.
 - **Wyoming** for Home Assistant voice pipelines.
 - **GPU memory guard**: checks free GPU memory before each load and unloads idle models to make room.
-- **Secure defaults**: HTTPS, an optional API key, Host and Origin checks, and rate limits.
+- **Security**: sign-in always required, with separate accounts and API tokens; HTTPS and Host and Origin checks
+  by default; rate limits when you set them.
+
+<p align="center">
+  <img src="docs/images/speak.png" alt="Speak: text, model, voice, speed, format and effects" width="640">
+  &nbsp;
+  <img src="docs/images/speak-phone.png" alt="Speak in a mobile browser" width="185">
+</p>
 
 ## Quick start
+
+> **Before you start:** everything on port `8100` but `/health` and the web app's files needs a signed-in account
+> or an API token ([Accounts](docs/SECURITY.md#accounts)). Wyoming (port `10400`) has no authentication at all: the
+> base Compose file publishes it on `127.0.0.1` only, and Docker's published ports can bypass a host firewall such
+> as `ufw`.
+>
+> **Upgrading from 0.18 or earlier?** Signing in is now required and `OS_API_KEY` is gone: read the
+> [upgrade notes](CHANGELOG.md#0190---2026-11-26) first.
 
 ### Docker run
 
@@ -63,7 +85,7 @@ docker run -d --name open-speech -p 8100:8100 --gpus all \
   jwindsor1/open-speech:latest
 ```
 
-Keep the `-v` volumes: your voices, recordings, Reader documents, history and AI settings are written under
+Keep the `-v` volumes: the accounts, voices, recordings, Reader documents, history and AI settings are written under
 `/home/openspeech/data`, and downloaded models under `/home/openspeech/.cache/huggingface`. Without them both are
 lost when the container is removed, which is how you upgrade: `docker pull jwindsor1/open-speech:cpu` (or
 `:latest`), `docker rm -f open-speech`, then the same `docker run`.
@@ -93,11 +115,21 @@ OPEN_SPEECH_IMAGE=jwindsor1/open-speech:latest
 
 ### First run
 
-Open **https://localhost:8100/web** and accept the self-signed certificate. The first start downloads the
+Open **https://localhost:8100/web** and accept the self-signed certificate. Sign in as `admin` with the password
+`admin`, from this machine or the local network within 24 hours of the first start, and choose a new password
+when asked. After 24 hours that password stops working: set one with
+`docker exec -it -u openspeech open-speech python -m src.auth reset-password admin` (or `docker compose exec`)
+([Accounts](docs/SECURITY.md#accounts)). The first start downloads the
 default text-to-speech model, Kokoro (about 330 MB), in the background. The first transcription downloads Parakeet;
 on a GPU that first load, with a one-time conversion, takes about 7 minutes, so press **Download** on it in
 **Models** to have it ready sooner.
 Parakeet is English-only; for other languages pick a Whisper model in Transcribe or set `STT_MODEL`.
+
+As an admin, add an account for each person in **Settings › Users**: each account's recordings, voices, presets,
+History, conversations and Reader documents are its own. Scripts and other apps use an API token (below). Two-step
+sign-in (an authenticator app, recovery codes or passkeys) is optional, for each account in **Settings › Account**;
+passkeys need the server reached by a host name with a certificate the browser trusts
+([Two-step sign-in](docs/SECURITY.md#two-step-sign-in)).
 
 Requests addressed to an IP address, `localhost` or a LAN name such as `lan-box.local` work as they are. A DNS name
 such as `speech.example.com` gets `400 Host not allowed` until you list it in `OS_ALLOWED_HOSTS`
@@ -105,17 +137,19 @@ such as `speech.example.com` gets `400 Host not allowed` until you list it in `O
 
 ## Use it from other apps
 
-Point an app or SDK written for OpenAI's audio API at `https://HOST:8100/v1`, with any API key (or `OS_API_KEY`
-when the server has one). `tts-1` and `whisper-1` use the server's default models, and an Open Speech model ID
-such as `kokoro` picks that model:
+Point an app or SDK written for OpenAI's audio API at `https://HOST:8100/v1`, with an API token from
+**Settings › Account › API tokens** as its API key ([API tokens](docs/SECURITY.md#api-tokens)). `tts-1` and
+`whisper-1` use the server's default models, and an Open Speech model ID such as `kokoro` picks that model:
 
 ```python
+import os
+
 import httpx
 from openai import OpenAI
 
 client = OpenAI(
     base_url="https://localhost:8100/v1",
-    api_key="not-needed",  # use your OS_API_KEY if one is set
+    api_key=os.environ["OPEN_SPEECH_TOKEN"],  # an API token
     http_client=httpx.Client(verify=False),  # accept the self-signed cert
 )
 
@@ -134,7 +168,8 @@ with client.audio.speech.with_streaming_response.create(
 - **Open WebUI.** In Admin Panel › Settings › Audio, choose OpenAI for speech-to-text and text-to-speech, with the
   base URL above, the model `whisper-1` for STT, and `kokoro` (or `tts-1`) with a voice such as `af_heart` for TTS.
 - **Home Assistant.** Add the Wyoming Protocol integration with the Open Speech host and port `10400`
-  ([Wyoming](docs/API.md#wyoming)). Wyoming has no authentication.
+  ([Wyoming](docs/API.md#wyoming)). Wyoming has no authentication, so Compose publishes it on `127.0.0.1` only: for
+  Home Assistant on another machine, set `OS_WYOMING_HOST=0.0.0.0` in `.env`.
 - **Self-signed certificate.** Most apps other than browsers refuse it: turn HTTPS off on a trusted network
   (`OS_SSL_ENABLED=false`, then `http://HOST:8100/v1`), or give Open Speech a trusted certificate
   ([HTTPS](docs/API.md#https)).
@@ -188,7 +223,6 @@ Settings are environment variables, set in `.env`. The ones most people change:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `OS_API_KEY` | empty (no key) | Require `Authorization: Bearer KEY` on the API ([API key](docs/SECURITY.md#api-key)) |
 | `OS_SSL_ENABLED` | `true` | HTTPS with a generated self-signed certificate; `false` serves plain HTTP |
 | `OS_ALLOWED_HOSTS` | empty | DNS names served besides IP addresses and LAN names |
 | `STT_MODEL` | Parakeet in the images | The speech-to-text model for requests that name none, or `whisper-1` |
@@ -215,7 +249,7 @@ setting, the `.env` quoting rules and the Docker defaults are in [docs/CONFIGURA
 | [AI agents](docs/AI-AGENTS.md) | Open Speech as the speech layer of an agent that does its own thinking |
 | [Local listener](docs/LOCAL-LISTENER.md) | An always-on microphone listener smoke test |
 | [TTS backends](docs/TTS-BACKENDS.md) | The backend contract, voice worker deployment, conformance checks |
-| [Security](docs/SECURITY.md) | API key, host names, browser origins, reverse proxies, TLS |
+| [Security](docs/SECURITY.md) | Accounts, API tokens, host names, browser origins, reverse proxies, TLS |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | The server log and common problems |
 | [Development](docs/DEVELOPMENT.md) | Installing from source, tests, building images |
 | [Changelog](CHANGELOG.md) | What changed in each release |

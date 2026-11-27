@@ -15,6 +15,7 @@ import numpy as np
 
 from src.live_tts.segmenter import split_sentences
 from src.tts.backends.base import TTSLoadedModelInfo, VoiceInfo, check_declared_language
+from src.tts.text_normalizer import REVISION as TEXT_REVISION
 from src.tts.text_normalizer import normalize_english
 from src.tts.voices import parse_voice_spec
 
@@ -259,6 +260,14 @@ class SupertonicBackend:
     def validate_text(text: str) -> None:
         if not any(char.isalnum() for char in text):
             raise ValueError("Input text is empty")
+
+    # How it reads text (normalize_english): Reader parts rendered with another reading are spoken again.
+    text_revision = TEXT_REVISION
+
+    @staticmethod
+    def spoken_text(text: str) -> str:
+        """The text as synthesize speaks it in English, numbers and symbols spelled out (the input limit's check)."""
+        return normalize_english(text)
 
     @staticmethod
     def _language(lang_code: str | None) -> str:

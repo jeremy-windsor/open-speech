@@ -286,9 +286,9 @@ function failureCopyOf(e) {
     return { title, message, detail: '', action: 'retry' };
   }
   if (e.kind === 'auth' || e.status === 401) {
-    return { title: 'API key needed', message: e.message || "Enter the server's API key in Settings › Connection.", detail: '', action: 'open-settings' };
+    return { title: 'Signed out', message: e.message || 'Sign in to continue.', detail: '', action: 'open-settings' };
   }
-  if (e.kind === 'locked') return { title: 'Too many wrong keys', message: e.message || '', detail: '', action: 'open-settings' };
+  if (e.kind === 'locked') return { title: 'Too many failed sign-ins', message: e.message || '', detail: '', action: 'open-settings' };
   if (e.kind === 'network') return { title: "Can't reach Open Speech", message: 'Check that it is running, then try again.', detail: '', action: 'retry' };
   if (e.kind === 'timeout') return { title: "The server didn't answer", message: 'It may be busy. Try again.', detail: '', action: 'retry' };
   if (code === 'validation_error') {

@@ -61,16 +61,40 @@
     [data-view="settings"] .se-seg .seg__opt { min-inline-size: 44px; }
   }
 
-  /* ───────────── Connection ───────────── */
-  [data-view="settings"] .se-key { max-width: 34rem; }
-  [data-view="settings"] .se-key__row { display: flex; gap: var(--sp-2); }
-  [data-view="settings"] .se-key__input { flex: 1; min-width: 0; font-family: var(--font-mono); }
-  [data-view="settings"] .se-key__show { flex: none; }
-  [data-view="settings"] .se-key__eye-off { display: none; }
-  [data-view="settings"] .se-key__show[aria-pressed="true"] .se-key__eye { display: none; }
-  [data-view="settings"] .se-key__show[aria-pressed="true"] .se-key__eye-off { display: block; }
-  /* Empty, the status line takes no room but stays in the accessibility tree, so its first message is spoken. */
-  [data-view="settings"] .se-key__status:empty {
+  /* ───────────── Server and About ───────────── */
+  [data-view="settings"] .se-kv { max-width: 40rem; }
+
+  /* ───────────── Account and Users ───────────── */
+  [data-view="settings"] .se-acct__group { display: grid; gap: var(--sp-3); max-width: 34rem; min-width: 0; }
+  [data-view="settings"] .se-acct__group .field + .field { margin-top: 0; }   /* the group's gap spaces them */
+  [data-view="settings"] .se-acct__title { font-size: var(--fs-md); }
+  [data-view="settings"] .se-acct__list { display: grid; gap: var(--sp-2); min-width: 0; margin: 0; padding: 0; list-style: none; }
+  [data-view="settings"] .se-acct__row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--sp-2) var(--sp-3);
+    min-width: 0;
+    padding: var(--sp-3);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+  }
+  [data-view="settings"] .se-acct__main { display: grid; gap: 2px; flex: 1 1 14rem; min-width: 0; }
+  [data-view="settings"] .se-acct__name { min-width: 0; font-weight: var(--fw-label); overflow-wrap: anywhere; }
+  [data-view="settings"] .se-acct__meta { color: var(--text-2); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  [data-view="settings"] .se-acct__sub { flex: 1 1 100%; }
+  [data-view="settings"] .se-acct__new { display: grid; gap: var(--sp-2); min-width: 0; }
+  [data-view="settings"] .se-acct__new[hidden] { display: none; }
+  [data-view="settings"] .se-acct__token { font-family: var(--font-mono); }
+  [data-view="settings"] .se-acct__subtitle { font-size: var(--fs-sm); font-weight: var(--fw-label); }
+  [data-view="settings"] .se-acct__qr { display: block; width: 174px; max-width: 100%; height: auto; }
+  [data-view="settings"] .se-acct__codes {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: var(--sp-1) var(--sp-3);
+    margin: 0; padding: 0; list-style: none; font-family: var(--font-mono);
+  }
+  [data-view="settings"] .se-acct__actions { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-inline-start: auto; }
+  /* An empty status line stays in the accessibility tree, so its first message is announced. */
+  [data-view="settings"] .se-acct__status:empty {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -78,11 +102,6 @@
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  [data-view="settings"] .se-key__status[data-tone="ok"] .ico { color: var(--success); }
-  [data-view="settings"] .se-key__status .ico { width: 18px; height: 18px; }
-
-  /* ───────────── Server and About ───────────── */
-  [data-view="settings"] .se-kv { max-width: 40rem; }
   [data-view="settings"] .se-about { display: flex; align-items: center; gap: var(--sp-3); }
   [data-view="settings"] .se-about__mark { width: 40px; height: 40px; border-radius: var(--r-sm); }
   [data-view="settings"] .se-about__mark .ico { width: 24px; height: 24px; }

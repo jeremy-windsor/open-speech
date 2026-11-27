@@ -369,3 +369,22 @@ def test_unrelated_pipeline_load_errors_are_not_reported_as_gated(fake_pyannote)
 
     with pytest.raises(AttributeError, match="klustering"):
         PyannoteDiarizer(device="cpu")
+
+
+@pytest.mark.parametrize("version", ["3", "4"])
+def test_both_pyannote_result_shapes_give_the_speaker_turns(version):
+    # pyannote.audio 3 returns the Annotation; 4 (the lock file's) returns a DiarizeOutput holding it.
+    from src.diarization.pyannote_diarizer import PyannoteDiarizer
+
+    turn = SimpleNamespace(start=0.5, end=1.25)
+    annotation = SimpleNamespace(itertracks=lambda **kwargs: [(turn, None, "SPEAKER_01")])
+    result = annotation if version == "3" else SimpleNamespace(
+        speaker_diarization=annotation, exclusive_speaker_diarization=annotation, speaker_embeddings=None,
+    )
+    diarizer = object.__new__(PyannoteDiarizer)
+    diarizer._pipeline = lambda _path: result
+    diarizer._device = "cpu"
+
+    segments = diarizer.diarize(b"RIFF")
+
+    assert [(s.speaker, s.start, s.end) for s in segments] == [("SPEAKER_01", 0.5, 1.25)]

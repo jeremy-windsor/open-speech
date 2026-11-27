@@ -563,7 +563,7 @@ def test_clean_markdown_time_grows_linearly_with_unclosed_markup(text):
         ("![x](y) [](z) [w]", "x [](z) [w]"),
         ("<!-- x --> y <!--", "y <!--"),
         ("<?php x ?> <!DOCTYPE html> <!-->", "<!-->"),
-        ("`a` and ￰5￱", "a and ￰5￱"),   # only placeholders of its own are restored
+        ("`a` and " + chr(0xFFF0) + "5" + chr(0xFFF1), "a and 5"),   # typed placeholder characters are dropped, never restored
     ],
 )
 def test_clean_markdown_pairs_each_opener_with_the_first_closer_on_its_line(text, spoken):
@@ -1106,3 +1106,31 @@ def test_split_sentences_cuts_a_long_cjk_sentence_at_a_clause_mark():
 def test_text_without_the_new_marks_is_cut_as_before(text, expected):
     """A guard: the ASCII rules, which need a space after the mark, are unchanged."""
     assert [text[start:end] for start, end in split_sentences(text, 400)] == expected
+
+
+def test_text_holding_the_code_placeholder_speaks_the_code_span_once():
+    code = "open the pod bay doors " * 10
+    placeholder = chr(0xFFF0) + "0" + chr(0xFFF1)
+    segmenter = LiveTextSegmenter(mode="natural", max_chars=500, max_words=80)
+    segments = segmenter.append(f"`{code}` " + (placeholder + " ") * 40 + "end.\n") + segmenter.flush()
+
+    spoken = " ".join(segment.text for segment in segments)
+    assert spoken.count("open the pod bay doors") == 10
+    assert max(len(segment.text) for segment in segments) <= 500
+
+
+def test_a_run_of_combining_marks_does_not_carry_a_cut_past_the_cap():
+    from src.live_tts.segmenter import MAX_GRAPHEME_EXTEND
+
+    segmenter = LiveTextSegmenter(mode="natural", max_chars=500, max_words=80)
+    segments = segmenter.append("a" + chr(0x301) * 3000 + " and then the sentence goes on. ") + segmenter.flush()
+
+    assert max(len(segment.text) for segment in segments) <= 500 + MAX_GRAPHEME_EXTEND
+
+
+def test_a_real_cluster_at_the_cap_is_kept_whole():
+    segmenter = LiveTextSegmenter(mode="responsive", max_chars=20, max_words=80)
+    cluster = "e" + chr(0x301) + chr(0x323)
+    segments = segmenter.append("x" * 19 + cluster + "yyyy") + segmenter.flush()
+
+    assert not any(segment.text.startswith(chr(0x301)) or segment.text.startswith(chr(0x323)) for segment in segments)

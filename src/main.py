@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import reprlib
+import shutil
 import time
 from contextlib import asynccontextmanager
 from importlib.metadata import PackageNotFoundError
@@ -18,6 +19,8 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from src import assistant
+from src.auth import core as accounts
+from src.auth import ownership
 from src.batch.store import BatchJobStore
 from src.batch.worker import BatchWorker, recover_interrupted_jobs
 from src.cache.tts_cache import PCM_SAMPLE_RATE, get_shared_tts_cache
@@ -56,9 +59,10 @@ from src.routes import web as web_routes
 from src.services import models as model_service
 from src.services import stt as stt_service
 from src.services import tts as tts_service
-from src.storage import init_db
+from src.storage import claim_legacy_rows, init_db, once
 from src.tts.pipeline import encode_with_ffmpeg
 from src.tts.router import TTSRouter
+from src.utils.text import repair_surrogates
 from src.voice_library import VoiceLibraryManager
 
 LOG_FORMAT = "%(asctime)s %(name)s %(levelname)s %(message)s"
@@ -85,7 +89,7 @@ def uvicorn_log_level(level: str) -> str:
     """uvicorn's log_level for OS_LOG_LEVEL, so its access log follows; never below "info".
 
     uvicorn has no DEBUG lines of its own. At "debug" its websockets protocol, which logs to uvicorn.error, prints
-    each handshake's request headers (Authorization: Bearer <OS_API_KEY> among them) and every frame.
+    each handshake's request headers (Authorization: Bearer <API token> among them) and every frame.
     """
     return "info" if level == "DEBUG" else level.lower()
 
@@ -93,7 +97,7 @@ def uvicorn_log_level(level: str) -> str:
 configure_logging(settings.os_log_level)
 logger = logging.getLogger("open-speech")
 
-__version__ = "0.18.1"
+__version__ = "0.19.0"
 STATIC_DIR = Path(__file__).parent / "static"
 
 
@@ -115,7 +119,29 @@ tts_router = TTSRouter(
     external_providers=settings.tts_external_providers,
 )
 model_manager = ModelManager(stt_router=backend_router, tts_router=tts_router)
-# Wyoming gets the same instance for this directory (src/wyoming/tts_handler.py).
+
+# A member speaks with TTS_MODEL or a model already downloaded or loaded; loading another is an
+# admin's. Models found usable are remembered for a while, so a long Live or Reader session asks once.
+MEMBER_MODEL_OK_S = 30.0
+_member_models_ok: dict[str, float] = {}
+
+
+def _member_tts_guard(model_id: str) -> None:
+    if not accounts.serving_a_member() or not model_id or model_id == settings.tts_model:
+        return
+    now = time.monotonic()
+    if _member_models_ok.get(model_id, 0.0) > now:
+        return
+    try:
+        state = getattr(model_manager.status(model_id).state, "value", None)
+    except Exception:  # noqa: BLE001 - a model whose state can't be read isn't one a member may load
+        state = None
+    if state not in ("loaded", "downloaded"):
+        raise accounts.ModelNotAvailableError(model_id)
+    _member_models_ok[model_id] = now + MEMBER_MODEL_OK_S
+
+
+tts_router.model_guard = _member_tts_guard
 tts_cache = get_shared_tts_cache(settings.tts_cache_dir, settings.tts_cache_max_mb, settings.tts_cache_enabled)
 pronunciation_dict = PronunciationDictionary(settings.tts_pronunciation_dict or None)
 voice_library = VoiceLibraryManager(
@@ -161,8 +187,20 @@ conversation_manager = ConversationManager(
     synthesize_fn=_synthesize_array,
     pronounce_fn=lambda text: pronunciation_dict.apply(text),
 )
+
+
+def _text_revision_key(model: str) -> str:
+    """For a backend that rewrites text before it speaks it (Supertonic): its reading's revision, so Reader parts
+    follow a change in it; "" for the others, whose parts keep their ids."""
+    try:
+        revision = getattr(tts_router.get_backend(model), "text_revision", None)
+    except Exception:  # noqa: BLE001 - a model that doesn't route has no parts to keep apart
+        return ""
+    return f"\ntext revision {revision}" if revision else ""
+
+
 reader_store = ReaderStore()
-reader_signer = MediaSigner(settings.os_api_key)
+reader_signer = MediaSigner(Path(settings.reader_cache_dir) / "media-signing.key")
 reader_renderer = ReaderRenderer(
     store=reader_store,
     synthesize_fn=_synthesize_array,
@@ -171,6 +209,7 @@ reader_renderer = ReaderRenderer(
     encode_fn=lambda audio, sample_rate: encode_with_ffmpeg(audio, "mp3", sample_rate),
     pronounce_fn=lambda text: pronunciation_dict.apply(text),
     speech_key_fn=lambda: pronunciation_dict.fingerprint() + post_processing_key(settings.tts_trim_silence, settings.tts_normalize_output),   # parts follow a changed dictionary or post-processing
+    model_key_fn=lambda model: _text_revision_key(model),
     busy_fn=live_session_active,
     signer=reader_signer,
     cache_dir=settings.reader_cache_dir,
@@ -179,7 +218,7 @@ reader_renderer = ReaderRenderer(
     cache_max_bytes=settings.reader_cache_max_mb * 1024 * 1024,
     media_url_ttl_s=settings.reader_media_url_ttl_s,
 )
-composer_manager = MultiTrackComposer()
+composer_manager = MultiTrackComposer(voice_library=voice_library, conversation_manager=conversation_manager)
 
 
 def _tts_backend_name(model_id: str) -> str:
@@ -257,6 +296,101 @@ async def _preload_stt_models(model_ids: list[str]) -> None:
         logger.info("Preloaded STT model %s in %.1f s", model_id, time.monotonic() - started)
 
 
+def claim_legacy_data(current) -> None:
+    """At the first start with accounts, what was saved before them becomes the first admin's: studio.db's rows
+    (once: migration 10), the voice library's recordings and the batch jobs; the AI assistants the first admin saved
+    for itself in a build that kept them per account become the server's. Unchanged imported presets become the
+    shared ones instead. Nothing is deleted; a line says what moved."""
+    admin = accounts.store_for(current).first_admin()
+    if admin is None:
+        return
+    owner = admin["id"]
+    presets = tts_service.load_voice_presets()
+    shared = profile_manager.share_unchanged_imports(presets)
+    share_legacy_recordings(presets)
+    claimed = claim_legacy_rows(owner)
+    moved = {
+        "recordings": voice_library.claim_legacy(owner),
+        "batch jobs": batch_store.claim_legacy(owner),
+    }
+    parts = [f"{count} {table}" for table, count in {**claimed, **moved}.items() if count]
+    if shared:
+        parts.append(f"{shared} presets shared with every account")
+    if parts:
+        logger.info("Saved before accounts, now %r's: %s", admin["username"], ", ".join(parts))
+    adopted, _kept = assistant.connection.adopt_account_files(owner, current)
+    if adopted:
+        logger.info("The AI assistants %r saved are now the server's, for every account to pick from", admin["username"])
+
+
+@ownership.on_account_removed
+def _remove_account(user_id: int) -> int:
+    """Delete everything a deleted account saved, in every store, and stop its work. Returns how many items there
+    were."""
+    removed = history_manager.remove_owner(user_id)
+    removed += conversation_manager.remove_owner(user_id)
+    removed += composer_manager.remove_owner(user_id)
+    removed += profile_manager.remove_owner(user_id)
+    document_ids, part_paths = reader_store.remove_owner(user_id)
+    removed += len(document_ids)
+    from src.reader import assistant_jobs
+
+    runner = assistant_jobs.get_runner()
+    for document_id in document_ids:
+        reader_renderer.forget_document(document_id)
+        if runner is not None:
+            runner.forget_document(document_id)
+        shutil.rmtree(reader_renderer.cache_dir / document_id, ignore_errors=True)
+    for path in part_paths:
+        Path(path).unlink(missing_ok=True)
+    removed += voice_library.remove_owner(user_id)
+    batch_jobs = batch_store.remove_owner(user_id)
+    for job_id in batch_jobs:
+        shutil.rmtree(batch_store.audio_dir(job_id), ignore_errors=True)
+    removed += len(batch_jobs)
+    removed += assistant.connection.remove_owner(user_id, settings)
+    assistant.forget_account_soon(user_id)
+    if removed:
+        logger.info("Deleted %d items of deleted account %d", removed, user_id)
+    return removed
+
+
+def sweep_deleted_accounts(current) -> int:
+    """At startup: delete what deleted accounts left behind (a request that saved after the delete, or a stop in the
+    middle of one), with the removers deleting an account uses, which touch only that account's items. Their ids are
+    refused from now on (ownership.owner_id). Returns how many items were left."""
+    retired = accounts.store_for(current).retired_ids()
+    ownership.retire(retired)
+    left = sum(ownership.remove_account_data(user_id) for user_id in retired)
+    if left:
+        logger.info("Removed %d items left by %d deleted accounts", left, len(retired))
+    return left
+
+
+def share_legacy_recordings(presets: list[dict]) -> list[str]:
+    """Migration 11, once, at the first start with accounts: the recordings saved before accounts (the library's own
+    folder, the server's then) that the shared presets and named voices, or TTS_VOICES_CONFIG, name are copied to the
+    shared folder, which every account reads. A recording an account saves is never shared. Each one copied is logged
+    by name. Returns their names."""
+    names = profile_manager.shared_recordings() | {
+        preset.get("reference_audio_id") for preset in presets if isinstance(preset, dict)}
+    with once(11) as first:
+        copied = voice_library.share_legacy(names) if first else []
+    for name in copied:
+        logger.info("Voice library: %r, a recording from before accounts that a shared preset names, is now shared "
+                    "with every account (an admin can delete it: DELETE /api/voices/library-shared/{name})", name)
+    return copied
+
+
+def check_accounts(current) -> None:
+    """Open the accounts store (creating the first admin when it has none) and say how many accounts there are."""
+    store = accounts.store_for(current)
+    logger.info("Accounts: %d in %s", store.user_count(), store.path)
+    if any(user["default_password"] and not user["disabled"] for user in store.list_users()):
+        logger.warning("The admin account still has its default password: sign in from this machine or the local "
+                       "network and change it.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Open Speech v%s starting up", get_runtime_version())
@@ -265,6 +399,9 @@ async def lifespan(app: FastAPI):
     logger.info("Device: %s, Compute: %s", settings.stt_device, settings.stt_compute_type)
 
     init_db()
+    check_accounts(settings)
+    claim_legacy_data(settings)
+    sweep_deleted_accounts(settings)
     profile_manager.import_presets(tts_service.load_voice_presets())
 
     global batch_worker
@@ -276,11 +413,6 @@ async def lifespan(app: FastAPI):
         Path(settings.os_composer_dir).mkdir(parents=True, exist_ok=True)
     except PermissionError:
         Path("data/composer").mkdir(parents=True, exist_ok=True)
-
-    if not settings.os_api_key:
-        logger.warning("⚠️ No API key set — all endpoints are unauthenticated. Set OS_API_KEY for production use.")
-        if settings.os_auth_required:
-            raise RuntimeError("OS_AUTH_REQUIRED=true but OS_API_KEY is not set")
 
     # The card's size sets the GPU memory guard's cap on big models (OS_GPU_MAX_BIG_MODELS=auto); NVML answers at once.
     logger.info(await asyncio.to_thread(model_manager.gpu_guard.describe))
@@ -329,10 +461,11 @@ async def lifespan(app: FastAPI):
     if settings.tts_enabled and settings.tts_preload_default:
         warm_task = asyncio.create_task(_warm_default_tts(), name="tts-default-preload")
 
-    # The AI assistant's shared client (the active assistant's); its users stop through assistant.on_close.
+    # The AI clients start: the server's own (the default assistant's) now, and each account's on its first use.
+    # Their users stop through assistant.on_close.
+    assistant.set_client(assistant.AssistantClient.from_settings(settings) if settings.assistant_enabled else None,
+                         assistant_id=assistant.connection.active_id(settings) or "")
     if settings.assistant_enabled:
-        assistant.set_client(assistant.AssistantClient.from_settings(settings),
-                             assistant_id=assistant.connection.active_id(settings) or "")
         logger.info("AI assistant on: %s", assistant.get_client().host)
 
     yield
@@ -429,17 +562,26 @@ def _register_exception_handlers(app: FastAPI) -> None:
             code = "http_error"
         return JSONResponse(
             status_code=exc.status_code,
-            content={"error": {"message": message, "code": code}},
+            # A message that echoes the request (a model or voice name) may hold half an emoji, which UTF-8 can't encode.
+            content={"error": {"message": repair_surrogates(message), "code": repair_surrogates(code)}},
             # Allow on a 405 (RFC 9110), Retry-After and the like.
             headers=getattr(exc, "headers", None),
         )
+
+    @app.exception_handler(ownership.SharedReadOnlyError)
+    async def shared_read_only_handler(_request: Request, exc: ownership.SharedReadOnlyError):
+        return JSONResponse(status_code=403, content={"error": {"message": str(exc), "code": exc.code}})
+
+    @app.exception_handler(accounts.ModelNotAvailableError)
+    async def model_not_available_handler(_request: Request, exc: accounts.ModelNotAvailableError):
+        return JSONResponse(status_code=403, content={"error": {"message": str(exc), "code": exc.code}})
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(_request: Request, exc: RequestValidationError):
         # Not str(exc): see _validation_message. It also names the route's source file.
         return JSONResponse(
             status_code=422,
-            content={"error": {"message": _validation_message(exc.errors()), "code": "validation_error"}},
+            content={"error": {"message": repair_surrogates(_validation_message(exc.errors())), "code": "validation_error"}},
         )
 
     # Starlette runs this one in ServerErrorMiddleware, outside SecurityMiddleware, so it adds the security
@@ -543,6 +685,7 @@ def create_app() -> FastAPI:
                 get_store=lambda: reader_store,
                 get_renderer=lambda: reader_renderer,
                 get_signer=lambda: reader_signer,
+                check_tts_model=lambda model: _member_tts_guard(model),
             )
         )
     app.include_router(
@@ -557,6 +700,7 @@ def create_app() -> FastAPI:
         health_routes.create_router(
             get_runtime_version=get_runtime_version,
             get_backend_router=lambda: backend_router,
+            get_assets=lambda: web_routes.asset_version(STATIC_DIR),
         )
     )
 

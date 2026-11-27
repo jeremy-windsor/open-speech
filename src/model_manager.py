@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import contextlib
 import logging
@@ -32,6 +33,7 @@ from src.model_registry import (
     known_model_size_mb,
 )
 from src.tts.external import ExternalProviderError, ExternalTTSBackend
+from src.utils.hf_cache import hub_repo_complete
 from src.utils.redact import redact_paths
 
 logger = logging.getLogger(__name__)
@@ -157,6 +159,13 @@ class _Room:
     notice: str | None = None
 
 
+def _artifact_present(path: Path) -> bool:
+    """A model's file is there, or its hub cache folder holds a finished download (hub_repo_complete)."""
+    if path.name.startswith("models--") and path.is_dir():
+        return hub_repo_complete(path)
+    return path.exists()
+
+
 class ModelManager:
     """Unified model lifecycle for STT and TTS."""
 
@@ -170,6 +179,11 @@ class ModelManager:
         # so STT and TTS each have a lock: an STT unload waits for a running decode, and a TTS
         # switch must not wait behind it.
         self._operation_locks = {"stt": threading.RLock(), "tts": threading.RLock()}
+        # Downloads running now, by model id (a fetch with no load runs outside the operation lock).
+        self._downloads: collections.Counter[str] = collections.Counter()
+        # Deletes of a model's files running now; a download of one is refused meanwhile.
+        self._deleting: set[str] = set()
+        self._downloads_lock = threading.Lock()
         # (provider, STT_DEVICE) -> the device an STT backend runs on; asked once, not on every inventory poll.
         self._stt_runtime_devices: dict[tuple[str, str], str | None] = {}
         self.gpu_guard = GpuMemoryGuard()
@@ -209,7 +223,7 @@ class ModelManager:
         rejected = self._tts_backend_rejects(model_id)
         if model_id == settings.tts_model and not rejected:
             return "tts"
-        if model_id == settings.stt_model:
+        if model_id in (settings.stt_model, settings.stt_translate_model):
             return "stt"
         for m in self._tts.loaded_models():
             if m.model == model_id:
@@ -704,10 +718,23 @@ class ModelManager:
         provider = self._require_provider(model_id, "download")
         model_type = self._resolve_type(model_id)
         self._require_enabled(model_id, model_type, "download")
-        # A download changes no residency, so a fetch that needs no load runs outside the lock.
-        if not self._fetch_without_loading(model_id, model_type, provider):
-            with self.operation_lock(model_type):
-                self._download_by_loading(model_id, model_type)
+        with self._downloads_lock:
+            if model_id in self._deleting:
+                raise ModelLifecycleError(
+                    message=f"{model_id}'s files are being deleted; download it once that has finished.",
+                    code="model_deleting", model_id=model_id, provider=provider, action="download", status_code=409,
+                )
+            self._downloads[model_id] += 1
+        try:
+            # A download changes no residency, so a fetch that needs no load runs outside the lock.
+            if not self._fetch_without_loading(model_id, model_type, provider):
+                with self.operation_lock(model_type):
+                    self._download_by_loading(model_id, model_type)
+        finally:
+            with self._downloads_lock:
+                self._downloads[model_id] -= 1
+                if not self._downloads[model_id]:
+                    del self._downloads[model_id]
         info = self.status(model_id)
         info.provider = provider
         return info
@@ -886,6 +913,12 @@ class ModelManager:
         return roots
 
     def _safe_remove_dir(self, path: Path, allowed_roots: list[Path]) -> bool:
+        if path.is_symlink():
+            # A link to another folder (perhaps another model's): this model's entry goes, the target stays.
+            if any(path.parent.resolve() == root.resolve() for root in allowed_roots):
+                path.unlink()
+                return True
+            return False
         rp = path.resolve()
         for root in allowed_roots:
             rr = root.resolve()
@@ -972,8 +1005,20 @@ class ModelManager:
 
     def delete_artifacts(self, model_id: str) -> dict[str, Any]:
         model_type = self._resolve_type(model_id)
-        with self.operation_lock(model_type):  # no load may read the files while they go
-            return self._delete_artifacts(model_id)
+        with self._downloads_lock:
+            if model_id in self._downloads:  # the download would only write the files back
+                raise ModelLifecycleError(
+                    message=f"{model_id}'s files are being downloaded; delete them once the download has finished.",
+                    code="model_fetching", model_id=model_id, provider=self._provider_from_model(model_id),
+                    action="delete", status_code=409,
+                )
+            self._deleting.add(model_id)
+        try:
+            with self.operation_lock(model_type):  # no load may read the files while they go
+                return self._delete_artifacts(model_id)
+        finally:
+            with self._downloads_lock:
+                self._deleting.discard(model_id)
 
     def _delete_artifacts(self, model_id: str) -> dict[str, Any]:
         self._resolve_type(model_id)
@@ -1133,7 +1178,7 @@ class ModelManager:
             if mid not in models:
                 is_dl = False
                 if is_tts:
-                    is_dl = any(p.exists() for p in self._candidate_artifact_paths(mid, provider))
+                    is_dl = any(_artifact_present(p) for p in self._candidate_artifact_paths(mid, provider))
                 state = (
                     ModelState.PROVIDER_MISSING
                     if is_tts and not provider_registered
@@ -1253,7 +1298,7 @@ class ModelManager:
         is_dl = False
         provider_available = True
         if model_type == "tts":
-            is_dl = any(p.exists() for p in self._candidate_artifact_paths(model_id, provider))
+            is_dl = any(_artifact_present(p) for p in self._candidate_artifact_paths(model_id, provider))
             provider_registered = _check_provider("tts", provider, self._stt, self._tts)
             provider_available = (
                 self._provider_runtime_available(provider) if provider_registered else False

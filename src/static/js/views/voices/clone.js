@@ -151,6 +151,59 @@ export function wavSampleRate(buffer) {
   return 0;
 }
 
+/**
+ * PURE: a WAV's length in seconds from its first bytes (its fmt byte rate and where its data starts) and the file's
+ * size; 0 when the header doesn't say (another format, or the data chunk lies past these bytes).
+ * @param {ArrayBuffer} buffer the file's first bytes
+ * @param {number} size the whole file's size in bytes
+ */
+export function wavDurationS(buffer, size) {
+  if (!buffer || buffer.byteLength < 28) return 0;
+  const view = new DataView(buffer);
+  const tag = (offset) => String.fromCharCode(view.getUint8(offset), view.getUint8(offset + 1), view.getUint8(offset + 2), view.getUint8(offset + 3));
+  if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return 0;
+  let byteRate = 0;
+  let offset = 12;
+  while (offset + 8 <= buffer.byteLength) {
+    const id = tag(offset);
+    const chunk = view.getUint32(offset + 4, true);
+    if (id === 'fmt ' && offset + 20 <= buffer.byteLength) byteRate = view.getUint32(offset + 16, true);
+    if (id === 'data') {
+      if (!byteRate) return 0;
+      const left = Math.max(0, Number(size) - (offset + 8));
+      // A streamed WAV leaves the data size at 0 or 0xFFFFFFFF: the rest of the file is its data.
+      const bytes = chunk > 0 && chunk < 0xFFFFFFFF ? Math.min(chunk, left) : left;
+      return bytes / byteRate;
+    }
+    offset += 8 + chunk + (chunk % 2);
+  }
+  return 0;
+}
+
+/**
+ * The largest file the wizard opens: it is read and decoded whole in the browser (only the decoded clip is uploaded),
+ * so a bigger one could freeze the tab.
+ */
+export const OPEN_MAX_BYTES = 512 * 1024 * 1024;
+
+const megabytes = (n) => `${Math.ceil(n / (1024 * 1024))} MB`;
+
+/**
+ * PURE: why a chosen file can't be used, checked before it is read or decoded ('' when it may be): a type that
+ * isn't audio or video, a file too large to open here, or a WAV (by its header) longer than the cap.
+ * @param {{type?: string, size?: number}} file
+ * @param {{maxBytes?: number, maxSeconds?: number, wavSeconds?: number}} limits
+ */
+export function fileProblem(file, { maxBytes = OPEN_MAX_BYTES, maxSeconds = 0, wavSeconds = 0 } = {}) {
+  const type = String(file?.type || '').toLowerCase();
+  if (type && !/^(audio|video)\//.test(type) && type !== 'application/ogg') return "That file isn't audio. Choose a WAV, MP3, M4A, FLAC, OGG or WebM file.";
+  const size = Number(file?.size) || 0;
+  if (maxBytes > 0 && size > maxBytes) return `That file is too large to open here (${megabytes(size)}); the most is ${megabytes(maxBytes)}.`;
+  // A little past the cap: the header's estimate counts any chunk after the data.
+  if (maxSeconds > 0 && wavSeconds > maxSeconds + 0.5) return tooLongMessage(wavSeconds, maxSeconds);
+  return '';
+}
+
 /** Decoding at the file's own rate is used only for rates every browser's OfflineAudioContext accepts. */
 export const OWN_RATE_RANGE = Object.freeze({ min: 8000, max: 96000 });
 
@@ -314,7 +367,7 @@ export function createWizard(root, ctx) {
 
   /**
    * Ask the server for the recording cap again (GET /api/voices/library-config; every time the wizard opens,
-   * as the old Voice Lab did): the 60 s fallback after a failed request (offline, or no API key yet) must not
+   * as the old Voice Lab did): the 60 s fallback after a failed request (offline, or not signed in yet) must not
    * stick for the whole session. The newest answer wins.
    */
   function loadMaxSeconds() {
@@ -687,12 +740,21 @@ export function createWizard(root, ctx) {
     renderCapture();
     status('Preparing audio…');
     try {
-      await maxSeconds();
+      const cap = await maxSeconds();
+      let header = null;
+      try {
+        header = file && file.size && typeof file.slice === 'function' ? await file.slice(0, 4096).arrayBuffer() : null;
+      } catch {
+        header = null;
+      }
+      // Before the file is read whole: a file too large to open here, or too long, is never decoded.
+      const problem = fileProblem(file, { maxSeconds: cap, wavSeconds: header ? wavDurationS(header, file.size) : 0 });
+      if (problem) throw new Error(problem);
       // A WAV decodes at the rate it declares (honest quality checks, no needless upsampling); any other
       // format at the standard rate.
       let Ctor = null;
       try {
-        Ctor = file && file.size && typeof file.slice === 'function' ? offlineAt(wavSampleRate(await file.slice(0, 4096).arrayBuffer())) : null;
+        Ctor = header ? offlineAt(wavSampleRate(header)) : null;
       } catch {
         Ctor = null;
       }

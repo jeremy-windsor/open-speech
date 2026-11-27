@@ -11,19 +11,22 @@ from uuid import uuid4
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse, Response
 
+from src.auth.ownership import current_owner
 from src.batch.store import BatchJob
-from src.services.stt import normalize_language, refuse_unsupported_language
+from src.services.stt import normalize_language, refuse_unknown_model, refuse_unsupported_language
 
 VALID_RESPONSE_FORMATS = frozenset({"json", "verbose_json", "text", "srt", "vtt"})
 UPLOAD_READ_CHUNK_BYTES = 1024 * 1024
 
 
 def _reject_if_busy(batch_worker, settings) -> None:
-    pending_count = len(batch_worker._tasks)
+    """429 once the caller has OS_BATCH_MAX_PENDING jobs queued or running: the limit is per account, and the answer
+    counts only the caller's."""
+    pending_count = batch_worker.pending(current_owner())
     if pending_count >= settings.os_batch_max_pending:
         raise HTTPException(
             status_code=429,
-            detail=f"Server busy: {pending_count} pending jobs. Try again later.",
+            detail=f"You have {pending_count} batch jobs queued or running, the most there may be. Try again later.",
         )
 
 
@@ -38,6 +41,8 @@ async def submit_batch_transcription(*, request, model: str, language: str | Non
 
     if batch_worker is None:
         raise HTTPException(status_code=503, detail="Batch worker not initialized")
+    if model:
+        refuse_unknown_model(model, getattr(batch_worker, "_router", None), settings)
     language = normalize_language(language)
     refuse_unsupported_language(model, language)
 

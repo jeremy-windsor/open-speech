@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 from src import main as main_module
 from src import router as router_module
 from src.main import app
+from tests.test_audio_conversion import _wav
 
 
 @pytest.fixture
@@ -92,22 +93,22 @@ def test_model_detail_answers_only_for_models_a_client_can_use(client, workers, 
 
 
 def test_transcribe(client):
-    audio = b"RIFF" + b"\x00" * 100
+    audio = _wav(16000)
     resp = client.post(
         "/v1/audio/transcriptions",
         files={"file": ("test.wav", audio, "audio/wav")},
-        data={"model": "test-model"},
+        data={"model": "Systran/faster-whisper-tiny"},
     )
     assert resp.status_code == 200
     assert "text" in resp.json()
 
 
 def test_translate(client):
-    audio = b"RIFF" + b"\x00" * 100
+    audio = _wav(16000)
     resp = client.post(
         "/v1/audio/translations",
         files={"file": ("test.wav", audio, "audio/wav")},
-        data={"model": "test-model"},
+        data={"model": "Systran/faster-whisper-medium"},
     )
     assert resp.status_code == 200
     assert "text" in resp.json()
@@ -139,7 +140,7 @@ def _translate(client, model=None, *, stt_model=_TURBO, translate_model=None):
             stack.enter_context(patch.object(main_module.settings, "stt_translate_model", translate_model))
         resp = client.post(
             "/v1/audio/translations",
-            files={"file": ("es.wav", b"RIFF" + b"\x00" * 100, "audio/wav")},
+            files={"file": ("es.wav", _wav(16000), "audio/wav")},
             data=data,
         )
     return resp, [call.args[1] for call in backend.translate.call_args_list]
@@ -187,7 +188,7 @@ def test_the_translation_model_setting_leaves_a_named_model_and_transcriptions_a
     ):
         resp = client.post(
             "/v1/audio/transcriptions",
-            files={"file": ("es.wav", b"RIFF" + b"\x00" * 100, "audio/wav")},
+            files={"file": ("es.wav", _wav(16000), "audio/wav")},
             data={"model": "whisper-1"},
         )
     assert resp.status_code == 200, resp.text
@@ -230,7 +231,7 @@ def test_verbose_json_language_is_the_language_of_the_text(route, language):
          patch.object(router_module.router, "_backends", {"faster-whisper": backend}):
         resp = TestClient(app).post(
             route,
-            files={"file": ("es.wav", b"RIFF" + b"\x00" * 100, "audio/wav")},
+            files={"file": ("es.wav", _wav(16000), "audio/wav")},
             data={"model": model, "response_format": "verbose_json"},
         )
 
@@ -250,7 +251,7 @@ def test_a_non_finite_temperature_is_refused_before_decoding(client, route, valu
     backend = router_module.router._default_backend
     resp = client.post(
         route,
-        files={"file": ("test.wav", b"RIFF" + b"\x00" * 100, "audio/wav")},
+        files={"file": ("test.wav", _wav(16000), "audio/wav")},
         data={"model": "test-model", "response_format": "verbose_json", "temperature": value},
     )
     assert resp.status_code == 422, resp.text
@@ -266,8 +267,8 @@ def test_a_finite_temperature_outside_zero_to_one_is_still_used_as_given(client,
     backend = router_module.router._default_backend
     resp = client.post(
         "/v1/audio/transcriptions",
-        files={"file": ("test.wav", b"RIFF" + b"\x00" * 100, "audio/wav")},
-        data={"model": "test-model", "temperature": value},
+        files={"file": ("test.wav", _wav(16000), "audio/wav")},
+        data={"model": "Systran/faster-whisper-tiny", "temperature": value},
     )
     assert resp.status_code == 200, resp.text
     assert backend.transcribe.call_args.kwargs["temperature"] == float(value)
@@ -309,6 +310,55 @@ def test_the_page_loads_its_scripts_from_a_url_per_release(client):
     assert router.status_code == 200 and router.headers["cache-control"] == "no-cache"
     assert client.get(main.replace("main.js", "../../../../src/main.py")).status_code == 404
     assert client.get("/static/v/x/js/missing.js").status_code == 404
+
+
+def test_a_versioned_url_serves_only_the_release_running_now(client):
+    # A page left open across an upgrade asks for its lazy modules under its old release: they are refused (the page
+    # offers Reload), never served from the new release next to the old modules the page holds.
+    import re
+
+    main = re.search(r'<script type="module" src="(/static/v/\w+/js/main\.js)"', client.get("/web").text).group(1)
+    assert client.get(main).status_code == 200
+    stale = client.get("/static/v/an0lderrelease/js/views/talk/index.js")
+    assert stale.status_code == 404
+    assert stale.headers["cache-control"] == "no-cache"
+    assert client.get("/static/v/an0lderrelease/js/main.js").status_code == 404
+
+
+def test_a_versioned_url_answers_head_for_the_running_release_only(client):
+    # The web app asks HEAD for its own main.js after a view fails to load: 200 means its release still runs.
+    import re
+
+    main = re.search(r'<script type="module" src="(/static/v/\w+/js/main\.js)"', client.get("/web").text).group(1)
+    assert client.head(main).status_code == 200
+    assert client.head("/static/v/an0lderrelease/js/main.js").status_code == 404
+
+
+def test_health_reports_the_web_release_its_script_urls_carry(client, monkeypatch):
+    import re
+
+    monkeypatch.delenv("OS_BUILD_REVISION", raising=False)
+    main = re.search(r'<script type="module" src="/static/v/(\w+)/js/main\.js"', client.get("/web").text).group(1)
+    assert client.get("/health").json()["assets"] == main
+
+
+def test_without_a_build_revision_the_release_is_a_hash_of_the_static_files(tmp_path, monkeypatch):
+    # Stable across restarts of the same files (open pages keep loading their modules); new files, a new release.
+    from src.routes import web
+
+    monkeypatch.delenv("OS_BUILD_REVISION", raising=False)
+    static = tmp_path / "static"
+    (static / "js").mkdir(parents=True)
+    (static / "js" / "main.js").write_text("// one\n", encoding="utf-8")
+    first = web.asset_version(static)
+    web._files_hash.cache_clear()
+    assert web.asset_version(static) == first, "a restart with the same files"
+    (static / "js" / "main.js").write_text("// two\n", encoding="utf-8")
+    web._files_hash.cache_clear()
+    assert web.asset_version(static) != first
+    assert first.isalnum() and len(first) == 12
+    monkeypatch.setenv("OS_BUILD_REVISION", "abc123")
+    assert web.asset_version(static) == "abc123"
 
 
 @pytest.mark.parametrize("voice", ["ash", "ballad", "coral", "sage", "verse", "marin", "cedar"])
@@ -511,7 +561,7 @@ def test_above_debug_the_libraries_follow_the_level_as_before(caplog, level, sho
 @pytest.mark.parametrize(
     ("level", "uvicorn_level"),
     # uvicorn has no DEBUG lines of its own; at "debug" its websockets protocol prints every handshake's request
-    # headers, Authorization: Bearer <OS_API_KEY> among them, so DEBUG gives uvicorn "info".
+    # headers, Authorization: Bearer <API token> among them, so DEBUG gives uvicorn "info".
     [("DEBUG", "info"), ("INFO", "info"), ("WARNING", "warning"), ("ERROR", "error")],
 )
 def test_the_entrypoint_gives_uvicorn_the_log_level_so_its_access_log_follows(monkeypatch, caplog, level,
@@ -591,9 +641,10 @@ async def test_uvicorns_request_lines_mask_the_keys_tickets_and_media_signatures
     from src.reader.media import MediaSigner
 
     ticket, refused_ticket = "fake-ticket-opened-for-log-redaction", "fake-ticket-refused-for-log-redaction"
-    media_link = MediaSigner("").url("part-1", 600)
+    media_link = MediaSigner().url("part-1", 600, 0)
     media_path, media_query = media_link.split("?")
-    expires, signature = (pair.split("=")[1] for pair in media_query.split("&"))
+    fields = dict(pair.split("=") for pair in media_query.split("&"))
+    expires, signature = fields["exp"], fields["sig"]
     normal = "/v1/audio/voices?model=kokoro&lang=en-us"
 
     with _root_logger_as_at_startup() as root:
@@ -619,7 +670,7 @@ async def test_uvicorns_request_lines_mask_the_keys_tickets_and_media_signatures
     access = [record for record in lines if record.name == "uvicorn.access"]
     assert [len(record.args) for record in access] == [5, 5, 5]  # the shape AccessFormatter unpacks
     assert [record.args[2] for record in access] == [
-        "/v1/models?api_key=***", f"{media_path}?exp=***&sig=***", normal,
+        "/v1/models?api_key=***", f"{media_path}?exp=***&u=0&sig=***", normal,
     ]
     assert access[2].getMessage() == f'{access[2].args[0]} - "GET {normal} HTTP/1.1" 200'  # as it always was
     websocket = [record.getMessage().split(" - ", 1)[1] for record in lines if "WebSocket" in str(record.msg)]

@@ -133,8 +133,10 @@ class PyannoteDiarizer:
                         import torch
 
                         torch.cuda.empty_cache()
+        # pyannote.audio 4 returns a DiarizeOutput holding the annotation; 3 returns the annotation itself.
+        annotation = getattr(diarization, "speaker_diarization", diarization)
         out: list[DiarizationSegment] = []
-        for turn, _, speaker in diarization.itertracks(yield_label=True):
+        for turn, _, speaker in annotation.itertracks(yield_label=True):
             out.append(DiarizationSegment(speaker=speaker, start=float(turn.start), end=float(turn.end)))
         return out
 

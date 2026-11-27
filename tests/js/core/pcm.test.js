@@ -79,7 +79,7 @@ describe('core/pcm', () => {
   });
 });
 
-describe('core/pcm.decodeToMono default (foundation repair)', () => {
+describe('core/pcm.decodeToMono default', () => {
   it('decodes with an OfflineAudioContext by default, never a realtime AudioContext', async () => {
     const pcm = await setup();
     const { FakeAudioContext, FakeOfflineAudioContext } = await import('../harness/fakes.js');

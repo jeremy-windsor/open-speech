@@ -16,6 +16,7 @@ import ctypes
 import gc
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -31,8 +32,9 @@ from typing import Any, TypeVar
 import anyio
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.background import BackgroundTask
 
 SCHEMA_VERSION = 1
@@ -98,8 +100,101 @@ def unknown_model_error(model_id: str) -> HTTPException:
     )
 
 
-def create_app(title: str) -> FastAPI:
+# A load names one model; a synthesis body is mostly its reference audio, base64-encoded.
+MAX_LOAD_BODY_BYTES = 64 * 1024
+# Instructions, voice designs and clone transcripts (the voice library keeps transcripts of up to 10,000 characters).
+MAX_FIELD_CHARS = 16384
+# A refused body is read (and dropped) up to this much before the 413, so the client sees the answer instead of a
+# reset connection; past it the connection is closed.
+MAX_DISCARD_BYTES = 512 * 1024 * 1024
+
+
+class _BodyLimit:
+    """Answer 413 to a body over the limit before it is read in full and parsed: /v1/models/* take
+    MAX_LOAD_BODY_BYTES, other routes ``max_body_bytes``."""
+
+    def __init__(self, app: Any, max_body_bytes: int) -> None:
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = MAX_LOAD_BODY_BYTES if scope["path"].startswith("/v1/models/") else self.max_body_bytes
+        length = dict(scope.get("headers") or []).get(b"content-length", b"")
+        if length.isdigit() and int(length) > limit:
+            await self._discard(receive)
+            await self._refuse(send, limit)
+            return
+        if length.isdigit():
+            await self.app(scope, receive, send)
+            return
+        # No Content-Length (a chunked body): read it here, up to the limit, then hand it on whole.
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                await self.app(scope, receive, send)
+                return
+            body += message.get("body", b"")
+            if len(body) > limit:
+                if message.get("more_body"):
+                    await self._discard(receive)
+                await self._refuse(send, limit)
+                return
+            if not message.get("more_body"):
+                break
+        replayed = False
+
+        async def replay() -> dict:
+            nonlocal replayed
+            if replayed:
+                return await receive()
+            replayed = True
+            return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+        await self.app(scope, replay, send)
+
+    @staticmethod
+    async def _discard(receive: Any) -> None:
+        read = 0
+        while read <= MAX_DISCARD_BYTES:
+            message = await receive()
+            if message["type"] != "http.request":
+                return
+            read += len(message.get("body", b""))
+            if not message.get("more_body"):
+                return
+
+    @staticmethod
+    async def _refuse(send: Any, limit: int) -> None:
+        content = json.dumps({"detail": {
+            "code": "request_too_large", "message": f"Request body is larger than {limit} bytes",
+        }}).encode("utf-8")
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(content)).encode())]})
+        await send({"type": "http.response.body", "body": content})
+
+
+def create_app(title: str, *, max_reference_bytes: int = 100 * 1024 * 1024) -> FastAPI:
     app = FastAPI(title=title, version="1")
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI's own answer quotes each rejected value back, however large.
+        errors = [
+            {
+                "type": error.get("type"),
+                "loc": [part[:64] if isinstance(part, str) else part for part in error.get("loc", ())],
+                "msg": str(error.get("msg", ""))[:300],
+            }
+            for error in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": errors})
+
+    # Base64 makes the reference audio a third larger; the other fields fit in the extra megabyte.
+    app.add_middleware(_BodyLimit, max_body_bytes=(max_reference_bytes + 2) // 3 * 4 + 1024 * 1024)
 
     @app.exception_handler(OutOfMemoryHTTPException)
     async def out_of_memory(_request: Request, exc: OutOfMemoryHTTPException) -> JSONResponse:
@@ -110,27 +205,40 @@ def create_app(title: str) -> FastAPI:
 
 class LoadRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    model: str
+    model: str = Field(max_length=256)
 
 
 class SynthesisRequest(BaseModel):
     """Worker contract v1 synthesis body; each worker narrows text, voice, and speed."""
 
     model_config = ConfigDict(extra="forbid")
-    model: str
+    model: str = Field(max_length=256)
     text: str = Field(min_length=1, max_length=4096)
-    voice: str = "reference"
+    voice: str = Field(default="reference", max_length=256)
     speed: float = Field(default=1.0, ge=0.25, le=4.0)
-    language: str | None = None
-    instructions: str | None = None
-    voice_design: str | None = None
+    language: str | None = Field(default=None, max_length=64)
+    instructions: str | None = Field(default=None, max_length=MAX_FIELD_CHARS)
+    voice_design: str | None = Field(default=None, max_length=MAX_FIELD_CHARS)
     reference_audio: str | None = None
-    clone_transcript: str | None = None
+    clone_transcript: str | None = Field(default=None, max_length=MAX_FIELD_CHARS)
+
+    @field_validator("text")
+    @classmethod
+    def _text_has_words(cls, text: str) -> str:
+        if not text.strip():
+            raise ValueError("text must hold more than whitespace")
+        return text
 
 
 def decode_reference_audio(encoded: str | None, *, max_bytes: int, missing_message: str) -> bytes:
     if not encoded:
         raise WorkerFailure(missing_message, code="reference_audio_required", status_code=400)
+    if len(encoded) > (max_bytes + 2) // 3 * 4:  # refused before it is decoded
+        raise WorkerFailure(
+            "reference_audio is empty or exceeds the worker limit",
+            code="invalid_reference_audio",
+            status_code=413,
+        )
     try:
         audio = base64.b64decode(encoded, validate=True)
     except Exception as exc:
