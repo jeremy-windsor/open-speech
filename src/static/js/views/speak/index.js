@@ -710,10 +710,36 @@ function init(root) {
       const loadMs = gen.loadStartedAt ? performance.now() - startedAt : 0;
       inspector.modelsChanged();
       setPhase(gen, 'generating');
-      const t0 = performance.now();
-      const res = await request(snap.req.url, {
+      let t0 = performance.now();
+      const post = () => request(snap.req.url, {
         method: 'POST', json: snap.req.body, history: true, signal: controller.signal, accept: 'response',
       });
+      let res;
+      try {
+        res = await post();
+      } catch (error) {
+        // The server unloaded the model since the last check (another model needed its memory): load it and
+        // ask once more.
+        if (error?.code !== 'model_not_loaded' || gen.cancelled) throw error;
+        models.markFailed(snap.model);
+        setPhase(gen, 'checking');
+        stopJob = watchLoadJob(gen, snap.model);
+        const again = await models.ensureReady(snap.model, { kind: 'tts' });
+        stopJob();
+        stopJob = null;
+        if (gen.cancelled) {
+          setPhase(gen, 'stopped');
+          return;
+        }
+        if (!again) {
+          setPhase(gen, '');
+          return;
+        }
+        inspector.modelsChanged();
+        setPhase(gen, 'generating');
+        t0 = performance.now();
+        res = await post();
+      }
       // The server logged this take (X-History) before it answered, streamed or not: History reloads on its
       // next show. A synchronous flag in History; nothing waits for it.
       emitEvent('history:changed');

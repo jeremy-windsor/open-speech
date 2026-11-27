@@ -278,13 +278,13 @@ describe('core/status polling', () => {
   });
 
   it('a server upgrade while the page is open: /health reports another version or revision, and app.connection.updated is set', async () => {
-    let health = { status: 'ok', version: '0.19.0', models_loaded: 0, revision: 'abc123' };
+    let health = { status: 'ok', version: '0.19.1', models_loaded: 0, revision: 'abc123' };
     const { status, app } = await setup({ 'GET /health': () => json(200, health) });
     await status.refreshHealth();
     assert.equal(app.get().connection.updated, false, 'the release the page loaded with');
     await status.refreshHealth();
     assert.equal(app.get().connection.updated, false);
-    health = { ...health, version: '0.19.0', revision: 'def456' };
+    health = { ...health, version: '0.19.1', revision: 'def456' };
     await status.refreshHealth();
     assert.equal(app.get().connection.updated, true);
   });
@@ -292,7 +292,7 @@ describe('core/status polling', () => {
   it("a page whose scripts came from another release than /health's web release is out of date from the first answer", async () => {
     const page = '<script type="module" src="/static/v/abc123/js/main.js"></script>';
     // No build revision (the default compose build): the release is the hash of the static files.
-    let health = { status: 'ok', version: '0.19.0', models_loaded: 0, revision: 'unknown', assets: 'abc123' };
+    let health = { status: 'ok', version: '0.19.1', models_loaded: 0, revision: 'unknown', assets: 'abc123' };
     const { status, app } = await setup({ 'GET /health': () => json(200, health) }, { html: page + SHELL });
     assert.equal(status.pageRelease(), 'abc123');
     await status.refreshHealth();

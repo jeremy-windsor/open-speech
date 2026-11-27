@@ -22,6 +22,7 @@ import asyncio
 import base64
 import binascii
 import concurrent.futures
+import contextlib
 import contextvars
 import copy
 import logging
@@ -55,6 +56,7 @@ from src.auth.core import ModelNotAvailableError
 from src.backends.parakeet import check_language
 from src.config import ASSISTANT_PROMPT_MAX_CHARS, settings
 from src.live_tts.segmenter import LiveTextSegmenter, TextSegment
+from src.model_manager import ModelLifecycleError
 from src.openai_compat import is_openai_realtime_model, resolve_stt_model, resolve_tts_model
 from src.realtime import events
 from src.realtime.audio_buffer import (
@@ -73,6 +75,7 @@ from src.realtime.session import (
 from src.router import router as stt_router
 from src.services.stt import UnknownModelError, check_stt_model_offered, whisper_language_code
 from src.services.tts import validate_tts_input_limit
+from src.tts.external import ExternalTTSBackend
 from src.tts.pipeline import float32_to_int16
 from src.tts.router import TTSRouter
 from src.utils.redact import redact_paths
@@ -443,9 +446,19 @@ class RealtimeSession:
         pronounce_fn: Callable[[str], str] | None = None,
         assistant: AssistantClient | None = None,
         voice_library=None,
+        models=None,
     ):
         self.ws = websocket
         self.tts_router = tts_router
+        # The model manager (None in tools and tests): the session holds the models it transcribes and speaks with
+        # while it is open, so neither is unloaded between its turns, and loads a worker's voice model when needed.
+        self.models = models
+        self._model_holds: dict[str, tuple[str, Callable[[], None]]] = {}
+        # A reply's voice-model load runs in a worker thread and takes holds too.
+        self._holds_lock = threading.Lock()
+        self._holds_released = False
+        self._stt_let_go = False
+        self._stt_ahead: tuple[str, asyncio.Future] | None = None
         # The recordings cloned voices speak with (src.voice_library); their audio and words, read once each.
         self.voice_library = voice_library
         self._references: dict[str, tuple[bytes, str | None]] = {}
@@ -499,6 +512,7 @@ class RealtimeSession:
     async def initialize(self) -> None:
         """Initialize session: load VAD if needed, send session.created."""
         vad_loaded = await self._apply_turn_detection()
+        self._hold_models()
         await self._send(events.session_created(self.config.to_dict()))
         if not vad_loaded:
             await self._send(_vad_unavailable_error())
@@ -658,6 +672,8 @@ class RealtimeSession:
             await self._provider_voice(_tts_model_for(config), config.voice)
         language_error = _with_supported_language(config)
         self.config = config
+        self._hold_models()
+        self._load_stt_ahead()
 
         # Buffered audio is already decoded to 16 kHz PCM, so only turn
         # detection settings affect the buffer.
@@ -1037,6 +1053,9 @@ class RealtimeSession:
                 response_data.get("model") or (self.config.model if self.config.ga else None), settings,
             )
             await asyncio.to_thread(self._check_tts_model, tts_model)
+            if self.models is not None:
+                if await asyncio.to_thread(self._ready_voice_model, tts_model):
+                    self._load_stt_ahead(again=True)  # the STT model may have made room for it
             provider_voice, reference = await self._provider_voice(tts_model, voice)
             speech = _Speech(tts_model, provider_voice, self.config.speed, output_format, reference)
             if self.config.ga:
@@ -1158,7 +1177,9 @@ class RealtimeSession:
             response_obj["status"] = "failed"
             self._mark_response_terminal(resp_id)
             # A reply the client's response.create asked for names it; one server VAD started has no event_id.
-            await self._send(events.error(redact_paths(str(e)), code=e.code if refused else "tts_error",
+            # A load the GPU memory guard refused says what to unload in its message.
+            reason = e.message if isinstance(e, ModelLifecycleError) else str(e)
+            await self._send(events.error(redact_paths(reason), code=e.code if refused else "tts_error",
                                           event_id=data.get("event_id")))
             await self._send(events.response_done(response_obj))
         finally:
@@ -1508,6 +1529,92 @@ class RealtimeSession:
         if callable(check_model):
             check_model(model)
 
+    def _hold_model(self, kind: str, model: str) -> None:
+        """Hold the session's STT or voice model, in place of the one it held before."""
+        if self.models is None or not model:
+            return
+        with self._holds_lock:
+            # Not once the session has ended, and not the STT model while a reply's load has let go of it.
+            if self._holds_released or (kind == "stt" and self._stt_let_go):
+                return
+            held = self._model_holds.get(kind)
+            if held is not None and held[0] == model:
+                return
+            self._model_holds[kind] = (model, self.models.hold(model))
+        if held is not None:
+            held[1]()
+
+    def _load_stt_ahead(self, *, again: bool = False) -> None:
+        """Start loading the STT model once the client has set the session up, so the first turn doesn't wait for
+        the load; ``again`` after the voice model was loaded, which may have unloaded it. A load that fails is the
+        next turn's to report."""
+        if self.models is None or self.config.input_audio_transcription is None:
+            return
+        try:
+            model = _stt_model_for(self.config)
+            # As a turn checks it (on the session's task, for the account's sake): not a model it would refuse.
+            check_stt_model_offered(model, stt_router, settings)
+        except ValueError:
+            return
+        if not again and self._stt_ahead is not None and self._stt_ahead[0] == model:
+            return
+
+        def load() -> None:
+            try:
+                self.models.load_ahead(model)
+            except Exception as exc:
+                logger.info("Realtime session %s: %s didn't load ahead of its first turn: %s",
+                            self.config.id, model, getattr(exc, "message", None) or exc)
+
+        self._stt_ahead = (model, asyncio.get_running_loop().run_in_executor(None, load))
+
+    def _hold_models(self) -> None:
+        """Hold what the session transcribes with and, unless it only transcribes, what it speaks with."""
+        with contextlib.suppress(ValueError):
+            self._hold_model("stt", _stt_model_for(self.config))
+        if self.config.type != "transcription":
+            with contextlib.suppress(ValueError):
+                self._hold_model("tts", _tts_model_for(self.config))
+
+    def release_models(self) -> None:
+        """Let go of every model for good: the session has ended."""
+        with self._holds_lock:
+            self._holds_released = True
+            holds = list(self._model_holds.values())
+            self._model_holds.clear()
+        for _model, release in holds:
+            release()
+
+    def _ready_voice_model(self, model: str) -> bool:
+        """Hold the voice model a reply speaks with, and load it when it is a worker's and isn't loaded (blocking):
+        an in-process model loads on its first synthesis, a worker's only when asked, and it may have been unloaded
+        since the session began (Models, OS_MODEL_TTL, another load). True when it loaded the model."""
+        if self.models is None:
+            return False
+        own = True
+        with contextlib.suppress(ValueError):
+            own = _tts_model_for(self.config) == model
+        self._hold_model("tts" if own else "reply", model)
+        backend = self.tts_router.get_backend(model)
+        if isinstance(backend, ExternalTTSBackend) and not backend.is_model_loaded(model):
+            logger.info("Realtime session %s: loading its voice model %s", self.config.id, model)
+            # Its own STT model may make room when the two don't fit in this order: the next turn loads it back
+            # next to the voice model, which the session holds.
+            with self._holds_lock:
+                self._stt_let_go = True
+                held = self._model_holds.pop("stt", None)
+            if held is not None:
+                held[1]()
+            try:
+                self.models.load(model, user=True, conversation=True)
+            finally:
+                with self._holds_lock:
+                    self._stt_let_go = False
+                with contextlib.suppress(ValueError):
+                    self._hold_model("stt", _stt_model_for(self.config))
+            return True
+        return False
+
     def _reference(self, reference_id: str) -> tuple[bytes, str | None]:
         """A cloned voice's recording and its words (blocking: run it in a worker)."""
         if reference_id not in self._references:
@@ -1836,7 +1943,15 @@ class RealtimeSession:
         if not spoken.strip():
             return b""
         audio = bytearray()
-        chunks = self.tts_router.synthesize(text=spoken, model=speech.model, voice=speech.voice, speed=speech.speed)
+        clone: dict[str, Any] = {}
+        if speech.reference:
+            # A cloned voice speaks from its recording, here as in a reply.
+            reference_audio, transcript = self._reference(speech.reference)
+            clone["reference_audio"] = reference_audio
+            if transcript:
+                clone["clone_transcript"] = transcript
+        chunks = self.tts_router.synthesize(text=spoken, model=speech.model, voice=speech.voice, speed=speech.speed,
+                                            **clone)
         try:
             for chunk in chunks:
                 samples = np.asarray(chunk, dtype=np.float32)
@@ -2149,6 +2264,7 @@ async def realtime_endpoint(
     pronounce_fn: Callable[[str], str] | None = None,
     assistant: AssistantClient | None = None,
     voice_library=None,
+    models=None,
 ) -> None:
     """Main WebSocket handler for /v1/realtime."""
     protocols = websocket.scope.get("subprotocols", [])
@@ -2169,7 +2285,7 @@ async def realtime_endpoint(
     ga = selected_protocol is None and "realtime=v1" not in websocket.headers.get("openai-beta", "")
     session = RealtimeSession(
         websocket, tts_router, model=model, ga=ga, pronounce_fn=pronounce_fn, assistant=assistant,
-        voice_library=voice_library,
+        voice_library=voice_library, models=models,
     )
     if assistant is not None:
         _register_assistant_shutdown(assistant)
@@ -2228,6 +2344,7 @@ async def realtime_endpoint(
             logger.exception("Realtime session error")
     finally:
         _assistant_sessions.discard(session)
+        session.release_models()
         await session.close()
         async with _active_realtime_lock:
             _active_realtime_sessions.discard(session_key)

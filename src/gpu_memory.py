@@ -30,9 +30,13 @@ BIG_MODEL_MB = 2048
 DEFAULT_GPU_MB = 2000
 # How long a worker may take to give an unloaded model's memory back (its process restarts).
 RELEASE_WAIT_S = 20.0
+# An in-process model's memory is back when its unload returns; this long covers a late reading.
+IN_PROCESS_RELEASE_WAIT_S = 2.0
 # Longest an admission waits for another admission's unload, or a worker's release, before it is refused.
 ADMISSION_WAIT_S = 30.0
 RELEASE_POLL_S = 0.5
+# A refusal says how much other programs hold from this many MiB up.
+OTHER_PROGRAMS_MB = 1536
 # OS_GPU_MAX_BIG_MODELS=auto: (card below this many MiB, cap).
 _AUTO_CAPS = ((11 * 1024, 1), (22 * 1024, 2))
 # What unload_idle returns when another load or unload of the model's type holds its lock.
@@ -164,6 +168,8 @@ class GpuResident:
     growth_mb: int = 0
     # A pinned model this load may unload once no other idle model is left.
     displaceable: bool = False
+    # Loaded in a worker: its memory comes back when the worker's process has ended.
+    worker: bool = True
 
 
 def gib(mb: float) -> str:
@@ -291,7 +297,8 @@ class GpuMemoryGuard:
                         "GPU memory guard: unloaded %s (%s, idle) to make room for %s (%s)",
                         step.id, gib(step.gpu_mb), model_id, gib(need_mb),
                     )
-                    self._await_release(available, target, step.gpu_mb, before)
+                    self._await_release(available, target, step.gpu_mb, before,
+                                        RELEASE_WAIT_S if step.worker else IN_PROCESS_RELEASE_WAIT_S)
                 else:
                     refused[step.id] = LOCKED if result == LOCKED else "busy"
             finally:
@@ -378,9 +385,10 @@ class GpuMemoryGuard:
             return _WAIT, available, target
         raise refusal()
 
-    def _await_release(self, available: Callable[[], int], target: int, freed_mb: int, before: int) -> None:
-        """Wait until the load fits, most of the unloaded model's memory shows as free, or RELEASE_WAIT_S passes."""
-        deadline = self._clock() + RELEASE_WAIT_S
+    def _await_release(self, available: Callable[[], int], target: int, freed_mb: int, before: int,
+                       wait_s: float = RELEASE_WAIT_S) -> None:
+        """Wait until the load fits, most of the unloaded model's memory shows as free, or ``wait_s`` passes."""
+        deadline = self._clock() + wait_s
         while True:
             free = available()
             if free >= target or free - before >= freed_mb * 0.8 or self._clock() >= deadline:
@@ -423,18 +431,23 @@ class GpuMemoryGuard:
             f"{gib(total_mb)} is free."
         )
         named = ", ".join(self._label(resident, refused) for resident in unloadable)
+        # What isn't this server's: a desktop holds a few hundred MiB, another program's model holds gigabytes.
+        # A pinned model's growth and a load in progress are this server's, so they aren't counted as theirs.
+        other_mb = (total_mb - max(free_mb, 0) - self._pending_mb(model_id)
+                    - sum(resident.gpu_mb + resident.growth_mb for resident in loaded))
+        others = f" (they hold at least {gib(other_mb)})" if other_mb >= OTHER_PROGRAMS_MB else ""
         room_if_unloaded = free_mb + sum(resident.gpu_mb + resident.growth_mb * resident.displaceable
                                          for resident in unloadable)
         if unloadable and room_if_unloaded >= need_mb + settings.os_gpu_headroom_mb + growth_mb:
             message += f" Unload a model you aren't using ({named}), or wait until it is idle, then try again."
         elif unloadable:
             message += (
-                f" Even with {named} unloaded it wouldn't fit: close other programs that use the GPU, or choose a "
-                "smaller model."
+                f" Even with {named} unloaded it wouldn't fit: close other programs that use the GPU{others}, or "
+                "choose a smaller model."
             )
         else:
             kept = f"The pinned defaults ({', '.join(pinned)}) stay loaded. " if pinned else ""
-            message += f" {kept}Close other programs that use the GPU, or choose a smaller model."
+            message += f" {kept}Close other programs that use the GPU{others}, or choose a smaller model."
         return InsufficientGpuMemoryError(
             message, details=self._figures(model_id, need_mb, growth_mb, free_mb, total_mb, refused, unloadable)
         )

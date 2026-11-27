@@ -95,6 +95,11 @@ message says what to unload, and `detail.gpu` gives the figures in MiB ([GPU mem
 A worker that runs out of GPU memory while it speaks answers HTTP `507`, frees its CUDA cache and stays healthy; Open
 Speech reports it as the same `503`.
 
+**"Close other programs that use the GPU (they hold at least N GiB)".** Another program has a model on the same card,
+such as an LLM or embedding server that loads on demand and unloads when idle: a voice model that fits without it
+is refused while it is loaded. `nvidia-smi` on the host lists what is on the card. Run that model on the CPU or
+another machine, or pick a voice model that fits next to it.
+
 ## The AI assistant
 
 [AI-ASSISTANT.md](AI-ASSISTANT.md#expected-behavior) lists what each spoken error means and what to

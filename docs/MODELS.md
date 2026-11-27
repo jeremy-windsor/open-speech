@@ -121,12 +121,20 @@ and any other model until idle or LRU eviction unloads it. See [Model residency]
   realtime, Wyoming). That model stays loaded next to the ones already loaded.
 - An explicit load (`POST /api/models/{id}/load`, `POST /v1/audio/models/load`, or the legacy STT
   `POST /api/ps/{model}`) first unloads the other loaded models of the same type, STT or TTS.
-  A TTS load always leaves the pinned `TTS_MODEL` (Kokoro) loaded; only the pinned STT model may be unloaded to
-  make GPU room (see [GPU memory guard](#gpu-memory-guard)).
+  A TTS load leaves the pinned `TTS_MODEL` (Kokoro) loaded; only the pinned STT model may be unloaded to make GPU
+  room (see [GPU memory guard](#gpu-memory-guard)). A conversation's voice model is the exception, below.
   `POST /api/models/{id}/load?keep_pinned=true` leaves the pinned default STT model loaded (see below), as a
   request that loads a model on demand does. The web app loads STT models this way, from Transcribe and from
   Models › Load, so a Whisper model loads next to the pinned Parakeet; the Load row says which models it unloads
   and which stay loaded. Each `GET /api/models` row's `pinned` says whether it is a pinned default.
+- A conversation (Talk, a `/v1/realtime` session) keeps the models it transcribes and speaks with loaded while it
+  is open: neither is unloaded as idle between its turns, by the guard, `OS_MODEL_TTL`, `OS_MAX_LOADED_MODELS` or
+  another conversation's load, and a load that needs their room is refused until it ends.
+  When its voice model is another than the pinned `TTS_MODEL` and room is short, it is the idle pinned `TTS_MODEL`
+  that is unloaded, not the STT model the conversation needs at every turn; it reloads on its next use, once there
+  is room for it. The STT model loads when the client sets the session up, and a reply loads a worker's voice model
+  that isn't loaded. When that voice model doesn't fit next to the STT model, the STT model makes room and loads
+  back next to it.
 - A legacy `POST /api/ps/{model}` whose load fails loads back the STT models it unloaded first, the pinned default
   among them, so a mistyped or broken model doesn't leave the server without one.
 - Download (`POST /api/models/{id}/download`) fetches files without loading them for faster-whisper, Parakeet,
@@ -151,8 +159,11 @@ Before a model loads onto the GPU, the server checks the card's free memory, wha
 a request's first use, a preload or a worker. The model's size, `OS_GPU_HEADROOM_MB`, and the room the pinned models
 need to grow while they run (Parakeet up to `STT_PARAKEET_GPU_MEM_LIMIT_MB`, Kokoro about 300 MiB) must all fit. When
 they don't, idle models that aren't pinned are unloaded, least recently used first. When you load a speech model
-yourself, the idle pinned STT model may be unloaded too; the next transcription loads it back. If there is still not
-enough room, the load fails with `503 insufficient_gpu_memory`: the message says what to unload, and `detail.gpu`
+yourself, the idle pinned STT model may be unloaded too; the next transcription loads it back. The voice model of a
+conversation (`?conversation=true` on the load, as Talk sends it) keeps the STT model and unloads the idle pinned TTS
+model instead when that makes it fit, and loads as any other model when it doesn't. If there is still not
+enough room, the load fails with `503 insufficient_gpu_memory`: the message says what to unload, how much other
+programs hold at least when that is 1.5 GiB or more (another program's model on the same card), and `detail.gpu`
 gives the figures in MiB. Models on the CPU aren't checked, and neither is anything on a server without an NVIDIA GPU.
 
 - `OS_GPU_MEMORY_GUARD` (`true`): turns the guard on or off.

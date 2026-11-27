@@ -167,7 +167,8 @@ class ModelProgressService:
             return {"status": "downloaded", "progress": 1.0}
         return {"status": "idle", "progress": 0.0}
 
-    async def load(self, *, model_id: str, model_manager, keep_pinned: bool = False, user: bool = False):
+    async def load(self, *, model_id: str, model_manager, keep_pinned: bool = False, user: bool = False,
+                   conversation: bool = False):
         model_type = await self._model_type(model_id, model_manager)
         if model_type == "stt":
             await self._fetch_stt_first(model_id, model_manager)
@@ -181,6 +182,8 @@ class ModelProgressService:
                 options = {"keep_pinned": True} if keep_pinned else {}
                 if user:
                     options["user"] = True
+                if conversation:
+                    options["conversation"] = True
                 info = await asyncio.to_thread(model_manager.load, model_id, **options)
                 async with self.download_progress_lock:
                     self.download_progress[model_id] = {"status": "ready", "progress": 1.0}

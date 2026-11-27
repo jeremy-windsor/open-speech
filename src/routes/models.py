@@ -82,10 +82,14 @@ def create_router(*, get_settings: Callable, get_backend_router: Callable, get_t
         return await get_progress_service().get_progress(model_id=model_id, model_manager=get_model_manager())
 
     @router.post("/api/models/{model_id:path}/load")
-    async def load_model_unified(model_id: str, keep_pinned: bool = False, explicit: bool = False):
+    async def load_model_unified(model_id: str, keep_pinned: bool = False, explicit: bool = False,
+                                 conversation: bool = False):
         # keep_pinned: an STT load leaves the pinned default STT loaded; a TTS load always leaves the pinned TTS.
-        # explicit: a person pressed Load.
-        options = {"user": True} if explicit else {}
+        # explicit: a person pressed Load. conversation: the voice model of a conversation (Talk), which keeps the
+        # STT model loaded and makes room with the idle default voice instead, when that fits.
+        options = {"user": True} if explicit or conversation else {}
+        if conversation:
+            options["conversation"] = True
         return await get_progress_service().load(
             model_id=model_id, model_manager=get_model_manager(), keep_pinned=keep_pinned, **options,
         )

@@ -1071,6 +1071,262 @@ def test_the_pinned_tts_model_is_never_unloaded(monkeypatch):
     assert server.loaded() == {"kokoro", PARAKEET}
 
 
+# ── A conversation (Talk) keeps its STT and voice models together ────────────────────────────────────
+
+
+def _quiet_card(monkeypatch) -> Server:
+    """The same card with little else on it (500 MiB): Breeze fits next to Parakeet, its growth and the headroom once
+    Kokoro is unloaded, and not with Kokoro."""
+    monkeypatch.setattr(ModelManager, "_growth_mb", REAL_GROWTH_MB)
+    monkeypatch.setattr(ModelManager, "_may_displace_stt", REAL_MAY_DISPLACE)
+    server = Server(FakeCard(GB8, other_mb=500))
+    server.start_pinned_pair()
+    return server
+
+
+def test_a_conversations_voice_model_makes_room_with_the_idle_default_voice_and_keeps_the_stt_model(monkeypatch):
+    """Breeze, Parakeet and Kokoro don't fit an 8 GB card together. A conversation transcribes at every turn, so the
+    load of its voice model unloads the idle default voice, not the STT model, and says so."""
+    server = _quiet_card(monkeypatch)
+
+    info = server.manager.load(BREEZE, user=True, conversation=True)
+
+    assert server.loaded() == {PARAKEET, BREEZE}
+    assert info.notice == "Kokoro was unloaded to make room; it reloads on its next use."
+    assert server.manager.status("kokoro").notice == info.notice
+    # Parakeet can still grow to its cap and the headroom stays free.
+    server.card.take(PARAKEET, settings.stt_parakeet_gpu_mem_limit_mb)
+    assert server.card.read().free_mb >= settings.os_gpu_headroom_mb
+
+
+def test_a_conversations_voice_model_that_does_not_fit_beside_the_stt_model_loads_as_any_other(monkeypatch):
+    """With more on the card (the 2070 SUPER's usual figures), Breeze doesn't fit next to Parakeet with its growth
+    and the headroom even without Kokoro: it loads as any big model does, Parakeet making room. The conversation's
+    first transcription then brings Parakeet back (the held-model test below)."""
+    server = _owners_card(monkeypatch)
+
+    info = server.manager.load(BREEZE, user=True, conversation=True)
+
+    assert server.loaded() == {"kokoro", BREEZE}
+    assert info.notice == "Parakeet was unloaded to make room; it reloads on the next transcription."
+
+
+def test_a_conversations_voice_model_that_fits_nowhere_is_refused_and_nothing_is_unloaded(monkeypatch):
+    monkeypatch.setattr(ModelManager, "_growth_mb", REAL_GROWTH_MB)
+    monkeypatch.setattr(ModelManager, "_may_displace_stt", REAL_MAY_DISPLACE)
+    server = Server(FakeCard(GB8, other_mb=8192 - 4076 - 1500 - 1230 + 1500))
+    server.start_pinned_pair()
+
+    with pytest.raises(ModelLifecycleError) as refused:
+        server.manager.load(BREEZE, user=True, conversation=True)
+
+    assert refused.value.code == "insufficient_gpu_memory"
+    assert server.loaded() == {"kokoro", PARAKEET}
+
+
+def test_a_model_a_conversation_holds_is_not_unloaded_for_the_next_transcription_the_idle_default_voice_is(monkeypatch):
+    """Breeze was loaded the usual way (Parakeet made room). The conversation holds it, so its first transcription
+    brings Parakeet back by unloading the idle Kokoro: before, it unloaded Breeze, and the reply had no voice."""
+    server = _owners_card(monkeypatch)
+    server.manager.load(BREEZE, user=True)
+    assert server.loaded() == {"kokoro", BREEZE}
+    release = server.manager.hold(BREEZE)
+
+    assert server.stt.transcribe(b"a", PARAKEET) == {"text": "ok"}
+
+    assert server.loaded() == {BREEZE, PARAKEET}
+    assert server.workers["breeze"].unloads == []
+    assert server.manager.status("kokoro").notice == "Kokoro was unloaded to make room; it reloads on its next use."
+    # The conversation is over: the default voice comes back on its next use, and the idle big model goes.
+    release()
+    release()   # twice is harmless
+    assert not server.manager.is_held(BREEZE)
+    list(server.tts.synthesize("Hello.", "kokoro", "af_heart"))
+    assert server.loaded() == {"kokoro", PARAKEET}
+    assert server.manager.status("kokoro").notice is None
+
+
+def test_a_held_stt_model_makes_no_room_so_a_conversation_lets_go_of_its_own_for_its_voice_model(monkeypatch):
+    """A reply loads a voice model that was unloaded while the conversation holds its STT model. On the 2070 SUPER
+    the two don't fit in that order: held, Parakeet stays and the load is refused; let go of, it makes room, and the
+    next turn loads it back next to the held voice model."""
+    server = _owners_card(monkeypatch)
+    release_stt = server.manager.hold(PARAKEET)
+    release_voice = server.manager.hold(BREEZE)
+
+    with pytest.raises(ModelLifecycleError) as refused:
+        server.manager.load(BREEZE, user=True, conversation=True)
+    assert refused.value.code == "insufficient_gpu_memory" and "Not enough GPU memory" in refused.value.message
+    assert server.loaded() == {"kokoro", PARAKEET}
+
+    release_stt()
+    server.manager.load(BREEZE, user=True, conversation=True)
+    release_stt = server.manager.hold(PARAKEET)
+    assert server.loaded() == {"kokoro", BREEZE}
+    assert server.stt.transcribe(b"a", PARAKEET) == {"text": "ok"}
+    assert server.loaded() == {BREEZE, PARAKEET}
+    assert server.workers["breeze"].unloads == []
+    release_stt()
+    release_voice()
+
+
+def test_an_in_process_model_that_frees_less_than_its_size_is_not_waited_for_as_a_worker_is(monkeypatch):
+    """Kokoro keeps its CUDA context when it unloads, so about 900 of its 1230 MiB come back. A load that then
+    doesn't fit waited the 20 s a worker's process may take to end before it went on."""
+    monkeypatch.setattr(ModelManager, "_growth_mb", REAL_GROWTH_MB)
+    monkeypatch.setattr(ModelManager, "_may_displace_stt", REAL_MAY_DISPLACE)
+    card = FakeCard(GB8, other_mb=600 + 340)
+    server = Server(card)
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        server.sleeps.append(seconds)
+        now[0] += seconds
+
+    server.manager.gpu_guard = GpuMemoryGuard(card, sleep=sleep, clock=lambda: now[0])
+    server.start_pinned_pair()
+    card.take("kokoro", gpu_mb("kokoro") - 340)   # the other 340 MiB stay taken when it unloads
+
+    info = server.manager.load(BREEZE, user=True, conversation=True)
+
+    assert server.loaded() == {BREEZE}, "it didn't fit next to Parakeet, so it loaded as any other model"
+    assert info.notice is not None and "Parakeet" in info.notice
+    assert sum(server.sleeps) <= 2.5, f"waited {sum(server.sleeps):.1f} s for memory an in-process model doesn't hold"
+    assert server.stt.transcribe(b"a", PARAKEET) == {"text": "ok"}
+    assert server.loaded() == {BREEZE, PARAKEET}
+
+
+def test_load_ahead_loads_the_stt_model_as_its_first_use_would_and_leaves_a_loaded_one_alone(monkeypatch):
+    server = Server(FakeCard(GB8))
+    server.kokoro.load_model()
+
+    server.manager.load_ahead(PARAKEET)
+    assert server.loaded() == {"kokoro", PARAKEET}
+    loaded_at = server.parakeet.loaded[PARAKEET]
+    server.manager.load_ahead(PARAKEET)
+    assert server.parakeet.loaded[PARAKEET] == loaded_at
+
+
+def test_a_refusal_says_how_much_of_the_card_other_programs_hold_when_that_is_a_models_worth(monkeypatch):
+    """Another program's model on the card (an LLM, an embedding model) is why a voice model stops fitting: the
+    refusal names the figure. A desktop's few hundred MiB aren't worth a mention."""
+    monkeypatch.setattr(ModelManager, "_growth_mb", REAL_GROWTH_MB)
+    monkeypatch.setattr(ModelManager, "_may_displace_stt", REAL_MAY_DISPLACE)
+    server = Server(FakeCard(GB8, other_mb=740 + 3404))
+    server.start_pinned_pair()
+    with pytest.raises(ModelLifecycleError) as refused:
+        server.manager.load(BREEZE, user=True, conversation=True)
+    # A lower bound: what the pinned models may still grow into is counted as theirs, not as another program's.
+    assert "close other programs that use the GPU (they hold at least 3.0 GiB), or choose" in refused.value.message
+    assert server.loaded() == {"kokoro", PARAKEET}
+
+    usual = _owners_card(monkeypatch)   # 1386 MiB of desktop
+    usual.card.take(PARAKEET, settings.stt_parakeet_gpu_mem_limit_mb)   # grown to its cap: still this server's
+    release = usual.manager.hold(PARAKEET)
+    with pytest.raises(ModelLifecycleError) as refused:
+        usual.manager.load(BREEZE, user=True, conversation=True)
+    release()
+    assert "lose other programs that use the GPU, or choose" in refused.value.message
+
+
+def test_a_conversation_that_switches_worker_voices_unloads_the_old_one_once_and_does_not_wait_for_it(monkeypatch):
+    """Qwen3 and Parakeet are loaded; Talk starts with Breeze, which doesn't fit next to Parakeet. The try next to
+    the STT model unloaded Qwen3, waited the 20 s a worker's release may take, loaded Qwen3 back, and the second
+    try unloaded it again."""
+    import src.model_manager as mm
+
+    server = _owners_card(monkeypatch)
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        server.sleeps.append(seconds)
+        now[0] += seconds
+
+    server.manager.gpu_guard = GpuMemoryGuard(server.card, sleep=sleep, clock=lambda: now[0])
+    # The try next to the STT model waits this long for a worker's release, not RELEASE_WAIT_S (real time here).
+    monkeypatch.setattr(mm, "BESIDE_STT_RELEASE_WAIT_S", 0.0)
+    server.manager.load(QWEN3, user=True, conversation=True)
+    release = server.manager.hold(QWEN3)
+    server.stt.transcribe(b"a", PARAKEET)
+    release()
+    assert server.loaded() == {QWEN3, PARAKEET}
+    server.sleeps.clear()
+    qwen3 = server.workers["qwen3"]
+    loads_before = len(qwen3.loads)
+
+    server.manager.load(BREEZE, user=True, conversation=True)
+
+    assert BREEZE in server.loaded() and QWEN3 not in server.loaded()
+    assert qwen3.unloads == [QWEN3] and len(qwen3.loads) == loads_before, "unloaded once, never loaded back"
+    assert sum(server.sleeps) <= 5.0, f"waited {sum(server.sleeps):.1f} s"
+    assert server.manager._worker_releasing() and not server.manager._worker_releasing(0.0)
+
+
+def test_a_voice_model_another_conversation_holds_is_not_unloaded_by_a_conversations_load(monkeypatch):
+    monkeypatch.setattr(ModelManager, "_growth_mb", REAL_GROWTH_MB)
+    monkeypatch.setattr(ModelManager, "_may_displace_stt", REAL_MAY_DISPLACE)
+    monkeypatch.setattr(settings, "os_gpu_max_big_models", "0")
+    server = Server(FakeCard(24 * 1024, other_mb=500))
+    server.start_pinned_pair()
+    server.manager.load(QWEN3, user=True, conversation=True)
+    release = server.manager.hold(QWEN3)
+
+    server.manager.load(BREEZE, user=True, conversation=True)
+
+    assert {QWEN3, BREEZE} <= server.loaded()
+    assert server.workers["qwen3"].unloads == []
+    release()
+    server.manager.load(FISH, user=True)   # nobody holds them now: a load replaces them, as before
+    assert server.loaded() == {"kokoro", PARAKEET, FISH}
+
+
+def test_the_default_voice_coming_back_does_not_stop_the_stt_model_from_making_room(monkeypatch):
+    """The 60 s in which a model can't unload the STT model that just came back for it are for an STT model that
+    came back. Kokoro coming back after a conversation set them too, and Speak's load of Breeze was refused."""
+    import src.model_manager as mm
+
+    monkeypatch.setattr(mm, "RELEASE_WAIT_S", 0.0)
+    server = _quiet_card(monkeypatch)
+    server.manager.load(BREEZE, user=True, conversation=True)
+    assert server.loaded() == {PARAKEET, BREEZE}
+    list(server.tts.synthesize("Hello.", "kokoro", "af_heart"))
+    assert server.loaded() == {"kokoro", PARAKEET}
+
+    server.manager.load(BREEZE)
+
+    assert server.loaded() == {"kokoro", BREEZE}
+
+
+def test_a_held_model_is_never_unloaded_as_idle_and_two_holds_need_two_releases(monkeypatch):
+    server = _quiet_card(monkeypatch)
+    server.manager.load(BREEZE, user=True, conversation=True)
+    breeze = next(m for m in server.manager.list_loaded() if m.id == BREEZE)
+    first, second = server.manager.hold(BREEZE), server.manager.hold(BREEZE)
+
+    assert server.manager._unload_if_idle(breeze) is False
+    first()
+    assert server.manager._unload_if_idle(breeze) is False, "another conversation still holds it"
+    second()
+    assert server.manager._unload_if_idle(breeze) is True
+    assert BREEZE not in server.loaded()
+
+
+def test_the_default_voice_stays_when_it_is_the_one_a_conversation_speaks_with(monkeypatch):
+    """A conversation that speaks with Kokoro holds Kokoro: nothing unloads it, and no other voice is held, so a
+    transcription that doesn't fit is refused as before."""
+    monkeypatch.setattr(ModelManager, "_growth_mb", REAL_GROWTH_MB)
+    monkeypatch.setattr(ModelManager, "_may_displace_stt", REAL_MAY_DISPLACE)
+    server = Server(FakeCard(GB8, other_mb=8192 - 1230 - 1000))   # room for Kokoro and little more
+    server.kokoro.load_model()
+    release = server.manager.hold("kokoro")
+
+    with pytest.raises(InsufficientGpuMemoryError):
+        server.stt.transcribe(b"a", PARAKEET)
+
+    assert server.loaded() == {"kokoro"}
+    release()
+
+
 def test_the_next_transcription_brings_the_stt_model_back_and_unloads_the_idle_big_model(monkeypatch):
     server = _owners_card(monkeypatch)
     server.manager.load(QWEN3, keep_pinned=True)
@@ -1129,6 +1385,23 @@ def test_models_load_passes_a_persons_load_on_as_explicit(monkeypatch):
 
     assert row["state"] == "loaded"
     assert row["notice"].startswith("Parakeet was unloaded to make room")
+
+
+def test_models_load_passes_a_conversations_load_on(monkeypatch):
+    """POST /api/models/{id}/load?conversation=true, as Talk sends it: the idle default voice makes room and the STT
+    model stays."""
+    import asyncio
+
+    from src.services.models import ModelProgressService
+
+    server = _quiet_card(monkeypatch)
+
+    row = asyncio.run(ModelProgressService().load(
+        model_id=BREEZE, model_manager=server.manager, user=True, conversation=True,
+    ))
+
+    assert row["state"] == "loaded" and server.loaded() == {PARAKEET, BREEZE}
+    assert row["notice"] == "Kokoro was unloaded to make room; it reloads on its next use."
 
 
 # ── Overlapping loads ──

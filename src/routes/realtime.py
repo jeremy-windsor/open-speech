@@ -24,6 +24,7 @@ def create_router(
     get_tts_router: Callable,
     get_pronunciation_dict: Callable | None = None,
     get_voice_library: Callable | None = None,
+    get_model_manager: Callable | None = None,
 ) -> APIRouter:
     router = APIRouter()
 
@@ -56,6 +57,7 @@ def create_router(
             # The shared AI client (OS_ASSISTANT_URL), or None: each turn can then be answered by the AI.
             assistant=assistant.get_client(),
             voice_library=get_voice_library() if get_voice_library is not None else None,
+            models=get_model_manager() if get_model_manager is not None else None,
         )
 
     return router

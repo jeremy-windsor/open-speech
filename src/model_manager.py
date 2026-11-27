@@ -10,7 +10,7 @@ import os
 import shutil
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
@@ -149,13 +149,17 @@ class ModelInfo:
 
 # How long after a displaced STT model comes back the same model can't unload it again, unless a person loads it.
 DISPLACE_COOLDOWN_S = 60.0
+# How long a conversation's voice model waits for a worker's release when it tries to load next to the STT model.
+BESIDE_STT_RELEASE_WAIT_S = 3.0
 
 
 @dataclass
 class _Room:
     model_id: str
     user: bool
-    # Set when the load unloaded the pinned STT model.
+    # The voice model of a conversation: it keeps the STT model and may unload the idle pinned TTS model.
+    conversation: bool = False
+    # Set when the load unloaded a pinned model.
     notice: str | None = None
 
 
@@ -188,13 +192,43 @@ class ModelManager:
         self._stt_runtime_devices: dict[tuple[str, str], str | None] = {}
         self.gpu_guard = GpuMemoryGuard()
         self._room = threading.local()
-        # A pinned STT model unloaded to make room -> the model it made room for.
+        # A pinned model unloaded to make room -> the model it made room for.
         self._displaced: dict[str, str] = {}
         # A model the pinned STT made room for -> when the STT came back.
         self._stt_restored_at: dict[str, float] = {}
+        # Models an open conversation is using (model id -> how many hold it): never unloaded as idle.
+        self._held: collections.Counter[str] = collections.Counter()
+        self._held_lock = threading.Lock()
         for router in (stt_router, tts_router):
             with contextlib.suppress(AttributeError, TypeError):
                 router.gpu_admission = self.gpu_admission
+
+    def hold(self, model_id: str) -> Callable[[], None]:
+        """Keep a model from being unloaded as idle (by the GPU guard, OS_MODEL_TTL or the loaded-model cap) while
+        a conversation uses it between its turns. Returns what releases the hold; calling it twice is harmless."""
+        with self._held_lock:
+            self._held[model_id] += 1
+        released = threading.Event()
+
+        def release() -> None:
+            if released.is_set():
+                return
+            released.set()
+            with self._held_lock:
+                self._held[model_id] -= 1
+                if self._held[model_id] <= 0:
+                    del self._held[model_id]
+
+        return release
+
+    def is_held(self, model_id: str) -> bool:
+        with self._held_lock:
+            return self._held.get(model_id, 0) > 0
+
+    def load_ahead(self, model_id: str) -> None:
+        """Load the STT model a conversation is about to transcribe with, as its first turn would (blocking)."""
+        if not self._stt.is_model_loaded(model_id):
+            self._stt.load_model(model_id)
 
     def operation_lock(self, model_type: str) -> threading.RLock:
         """The lock that serializes every load, unload, download and eviction of this type."""
@@ -353,8 +387,16 @@ class ModelManager:
         return int(known.get("gpu_growth_mb") or 0)
 
     def _gpu_residents(self, target_id: str, target_type: str, total_mb: int | None = None, *,
-                       displace_stt: bool = False) -> list[GpuResident]:
+                       displace_stt: bool = False, conversation: bool = False) -> list[GpuResident]:
+        """The models on the GPU, as the guard weighs them for a load of ``target_id``. A pinned default may make
+        room once no other idle model is left: the pinned STT model for a TTS load someone asked for
+        (``displace_stt``). A conversation needs its STT model at every turn and the default voice only when that is
+        the one speaking, so for a conversation it is the idle pinned TTS model that makes room instead: for the load
+        of the conversation's voice model (``conversation``), and for an STT load while a conversation holds a voice
+        model other than the pinned one."""
         pinned = self._pinned_models()
+        other_voice_held = target_type == "stt" and any(
+            m.model not in pinned and self.is_held(m.model) for m in self._tts.loaded_models())
         target_backend = self._tts_backend_of(target_id) if target_type == "tts" else None
         target_worker = target_backend.name if isinstance(target_backend, ExternalTTSBackend) else None
         workers = {
@@ -378,7 +420,10 @@ class ModelManager:
                     pinned=is_pinned,
                     replaced_by_load=model_type == "tts" and target_worker is not None and m.backend == target_worker,
                     growth_mb=self._growth_mb(m.model, gpu_mb) if is_pinned else 0,
-                    displaceable=displace_stt and is_pinned and model_type == "stt",
+                    displaceable=is_pinned and not self.is_held(m.model) and (
+                        displace_stt and not conversation if model_type == "stt"
+                        else conversation or other_voice_held),
+                    worker=m.backend in workers,
                 ))
         return residents
 
@@ -400,10 +445,11 @@ class ModelManager:
         return unloaded
 
     @contextlib.contextmanager
-    def make_room_for(self, model_id: str, *, user: bool = False) -> Iterator[_Room]:
+    def make_room_for(self, model_id: str, *, user: bool = False, conversation: bool = False) -> Iterator[_Room]:
         """Mark a load of ``model_id`` in this thread as one a person asked for: when it doesn't fit, it may unload the
-        pinned STT model. ``user`` (Models › Load) also skips DISPLACE_COOLDOWN_S."""
-        room = _Room(model_id, user)
+        pinned STT model. ``user`` (Models › Load) also skips DISPLACE_COOLDOWN_S. ``conversation``: the voice model
+        of a conversation (Talk), which keeps the STT model and may unload the idle pinned TTS model instead."""
+        room = _Room(model_id, user, conversation)
         previous = getattr(self._room, "current", None)
         self._room.current = room
         try:
@@ -421,22 +467,26 @@ class ModelManager:
     def displaced_notice(self, model_id: str) -> str:
         known = get_known_model(model_id) or {}
         name = PROVIDER_DISPLAY_NAMES.get(known.get("provider", ""), model_id)
-        return f"{name} was unloaded to make room; it reloads on the next transcription."
+        when = "the next transcription" if known.get("type", "stt") == "stt" else "its next use"
+        return f"{name} was unloaded to make room; it reloads on {when}."
 
     @contextlib.contextmanager
-    def _restoring(self, model_id: str, admission: contextlib.AbstractContextManager) -> Iterator[None]:
+    def _restoring(self, model_id: str, admission: contextlib.AbstractContextManager, *,
+                   stt: bool = True) -> Iterator[None]:
         with admission:
             yield
         made_room_for = self._displaced.pop(model_id, None)
-        if made_room_for is not None:
+        if made_room_for is not None and stt:
             self._stt_restored_at[made_room_for] = time.monotonic()
 
-    def _worker_releasing(self) -> bool:
-        """Whether a worker unloaded a model in the last RELEASE_WAIT_S and may still hold its memory."""
+    def _worker_releasing(self, within: float | None = None) -> bool:
+        """Whether a worker unloaded a model in the last RELEASE_WAIT_S (or ``within``, when shorter) and may still
+        hold its memory."""
         now = time.monotonic()
+        window = RELEASE_WAIT_S if within is None else min(within, RELEASE_WAIT_S)
         return any(
             isinstance(backend, ExternalTTSBackend) and backend.last_unload_at is not None
-            and now - backend.last_unload_at < RELEASE_WAIT_S
+            and now - backend.last_unload_at < window
             for backend in list(getattr(self._tts, "_backends", {}).values())
         )
 
@@ -452,16 +502,20 @@ class ModelManager:
         if need_mb >= memory.total_mb:
             need_mb = self.gpu_need_mb(model_id, model_type, memory.total_mb)
         displace_stt = self._may_displace_stt(model_id, model_type)
+        room = getattr(self._room, "current", None)
+        conversation = model_type == "tts" and room is not None and room.model_id == model_id and room.conversation
         admission = self.gpu_guard.admission(
             model_id,
             need_mb,
-            residents=lambda: self._gpu_residents(model_id, model_type, memory.total_mb, displace_stt=displace_stt),
+            residents=lambda: self._gpu_residents(model_id, model_type, memory.total_mb, displace_stt=displace_stt,
+                                                  conversation=conversation),
             unload_idle=lambda resident: self._unload_for_gpu(resident, model_id),
             pinned=model_id in self._pinned_models(),
-            releasing=self._worker_releasing,
+            releasing=(lambda: self._worker_releasing(BESIDE_STT_RELEASE_WAIT_S)) if conversation
+            else self._worker_releasing,
         )
-        if model_type == "stt" and model_id in self._displaced:
-            return self._restoring(model_id, admission)
+        if model_id in self._displaced:
+            return self._restoring(model_id, admission, stt=model_type == "stt")
         return admission
 
     def _require_provider(self, model_id: str, action: str) -> str:
@@ -537,11 +591,12 @@ class ModelManager:
 
     def load(
         self, model_id: str, device: str | None = None, _evict_others: bool = True, keep_pinned: bool = False,
-        user: bool = False,
+        user: bool = False, conversation: bool = False,
     ) -> ModelInfo:
         """Load a model, unloading the other loaded models of its type first. A pinned default (OS_PIN_DEFAULT_MODELS)
         stays loaded next to it: always for a TTS load, with ``keep_pinned`` for an STT load, as when a request loads a
-        model on demand. ``user``: a person pressed Load (see make_room_for)."""
+        model on demand. ``user``: a person pressed Load; ``conversation``: it is a conversation's voice model (see
+        make_room_for)."""
         model_type = self._resolve_type(model_id)
         self._require_enabled(model_id, model_type, "load")
         if model_type == "stt":
@@ -549,11 +604,27 @@ class ModelManager:
         else:
             self._fetch_tts_before_load(model_id)
         explicit = model_type == "tts" and _evict_others
-        with (
-            self.operation_lock(model_type),
-            self.make_room_for(model_id, user=user) if explicit else nullcontext() as room,
-        ):
-            info = self._load(model_id, model_type, _evict_others=_evict_others, keep_pinned=keep_pinned)
+        # A conversation's voice model first tries to come in next to the STT model. When that doesn't fit, it loads
+        # as any other: the STT model may make room, and the conversation's first transcription brings it back.
+        # What the first try unloaded stays unloaded for the second: only a load that failed for good puts it back.
+        evicted: list[str] = []
+        for beside_stt in ((True, False) if conversation and explicit else (False,)):
+            try:
+                with (
+                    self.operation_lock(model_type),
+                    self.make_room_for(model_id, user=user, conversation=beside_stt) if explicit
+                    else nullcontext() as room,
+                ):
+                    info = self._load(model_id, model_type, _evict_others=_evict_others, keep_pinned=keep_pinned,
+                                      _evicted=evicted, _restore=not beside_stt)
+                break
+            except ModelLifecycleError as exc:
+                if not beside_stt:
+                    raise
+                if exc.code != "insufficient_gpu_memory":
+                    self._restore_models(evicted)
+                    raise
+                logger.info("%s doesn't fit next to the STT model; loading it as any other model", model_id)
         if room is not None:
             info.notice = room.notice
         return info
@@ -614,22 +685,25 @@ class ModelManager:
             status_code=500,
         )
 
-    def _load(self, model_id: str, model_type: str, *, _evict_others: bool, keep_pinned: bool = False) -> ModelInfo:
+    def _load(self, model_id: str, model_type: str, *, _evict_others: bool, keep_pinned: bool = False,
+              _evicted: list[str] | None = None, _restore: bool = True) -> ModelInfo:
+        """``_evicted`` collects what the load unloaded; with ``_restore`` false a failed load leaves those unloaded
+        for the caller's next try."""
         provider = self._require_provider(model_id, "load")
         self._check_loadable(model_id, model_type, provider, "load")
 
         # Only evict when explicitly loading (not when called from download/prefetch)
-        evicted_models: list[str] = []
+        evicted_models: list[str] = [] if _evicted is None else _evicted
         if _evict_others:
             kept = self._pinned_models() if keep_pinned or model_type == "tts" else set()
             for m in self.list_loaded():
-                if m.type == model_type and m.id != model_id and m.id not in kept:
+                if m.type == model_type and m.id != model_id and m.id not in kept and not self.is_held(m.id):
                     try:
                         self.unload(m.id)
                         evicted_models.append(m.id)
                         logger.info("Auto-unloaded %s model %s to load %s", model_type.upper(), m.id, model_id)
                     except Exception as e:
-                        self._restore_models(evicted_models)
+                        self._restore_models(evicted_models if _restore else [])
                         raise ModelLifecycleError(
                             message=f"Could not unload '{m.id}' before loading '{model_id}'",
                             code="unload_failed",
@@ -668,10 +742,10 @@ class ModelManager:
             return ModelInfo(id=model_id, type="stt", provider=provider,
                              state=ModelState.LOADED, is_default=(model_id == settings.stt_model), provider_available=True)
         except ModelLifecycleError:
-            self._restore_models(evicted_models)
+            self._restore_models(evicted_models if _restore else [])
             raise
         except InsufficientGpuMemoryError as e:
-            self._restore_models(evicted_models)
+            self._restore_models(evicted_models if _restore else [])
             raise ModelLifecycleError(
                 message=str(e),
                 code=e.code,
@@ -682,7 +756,7 @@ class ModelManager:
                 status_code=e.status_code,
             ) from e
         except ExternalProviderError as e:
-            self._restore_models(evicted_models)
+            self._restore_models(evicted_models if _restore else [])
             raise ModelLifecycleError(
                 message=str(e),
                 code=e.code,
@@ -692,7 +766,7 @@ class ModelManager:
                 status_code=e.status_code,
             ) from e
         except Exception as e:
-            self._restore_models(evicted_models)
+            self._restore_models(evicted_models if _restore else [])
             raise ModelLifecycleError(
                 message=f"Failed to load model '{model_id}': {redact_paths(str(e))}",
                 code="load_failed",
@@ -817,6 +891,8 @@ class ModelManager:
         lock would unload a model that is serving, while holding the operation lock that every
         load of the type needs. A busy model is left for a later pass.
         """
+        if self.is_held(model.id):
+            return False  # an open conversation uses it between its turns
         operation_lock = self.operation_lock(model.type)
         if not operation_lock.acquire(blocking=False):
             return False  # an explicit load or unload of this type is running

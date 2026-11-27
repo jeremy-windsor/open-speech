@@ -752,7 +752,7 @@ and the error codes.
 | `GET` | `/api/models` | Unified model inventory |
 | `GET` | `/api/models/{id}/status` | Model state |
 | `GET` | `/api/models/{id}/progress` | Download/load progress |
-| `POST` | `/api/models/{id}/load` | Load model, unloading the others of its type (a TTS load keeps the pinned default; `?keep_pinned=true` does for STT) |
+| `POST` | `/api/models/{id}/load` | Load model, unloading the others of its type (a TTS load keeps the pinned default; `?keep_pinned=true` does for STT). `?conversation=true`: the voice model of a conversation, which keeps the STT model loaded next to it when the two fit ([GPU memory guard](MODELS.md#gpu-memory-guard)) |
 | `POST` | `/api/models/{id}/download` | Download artifacts |
 | `POST` | `/api/models/{id}/prefetch` | Alias for download |
 | `DELETE` | `/api/models/{id}` | Unload model |

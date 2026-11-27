@@ -29,7 +29,7 @@ describe('Talk session: starting', () => {
     assert.deepEqual([cur.id, cur.owner, cur.kind, cur.homeRoute], ['talk', 'talk', 'live', 'talk']);
     for (const name of ['play', 'pause', 'toggle', 'stop']) assert.equal(typeof cur.controls[name], 'function', name);
     await settle(t.env);
-    assert.deepEqual(t.readyCalls, [['kokoro', { kind: 'tts' }]], 'the voice model is made ready first');
+    assert.deepEqual(t.readyCalls, [['kokoro', { kind: 'tts', conversation: true }]], 'the voice model is made ready first, as one of a conversation: the speech-to-text model stays loaded beside it');
     const audioReq = t.env.mediaDevices.calls[0].audio;
     assert.equal(audioReq.echoCancellation, true, 'the browser cancels the reply\'s echo');
     assert.equal(t.mic.owner(), 'talk');

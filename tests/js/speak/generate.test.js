@@ -212,6 +212,42 @@ describe('views/speak generate (view)', () => {
     assert.equal(document.activeElement, t.$('sp-generate'), 'and stays there when the take is in');
   });
 
+  it('a model the server unloaded since the last check is loaded and the request sent once more', async () => {
+    let loaded = true;
+    const routes = {
+      'POST /v1/audio/speech': () => (loaded
+        ? bytes(200, speechBytes(), 'audio/mpeg')
+        : json(409, { error: { message: 'Model kokoro is not loaded', code: 'model_not_loaded' } })),
+      'GET /api/models/:id/status': () => json(200, { id: 'kokoro', type: 'tts', state: loaded ? 'loaded' : 'downloaded' }),
+      'POST /api/models/:id/load': () => { loaded = true; return json(200, { id: 'kokoro', type: 'tts', state: 'loaded' }); },
+    };
+    t = await mountSpeak({ routes });
+    await ready(t);
+    type(t, 'The guard unloaded my model.');
+    loaded = false;   // behind the page: its list still says loaded, so nothing is checked before the POST
+    t.env.fetch.reset();
+    t.env.click(t.$('sp-generate'));
+    for (let i = 0; i < 6; i += 1) await settle(t.env);
+    const calls = sequence().filter((call) => /speech|status|load/.test(call));
+    assert.deepEqual(calls, ['POST /v1/audio/speech', 'GET /api/models/kokoro/status', 'POST /api/models/kokoro/load',
+      'GET /api/models/kokoro/status', 'POST /v1/audio/speech'], JSON.stringify(calls));
+    assert.equal(t.$('sp-gen-error').hidden, true, 'no error is shown');
+    assert.equal(t.parts.takes.all().length, 1);
+  });
+
+  it('a model that is still not loaded after that shows the error, and is not asked for a third time', async () => {
+    t = await mountSpeak({ routes: {
+      'POST /v1/audio/speech': () => json(409, { error: { message: 'Model kokoro is not loaded', code: 'model_not_loaded' } }),
+    } });
+    await ready(t);
+    type(t, 'Never loaded.');
+    t.env.click(t.$('sp-generate'));
+    for (let i = 0; i < 6; i += 1) await settle(t.env);
+    assert.equal(callsTo(t, 'POST /v1/audio/speech').length, 2);
+    assert.equal(t.$('sp-gen-error').hidden, false);
+    assert.equal(t.$('sp-gen-error').querySelector('.banner__msg').textContent, 'Model kokoro is not loaded');
+  });
+
   it('[SP-22] a take the server logged (X-History) tells History to reload: history:changed fires once its answer arrives, streamed or not; a failed request logs nothing and says nothing', async () => {
     let fail = false;
     t = await mountSpeak({ routes: { 'POST /v1/audio/speech': () => (fail ? json(500, { error: { message: 'CUDA out of memory', code: 'tts_error' } }) : bytes(200, speechBytes(), 'audio/mpeg')) } });

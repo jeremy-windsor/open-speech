@@ -3,6 +3,20 @@
 All notable changes to Open Speech are documented here.
 Format based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.19.1] - 2026-11-26
+
+### Fixed
+- Talk with a GPU worker's voice model (Breeze TTS 2, Qwen3, Chatterbox, Fish Audio S2) on a card that can't hold it
+  next to both default models: a conversation keeps its speech-to-text and voice models loaded between turns, the
+  idle default voice makes room instead of either, and a reply loads a worker's voice model that was unloaded. Before,
+  the first transcription unloaded the voice model and every reply failed with "Model … is not loaded".
+- A conversation loads its speech-to-text model when it starts, not at its first turn.
+- A reply whose voice model can't load says why; it was an empty error.
+- A GPU memory refusal says how much of the card other programs hold at least, from 1.5 GiB up.
+- Talk's waiting phrases are spoken with a cloned voice's recording; they were refused for having no voice.
+- Speak loads a model the server unloaded since its last check and generates, instead of showing "is not loaded".
+- A load that unloads an in-process model to make room no longer waits 20 s for memory that is already back.
+
 ## [0.19.0] - 2026-11-26
 
 ### Upgrade notes

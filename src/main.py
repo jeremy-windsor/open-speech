@@ -97,7 +97,7 @@ def uvicorn_log_level(level: str) -> str:
 configure_logging(settings.os_log_level)
 logger = logging.getLogger("open-speech")
 
-__version__ = "0.19.0"
+__version__ = "0.19.1"
 STATIC_DIR = Path(__file__).parent / "static"
 
 
@@ -637,6 +637,7 @@ def create_app() -> FastAPI:
             get_tts_router=lambda: tts_router,
             get_pronunciation_dict=lambda: pronunciation_dict,
             get_voice_library=lambda: voice_library,
+            get_model_manager=lambda: model_manager,
         )
     )
     app.include_router(

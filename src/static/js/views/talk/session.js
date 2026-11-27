@@ -396,7 +396,7 @@ export function createTalkEngine({
       publish();
     }
     try {
-      if (sess.choices.model) ok = await ensureReady(sess.choices.model, { kind: 'tts' });
+      if (sess.choices.model) ok = await ensureReady(sess.choices.model, { kind: 'tts', conversation: true });
     } catch (error) {
       failStart(sess, error);
       return;

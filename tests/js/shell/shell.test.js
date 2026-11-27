@@ -112,7 +112,7 @@ describe('shell boot', () => {
   });
 
   it('a new release on the server: "A new version of Open Speech is available." with Reload', async () => {
-    let version = '0.19.0';
+    let version = '0.19.1';
     const { shell } = await setup({ routes: { 'GET /health': () => json(200, { status: 'ok', version, models_loaded: 1, revision: 'abc1234' }) } });
     await shell.boot();
     await settle(env);

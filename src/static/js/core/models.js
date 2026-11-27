@@ -628,10 +628,12 @@ function modelJob(verb, modelId, others = []) {
  * first (false when cancelled); available -> load (TTS) or download then load (STT); downloaded -> load. The
  * final status must be 'loaded'. A status job shows throughout. Concurrent calls for one model share one run.
  * @param {string} modelId
- * @param {{kind?: 'tts'|'stt', confirmSwitch?: boolean, fastPath?: boolean}} [options]
+ * @param {{kind?: 'tts'|'stt', confirmSwitch?: boolean, fastPath?: boolean, conversation?: boolean}} [options]
+ *   conversation: the voice model of a conversation (Talk): the server keeps the speech-to-text model loaded next
+ *   to it when the two fit
  * @returns {Promise<boolean>} false only when the listener cancelled the switch
  */
-export async function ensureReady(modelId, { kind = 'tts', confirmSwitch = true, fastPath = true } = {}) {
+export async function ensureReady(modelId, { kind = 'tts', confirmSwitch = true, fastPath = true, conversation = false } = {}) {
   const id = String(modelId || '');
   if (!id) throw new Error(`No ${kind.toUpperCase()} model selected`);
   const models = app.get().models;
@@ -642,7 +644,7 @@ export async function ensureReady(modelId, { kind = 'tts', confirmSwitch = true,
     return true;
   }
   if (readyPromises.has(id)) return readyPromises.get(id);
-  const run = ensureReadyInner(id, { kind, confirmSwitch }).finally(() => {
+  const run = ensureReadyInner(id, { kind, confirmSwitch, conversation }).finally(() => {
     if (readyPromises.get(id) === run) readyPromises.delete(id);
   });
   readyPromises.set(id, run);
@@ -666,7 +668,7 @@ async function waitWhileInFlight(id, status) {
   }
 }
 
-async function ensureReadyInner(id, { kind, confirmSwitch }) {
+async function ensureReadyInner(id, { kind, confirmSwitch, conversation = false }) {
   if (opPromises.has(id)) {
     // Models › Load (or Download) is already running for this model: wait for it instead of failing.
     const ok = await opPromises.get(id);
@@ -719,7 +721,7 @@ async function ensureReadyInner(id, { kind, confirmSwitch }) {
     let state = status?.state;
     if (state === 'provider_installed' || state === 'available') {
       if (kind === 'tts') {
-        await request(`/api/models/${enc(id)}/load`, { method: 'POST', accept: 'json' });
+        await request(`/api/models/${enc(id)}/load${conversation ? '?conversation=true' : ''}`, { method: 'POST', accept: 'json' });
       } else {
         await request(`/api/models/${enc(id)}/download`, { method: 'POST', accept: 'json' });
       }
@@ -732,7 +734,7 @@ async function ensureReadyInner(id, { kind, confirmSwitch }) {
       end();
       end = endLoading;
       // An STT model loads next to the pinned STT_MODEL, as a transcription request naming it would load it.
-      const keep = kind === 'stt' ? '?keep_pinned=true' : '';
+      const keep = kind === 'stt' ? '?keep_pinned=true' : conversation ? '?conversation=true' : '';
       await request(`/api/models/${enc(id)}/load${keep}`, { method: 'POST', accept: 'json' });
     }
     const final = await getStatus(id);

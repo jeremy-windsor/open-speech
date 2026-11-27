@@ -313,6 +313,14 @@ describe('core/models.ensureReady', () => {
     assert.deepEqual(jobs, [['Loading Piper…'], []]);
   });
 
+  it('the voice model of a conversation (Talk) is loaded with ?conversation=true, so the server keeps the speech-to-text model beside it', async () => {
+    const srv = server({ 'breeze/tts-2': 'downloaded' });
+    const { models } = await setup({ list: [row('breeze/tts-2', 'downloaded')], routes: srv.routes });
+    assert.equal(await models.ensureReady('breeze/tts-2', { conversation: true }), true);
+    const load = env.fetch.calls.find((c) => c.method === 'POST' && c.path.endsWith('/load'));
+    assert.equal(load.query.get('conversation'), 'true');
+  });
+
   it('[SP-12] STT: available -> download, then load; a final state other than loaded throws', async () => {
     const srv = server({ 'Systran/faster-whisper-base': 'available' });
     const { models } = await setup({ routes: srv.routes });
