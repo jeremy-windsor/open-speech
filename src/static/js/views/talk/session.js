@@ -45,7 +45,7 @@
  *   spoken ends `incomplete` (response.done, the code in status_details.error.code). What was said
  *   stays, and a note right under it says so in plain words (logic cutOffNote); it is announced politely once that
  *   answer's sound has played (or was stopped), so it never talks over the answer.
- * Injected for tests: AudioContextCtor, openSocket, openMic, ensureReady, clock, announce. No DOM or browser API at
+ * Injectable: AudioContextCtor, openSocket, openMic, ensureReady, clock, announce. No DOM or browser API at
  * import time.
  * @module views/talk/session
  */

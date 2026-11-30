@@ -39,7 +39,7 @@ chatty libraries stay at `INFO`.
   reverse proxy without `OS_TRUST_PROXY=true` every client counts as one address.
 - **Signed in, but saving anything answers `403`** behind a reverse proxy: the proxy rewrites `Host`, so the
   browser's `Origin` no longer matches. Pass `Host` through ([Reverse proxies](SECURITY.md#reverse-proxies)).
-- **A script or app gets `401 login_required`.** `OS_API_KEY` is no longer used: make an API token in
+- **A script or app gets `401 login_required`.** `OS_API_KEY` has no effect: make an API token in
   **Settings › Account › API tokens** and send it as `Authorization: Bearer TOKEN`
   ([API tokens](SECURITY.md#api-tokens)).
 - **A WebSocket closes with `4001`.** It isn't signed in, its token or ticket is wrong, or its session or token

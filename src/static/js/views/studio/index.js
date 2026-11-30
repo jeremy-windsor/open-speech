@@ -38,7 +38,7 @@ export default {
 };
 
 /**
- * Build the controller for the Studio section (exported for tests).
+ * Build the controller for the Studio section.
  * @param {HTMLElement} root the view section, with the partial rendered into it
  */
 export function createStudioView(root) {
@@ -227,7 +227,7 @@ export function createStudioView(root) {
       conversations.hide();
       composer.hide();
     },
-    /** Test hooks. */
+    /** Internal state, for inspection. */
     __internals: { lists, conversations, composer, dirty, get sub() { return sub; }, store },
   };
 }

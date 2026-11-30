@@ -1,7 +1,7 @@
 /**
  * Reader playback: the pure helpers the engine is built from, ported from the old reader.js with
  * the same behaviour. No DOM queries: the seek helpers only read and write a media element's dataset and
- * currentTime, so tests drive them with fake elements.
+ * currentTime, so they run on any element-like object.
  * @module views/reader/play-logic
  */
 import { describeVoice, isBlend, voiceTitle } from '../../core/voices.js';

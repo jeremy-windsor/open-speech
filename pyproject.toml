@@ -60,14 +60,6 @@ examples = ["sounddevice>=0.5.0"]
 all = [
     "open-speech[tts,piper,pocket,supertonic]",
 ]
-dev = [
-    "pytest>=8.0",
-    "pytest-asyncio>=0.24.0",
-    "httpx>=0.27.0",
-    "ruff>=0.5.0",
-    "onnx==1.23.2",
-    "onnxconverter-common==1.16.0",
-]
 
 [project.urls]
 Homepage = "https://github.com/jeremy-windsor/open-speech"
@@ -81,7 +73,6 @@ packages = ["src"]
 [tool.ruff]
 target-version = "py312"
 line-length = 100
-extend-exclude = ["tests/fixtures/kokoro_094"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "B", "I"]
@@ -91,17 +82,6 @@ ignore = ["B008", "B904", "B905"]
 [tool.ruff.lint.isort]
 # src/wyoming would otherwise make the wyoming package look first-party.
 known-third-party = ["wyoming"]
-
-[tool.ruff.lint.per-file-ignores]
-# Fixture imports read as redefinitions.
-"tests/**" = ["F811"]
-
-[tool.pytest.ini_options]
-asyncio_mode = "auto"
-testpaths = ["tests"]
-# A test still running after this many seconds prints every thread's stack, naming where it is stuck.
-# Above the 120 s that tests/ui_support.run_node_test allows one Node test file.
-faulthandler_timeout = 180
 
 [tool.uv]
 conflicts = [[{ extra = "cpu" }, { extra = "cuda" }]]

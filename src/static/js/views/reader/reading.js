@@ -488,7 +488,7 @@ export function createReading(root, { getEngine, ensureEngine, autoScroll = () =
     turnPage,
     /** The document on screen (with its blocks), or null. */
     doc: () => st.doc,
-    /** Follow mode and playing state (for tests and the view). */
+    /** Follow mode and playing state (for the view). */
     get follow() { return st.follow; },
     get cursor() { return st.cursor; },
     /** The sentence of the current paragraph being read, or the last one read there; -1 while none has been (the
@@ -507,7 +507,7 @@ export function createReading(root, { getEngine, ensureEngine, autoScroll = () =
     refreshReturn: updateReturn,
     /** The meta after a speed change or the end: pass the engine snapshot in hand (else it is read once). */
     refreshMeta: (state) => updateMeta(state),
-    /** Whether the listener scrolled since the last jump (for tests). */
+    /** Whether the listener scrolled since the last jump. */
     get browsed() { return st.browsed; },
     /** The reading view is (or is no longer) the one on screen: binds the scroll listeners only while it is. */
     setVisible(visible) {

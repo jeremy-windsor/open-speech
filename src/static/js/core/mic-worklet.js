@@ -9,7 +9,7 @@ export const FRAME_SIZE = 2048;
 export const PROCESSOR_NAME = 'open-speech-mic';
 
 /**
- * Collect 128-sample render quanta into fixed-size frames (pure, for tests).
+ * Collect 128-sample render quanta into fixed-size frames (pure).
  * @param {number} size
  * @param {(frame: Float32Array, rms: number) => void} onFrame
  * @returns {(input: Float32Array) => void} push

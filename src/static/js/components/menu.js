@@ -345,8 +345,8 @@ export function closeAllMenus() {
   for (const menu of [...openMenus]) menu.close({ restoreFocus: false });
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   for (const menu of [...openMenus]) menu.destroy();
   openMenus.clear();
 }

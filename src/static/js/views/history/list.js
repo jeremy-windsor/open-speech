@@ -275,7 +275,7 @@ function entryMenuMarkup(entry, ask = false) {
 }
 
 /**
- * The list markup for the loaded entries (exported for tests).
+ * The list markup for the loaded entries.
  * @param {object[]} items
  * @param {{named?: Map<string, string>|null, now?: number, ask?: boolean}} [options] ask: each row's menu has
  *   Ask AI (the assistant is on)

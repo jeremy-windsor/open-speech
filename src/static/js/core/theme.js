@@ -150,8 +150,8 @@ export function reducedMotion() {
   }
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   if (darkQuery && onSchemeChange) {
     try {
       if (typeof darkQuery.removeEventListener === 'function') darkQuery.removeEventListener('change', onSchemeChange);

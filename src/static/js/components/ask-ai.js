@@ -1192,8 +1192,8 @@ export async function openSample(state, { trigger, sources, source } = {}) {
   return true;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   if (sheet) {
     const dialog = sheet.el.dialog;
     try { closeSheet(dialog, 'reset'); } catch { /* gone */ }

@@ -1,5 +1,5 @@
 /**
- * Speak: request building. Pure: no DOM, no network, so tests import it directly.
+ * Speak: request building. Pure: no DOM, no network.
  *
  *   buildSpeechRequest(s) -> {url, body, headers, stream}
  *

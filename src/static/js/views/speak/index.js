@@ -51,7 +51,7 @@ import * as presets from './presets.js';
 import { createTakes, receive, rtfText, peaks as wavePeaks, sampleProblem, sampleWav, MAX_SAMPLE_S, SAMPLE_TOO_LONG } from './takes.js';
 import { buildSpeechRequest, playbackPlan, downloadHint, takeFilename, mseSupported } from './request.js';
 import { toCurl, toPython, toJs } from './code.js';
-import { savedSetup, claim as claimSpeakVoice, voiceKind, __resetForTests as resetSpeakVoice } from './speak-voice.js';
+import { savedSetup, claim as claimSpeakVoice, voiceKind, __resetState as resetSpeakVoice } from './speak-voice.js';
 
 /** The sample rate of the take the `take` screenshot state makes locally. */
 const SHOT_RATE = 8000;
@@ -76,9 +76,9 @@ export function editingTitle(editing) {
   return `Editing preset “${editing.name}”`;
 }
 
-/* ───────────────────────────── pure helpers (tested) ───────────────────────────── */
+/* ───────────────────────────── pure helpers ───────────────────────────── */
 
-/** The stored setup's validation lives with the voice Speak publishes (speak-voice.js); tests import it here. */
+/** The stored setup's validation lives with the voice Speak publishes (speak-voice.js); re-exported here. */
 export { savedSetup };
 
 /**
@@ -152,10 +152,10 @@ export function liveEnabled() {
 
 let takeSeq = 0;
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   takeSeq = 0;
-  presets.__resetForTests();
+  presets.__resetState();
   resetSpeakVoice();
 }
 
@@ -1753,7 +1753,7 @@ function init(root) {
       persist.flush();
       editor.flushDraft();
     },
-    /** Test hooks. */
+    /** Internal state, for inspection. */
     __ctx: ctx,
     __parts: { editor, inspector, row, takes },
     destroy() {

@@ -44,8 +44,8 @@ export function markPicked() {
   session.picked = true;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   session = { defaultTried: false, picked: false };
 }
 
@@ -624,7 +624,7 @@ export function appliedMessage(name) {
   return `Preset ${name} applied`;
 }
 
-/** Announce politely (kept here so the view and tests share the copy). */
+/** Announce politely (kept here so the copy lives in one place). */
 export function announceApplied(name) {
   announce(appliedMessage(name));
 }

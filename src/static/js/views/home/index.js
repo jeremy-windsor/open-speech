@@ -80,7 +80,7 @@ export function recentModel(items, now = Date.now()) {
 }
 
 /**
- * Build the controller for the Home section (exported for tests).
+ * Build the controller for the Home section.
  * @param {HTMLElement} root the view section, with the partial rendered into it
  * @param {{now?: () => Date}} [options]
  */
@@ -195,7 +195,7 @@ export function createHomeView(root, { now = () => new Date() } = {}) {
     destroy() {
       for (const off of offs) off();
     },
-    /** Test hooks. */
+    /** Internal state, for inspection. */
     __internals: { st, load },
   };
 }

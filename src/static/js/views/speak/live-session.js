@@ -30,7 +30,7 @@
  * - Leaving the page closes the socket (GS-20): on beforeunload, and on a pagehide that discards the page (iOS
  *   Safari never fires beforeunload), which also releases the session. A page back from the back/forward
  *   cache whose socket the browser closed releases the session on pageshow.
- * Injected for tests: AudioContextCtor, openSocket, ensureReady, clock. No DOM or browser API at import time.
+ * Injectable: AudioContextCtor, openSocket, ensureReady, clock. No DOM or browser API at import time.
  * @module views/speak/live-session
  */
 import { app } from '../../core/store.js';

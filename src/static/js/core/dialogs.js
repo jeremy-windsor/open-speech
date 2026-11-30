@@ -368,8 +368,8 @@ export function prompt({
   return result;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   for (const entry of open.values()) entry.cleanup();
   open = new Map();
   stack = [];

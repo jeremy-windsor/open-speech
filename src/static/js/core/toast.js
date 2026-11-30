@@ -154,8 +154,8 @@ export function dismissAll() {
   for (const entry of live.slice()) entry.dismiss({ restoreFocus: false });
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   for (const entry of live) clearTimeout(entry.timer);
   live = [];
   counter = 0;

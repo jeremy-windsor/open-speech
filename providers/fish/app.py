@@ -82,7 +82,7 @@ COMPILE_ERROR_MARKERS = ("torch._dynamo", "torch._inductor", "triton", "inductor
 
 logger = common.logger
 
-# Tiers 1 and 2 of the model card; only English is tested.
+# Tiers 1 and 2 of the model card; Open Speech uses English.
 LANGUAGES = ["en", "zh", "ja", "ko", "es", "pt", "ar", "ru", "fr", "de"]
 LANGUAGE_CODES = {code: code for code in LANGUAGES}
 

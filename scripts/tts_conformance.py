@@ -318,7 +318,7 @@ def inspect_model(
         _check(checks, "live_reader", "skip", "WebSocket playback and cancellation need a separate run")
         _check(
             checks, "generation_limit", "skip",
-            (generation_policy + "; " if generation_policy else "") + "Forced-limit rejection requires a controlled fixture",
+            (generation_policy + "; " if generation_policy else "") + "Forced-limit rejection needs a worker set up to force it",
         )
     except (OSError, TimeoutError, ValueError, TypeError, UnicodeDecodeError) as exc:
         _check(checks, "transport", "fail", str(exc)[:160])
@@ -377,7 +377,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         _check(report["checks"], "unknown_model", "skip", "Use --probe-rejections")
     _check(report["checks"], "worker_down", "skip", "Requires a controlled worker outage")
     _check(report["checks"], "aborted_stream", "skip", "Requires fault injection")
-    _check(report["checks"], "manifest_version_rejection", "skip", "Requires an incompatible worker fixture")
+    _check(report["checks"], "manifest_version_rejection", "skip", "Needs a worker with an incompatible manifest")
     statuses = [check["status"] for check in report["checks"]]
     statuses += [check["status"] for model in report["models"] for check in model["checks"]]
     report["summary"] = {status: statuses.count(status) for status in ("pass", "fail", "skip")}

@@ -17,7 +17,7 @@ see [Wyoming](API.md#wyoming).
 The web app shows a sign-in screen. The public paths are `/health`, `/openapi.json`, `/web` and its files, signed
 Reader audio links, `POST /api/auth/login`, the second step (`POST /api/auth/second-step` and its passkey options),
 `POST /api/auth/logout` and `GET /api/auth/me`; anything else answers
-`401` with code `login_required` until you sign in. `OS_API_KEY` is no longer used: a server that still has it set
+`401` with code `login_required` until you sign in. `OS_API_KEY` has no effect: a server that has it set
 logs a warning at startup and accepts the key nowhere.
 
 - **The first admin.** On the first start with no account, the server creates `admin` with the

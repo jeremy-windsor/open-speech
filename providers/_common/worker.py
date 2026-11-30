@@ -5,7 +5,7 @@ This module holds what they share: request models, typed errors and their HTTP e
 reference-audio checks, the reference-conditioning cache, CUDA housekeeping, /health,
 model load/unload, float32le streaming, sentence rules, and language-tag lookup.
 
-Model libraries (torch, soundfile) are imported where they are used, so tests can stub them.
+Model libraries (torch, soundfile) are imported where they are used.
 """
 
 from __future__ import annotations

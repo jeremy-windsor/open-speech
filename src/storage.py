@@ -30,11 +30,11 @@ _conn: sqlite3.Connection | None = None
 # reset under it), and a read from one thread sees, or a commit from it ends, another
 # thread's half-written transaction. So every statement on it, and every transaction() block as
 # a whole, runs holding this lock. SELECTs outside transaction(), and snapshot() blocks, use the
-# read connection below instead (on a test's own connection, this one).
+# read connection below instead (on a connection installed in _conn, this one).
 _db_lock = threading.RLock()
 _transaction_depth = threading.local()
 _shared: StudioConnection | None = None
-# The connection get_db() opened and its file; a connection a test installs in _conn has none.
+# The connection get_db() opened and its file; a connection installed in _conn has none.
 _opened: tuple[sqlite3.Connection, Path] | None = None
 # A second connection for reads outside transaction(): in WAL mode a reader never waits for a writer, so a save
 # waiting out another connection's write lock (a Reader import, up to BUSY_TIMEOUT_S) holds up no read. One thread
@@ -166,7 +166,7 @@ def get_db() -> StudioConnection:
             _conn.execute("PRAGMA journal_mode=WAL")
             _conn.execute("PRAGMA foreign_keys=ON")
             _register_functions(_conn)
-        # A test may install its own connection in _conn.
+        # Another connection may be installed in _conn.
         if _shared is None or _shared.connection is not _conn:
             _shared = StudioConnection(_conn)
         return _shared
@@ -199,7 +199,7 @@ def transaction() -> Iterator[StudioConnection]:
 
 def _read_connection(writer: sqlite3.Connection) -> sqlite3.Connection | None:
     """The read connection beside ``writer``, opened on first use; None when ``writer`` isn't the file get_db()
-    opened (a test's own connection): reads then share it."""
+    opened (a connection installed in _conn): reads then share it."""
     global _reader, _reader_for
     with _lock:
         if writer is not _conn or _opened is None or _opened[0] is not writer:
@@ -219,7 +219,7 @@ def _read_connection(writer: sqlite3.Connection) -> sqlite3.Connection | None:
 @contextmanager
 def snapshot() -> Iterator[StudioConnection]:
     """Several reads that together see one state of studio.db: one read transaction on the read connection (or,
-    inside transaction() or on a test's own connection, the shared connection held). Nothing writes inside one:
+    inside transaction() or on a connection installed in _conn, the shared connection held). Nothing writes inside one:
     transaction() refuses to start in it, as its later reads would not see the write."""
     db = get_db()
     if getattr(_snapshot, "reader", None) is not None:

@@ -247,11 +247,11 @@ setting, the `.env` quoting rules and the Docker defaults are in [docs/CONFIGURA
 | [Named voices and reading presets](docs/VOICE-IDENTITIES.md) | Named voices, their versions per model, and presets |
 | [AI assistant](docs/AI-ASSISTANT.md) | Using your own AI from Talk, Ask AI and book jobs, and its reference |
 | [AI agents](docs/AI-AGENTS.md) | Open Speech as the speech layer of an agent that does its own thinking |
-| [Local listener](docs/LOCAL-LISTENER.md) | An always-on microphone listener smoke test |
+| [Local listener](docs/LOCAL-LISTENER.md) | An always-on microphone listener from the command line |
 | [TTS backends](docs/TTS-BACKENDS.md) | The backend contract, voice worker deployment, conformance checks |
 | [Security](docs/SECURITY.md) | Accounts, API tokens, host names, browser origins, reverse proxies, TLS |
 | [Troubleshooting](docs/TROUBLESHOOTING.md) | The server log and common problems |
-| [Development](docs/DEVELOPMENT.md) | Installing from source, tests, building images |
+| [Development](docs/DEVELOPMENT.md) | Installing from source, building images |
 | [Changelog](CHANGELOG.md) | What changed in each release |
 
 ## Development
@@ -259,8 +259,7 @@ setting, the `.env` quoting rules and the Docker defaults are in [docs/CONFIGURA
 Open Speech needs Python 3.12, [uv](https://docs.astral.sh/uv/) and `ffmpeg` on `PATH`:
 
 ```bash
-uv sync --frozen --extra cpu --extra all --extra dev
-uv run --frozen --extra cpu --extra all --extra dev python -m pytest -q -rs tests
+uv sync --frozen --extra cpu --extra all
 ```
 
 The CUDA install, running the server from source and building images are in

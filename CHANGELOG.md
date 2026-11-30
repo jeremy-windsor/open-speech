@@ -70,7 +70,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - `POST /api/conversations/{id}/turns/{turn_id}/move`: Studio's Move up and Move down are one request.
 - `TTS_MAX_QUEUED` (16) caps the speech requests waiting for one provider (`429 tts_queue_full`), and
   `OS_STREAM_IDLE_TIMEOUT_S` (120 s) closes a `/v1/audio/stream` socket that sends nothing (`4008`).
-- TypeScript SDK: `npm test` and `npm run typecheck`.
+- TypeScript SDK: `npm run typecheck`.
 
 ### Changed
 - Names, `OS_VOICE_LIBRARY_MAX_COUNT`, `OS_HISTORY_MAX_ENTRIES` and `OS_BATCH_MAX_PENDING` count per account;
@@ -507,8 +507,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - **API:** `GET /api/history?search=`, `max_input_length` in `GET /api/tts/capabilities`, `encoding=linear16` on
   `/v1/audio/stream`, more transcription `language` forms (`auto`, `en-US`), `HEAD` on Reader media, `OS_LOG_LEVEL`.
 - **Docs:** what Open Speech is for, a Troubleshooting section, [AI agents](docs/AI-AGENTS.md),
-  [AI assistant](docs/AI-ASSISTANT.md) and [Cloning models](docs/CLONING-MODELS.md) guides, and
-  `scripts/smoke_openai_api.py`. A GitHub Actions workflow runs the test suite.
+  [AI assistant](docs/AI-ASSISTANT.md) and [Cloning models](docs/CLONING-MODELS.md) guides.
 
 ### Changed
 - Streamed `/v1/audio/speech` sends audio as the backend produces it, and `/v1/realtime` reply audio streams as each
@@ -595,8 +594,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - Docker dependency layers are ordered ahead of application source so ordinary code rebuilds reuse the
   expensive CUDA, Torch, and provider layers.
 - Live Reader controls now remain next to the text input at normal laptop resolutions.
-- Maintained documentation now describes current behavior only; obsolete phase plans, machine-specific
-  test plans, and point-in-time reviews were removed from the working tree.
 
 ### Fixed
 - Live Reader flow control now counts Unicode code points consistently between JavaScript and Python, so
@@ -653,7 +650,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - Corrected README Qwen3 model IDs to match `src/model_registry.py` (`qwen3-tts/...`).
 - Added missing `STT_MODEL_DIR` documentation entry to `.env.example`.
 - Harmonized `docker-compose.yml`, `docker-compose.cpu.yml`, and `docker-compose.gpu.yml` env coverage, ports, and volume mounts using non-root container paths.
-- Expanded runtime tests for `src/streaming.py` session lifecycle, VAD flow, mid-stream disconnects, and error propagation.
 
 ### Changed
 - Version bumped to 0.5.1.
@@ -669,7 +665,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
   - Python client SDK (`OpenSpeechClient`) with sync/async helpers
   - Pronunciation dictionary + SSML subset support (`input_type=ssml`)
 - New optional extras: `diarize`, `noise`, `client`
-- Extensive test coverage for Phase 6 modules and APIs
 
 ### Changed
 - Version bumped to 0.5.0
@@ -684,7 +679,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 - **Voice Presets** — `GET /api/voice-presets` endpoint, presets dropdown in web UI Speak tab
 - **Voice presets config** — load from YAML via `TTS_VOICES_CONFIG` env var
 - Model registry: 3 new models (qwen3-tts-0.6b, qwen3-tts-1.7b, fish-speech-1.5)
-- 23 new tests (332 total)
 
 ### Fixed
 - Health endpoint now reports correct version (was hardcoded 0.1.0)
@@ -720,7 +714,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
   - 6 curated English voices (US + GB)
   - ONNX inference, lightweight (~35MB per model)
   - Auto-download from HuggingFace
-- 36 new tests (309 total)
 
 ## [0.2.0] - 2026-02-16
 
@@ -763,4 +756,3 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
   - 3-tab web UI (Transcribe, Speak, Models)
 - **Security** — API key auth, rate limiting, CORS, upload limits
 - Docker images: CPU and GPU
-- 230 tests

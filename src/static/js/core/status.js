@@ -346,8 +346,8 @@ export function chipModel(state) {
   return make('connecting', 'idle', 'Connecting…', 'connecting', '');
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   stop();
   failures = 0;
   inflight = null;

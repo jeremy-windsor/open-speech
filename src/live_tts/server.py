@@ -70,7 +70,7 @@ class LiveTTSAdmission:
             return bool(self._states)
 
     def reset(self) -> None:
-        """Clear admission state after isolated tests."""
+        """Clear admission state."""
         with self._lock:
             self._states.clear()
 
@@ -1268,6 +1268,6 @@ async def live_tts_endpoint(
                 worker.add_done_callback(lambda _future: _admission.release(token))
 
 
-def reset_live_tts_state_for_tests() -> None:
-    """Reset process-local admission state between isolated app tests."""
+def reset_live_tts_state() -> None:
+    """Reset process-local admission state."""
     _admission.reset()

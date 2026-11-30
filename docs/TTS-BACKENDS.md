@@ -60,7 +60,7 @@ seconds and its exact transcript, and with a recording takes `instructions` as h
 `(laugh)` or `[笑]` are part of the text; the worker raises the guidance for text that has one, as the port needs
 it to voice them. It refuses a speed other than 1.0, a recording together with a description, and a request with
 neither (`voice_required`) with `400`. Provider and model repository revisions are
-pinned in the worker source; an upstream branch move cannot silently change a tested image.
+pinned in the worker source; an upstream branch move cannot silently change a built image.
 
 `native progressive output` describes the backend capability reported as `streaming`. It does not
 indicate whether Live Reader can use a model. Models whose manifests advertise `live_reader` accept
@@ -324,8 +324,8 @@ Portuguese). An omitted hint means `Auto`. The worker rejects a language Qwen do
 HTTP 400 `language_unsupported` before any generation; through Open Speech, the core's check (see above)
 refuses the same hints first.
 
-For isolated performance measurement, stop providers that are not under test. This is a benchmark
-procedure only; it is not required for normal voice-cloning use because an idle provider has no model
+To measure one provider's speed on its own, stop the other providers first. This is only for
+measuring; it is not required for normal voice-cloning use because an idle provider has no model
 weights resident on the GPU.
 
 An idle provider can still hold host RAM. After unloading, the Chatterbox worker keeps its CUDA
@@ -431,7 +431,7 @@ The command prints JSON and exits nonzero when a check fails. Rejection probes u
 inputs; omit `--probe-rejections` if a provider must not receive deliberate invalid requests.
 `--synthesize` requests short uncached WAV output. Unloaded external models and checks that require a
 controlled fixture remain explicit skips. Live Reader, cancellation, worker outages, incompatible
-manifests, and forced generation limits require separate gates.
+manifests, and forced generation limits are outside these checks.
 
 Run the same contract against each provider after loading the selected model and saving a recording
 named `narrator` (Voices in the web UI, or `POST /api/voices/library`):
@@ -465,5 +465,4 @@ docker compose -f docker-compose.yml -f docker-compose.gpu.yml \
    status reads and, where they apply, the optional `download_model()` and `validate_language()` hooks.
 2. Add its dependency to `pyproject.toml` and the Docker provider installation map.
 3. Register its model identifiers in `src/model_registry.py`.
-4. Add backend, routing, capability, sample-rate, and API tests.
-5. Update this file and the model tables in `README.md` and `docs/MODELS.md` with verified behavior only.
+4. Describe it in this file and in the model tables of `README.md` and `docs/MODELS.md`.

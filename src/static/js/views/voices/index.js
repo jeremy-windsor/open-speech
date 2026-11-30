@@ -51,7 +51,7 @@ export default {
 };
 
 /**
- * Build the controller for the Voices section (exported for tests).
+ * Build the controller for the Voices section.
  * @param {HTMLElement} root the view section, with the partial rendered into it
  */
 export function createVoicesView(root) {
@@ -414,7 +414,7 @@ export function createVoicesView(root) {
       sharedRecordings.hide();
       announceSearch.cancel();
     },
-    /** Test hooks. */
+    /** Internal state, for inspection. */
     __internals: { lists, list, recordings, wizard, designWizard, dirty, get sub() { return sub; } },
   };
 }

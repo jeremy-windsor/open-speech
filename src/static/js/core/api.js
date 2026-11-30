@@ -13,7 +13,7 @@ import { refreshHealth } from './status.js';
  * - `status`: HTTP status, 0 for network, abort and timeout
  * - `code`: the server's code, or 'network' | 'aborted' | 'timeout' | 'unauthorized' | 'auth_locked'
  * - `kind`: 'network' | 'http' | 'auth' | 'locked' | 'aborted' | 'timeout'
- * - `detail`: raw server text or JSON (kept as it came, for logs and tests), cut at DETAIL_MAX for display
+ * - `detail`: raw server text or JSON (kept as it came, for logs), cut at DETAIL_MAX for display
  * - `detailText`: the same, readable: the JSON envelope becomes its message and code
  *   ("CUDA out of memory (tts_error)"), never the envelope itself; other text as it came. When not given it
  *   is derived from `detail` with readableDetail().
@@ -542,8 +542,8 @@ export function closeAction(code, reason = '') {
   return 'retry';
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   liveObjectUrls = new Set();
   pagehideBound = false;
 }

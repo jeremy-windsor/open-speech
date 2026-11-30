@@ -375,7 +375,7 @@ export function currentView() {
 }
 
 /**
- * Configure the host. registry maps view ids to module loaders (tests pass their own).
+ * Configure the host. registry maps view ids to module loaders.
  * @param {{registry?: Record<string, () => Promise<object>>}} [options]
  */
 export function initViewHost({ registry: custom } = {}) {
@@ -388,8 +388,8 @@ export function initViewHost({ registry: custom } = {}) {
   });
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   registry = VIEW_MODULES;
   partials = new Map();
   modules = new Map();

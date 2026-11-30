@@ -908,8 +908,8 @@ export async function restoreDefault() {
   return id;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   inflightRefresh = null;
   lastOk = new Map();
   fastPathOff = new Set();

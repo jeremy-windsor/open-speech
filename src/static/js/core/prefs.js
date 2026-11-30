@@ -319,8 +319,8 @@ export function forgetPersonal() {
   return set({ talk: TALK_DEFAULTS, askAi: ASK_AI_DEFAULTS, sttPrompt: PREF_DEFAULTS.sttPrompt, lastRoute: '' });
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   if (watching) {
     try { watching.removeEventListener('storage', onStorage); } catch { /* an old test window */ }
   }

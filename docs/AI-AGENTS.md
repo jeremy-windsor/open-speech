@@ -99,7 +99,7 @@ ws.onmessage = (e) => console.log(JSON.parse(e.data));
 ws.onopen = () => ws.send(audioChunkArrayBuffer);
 ```
 
-From a terminal, with a microphone (`uv sync --frozen --extra cpu --extra all --extra dev --extra examples`, and
+From a terminal, with a microphone (`uv sync --frozen --extra cpu --extra all --extra examples`, and
 PortAudio; see [LOCAL-LISTENER.md](LOCAL-LISTENER.md)). For a CUDA install, sync with `--extra cuda
 --no-install-package onnxruntime` in place of `--extra cpu` and run with `uv run --no-sync`, as
 [Install from source](DEVELOPMENT.md#install-from-source) explains:

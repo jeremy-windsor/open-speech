@@ -164,7 +164,7 @@ function listRowMarkup(conv, openId) {
 }
 
 /**
- * The list pane for a state (exported for tests). The empty state carries New conversation (primary) where the
+ * The list pane for a state. The empty state carries New conversation (primary) where the
  * list shows alone (phones, tablets); from 960 px it sits beside the draft editor, which is already a new
  * conversation, so studio.css hides that button (the pane keeps its own secondary one, as with conversations) and
  * shows the line that says how the draft starts one.

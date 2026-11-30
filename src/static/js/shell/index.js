@@ -100,7 +100,7 @@ async function onRoute(route, prev, nav) {
 
 /**
  * Wire the shell (boot step 2). Safe to call once per page.
- * @param {{registry?: Record<string, () => Promise<object>>}} [options] registry: view module loaders (tests)
+ * @param {{registry?: Record<string, () => Promise<object>>}} [options] registry: view module loaders
  */
 export function init({ registry } = {}) {
   destroy();
@@ -134,7 +134,7 @@ function idle(fn) {
 
 /**
  * The boot sequence. main.js calls it once.
- * @param {{registry?: object, startRouter?: (onRoute: Function) => Promise<object>}} [options] for tests
+ * @param {{registry?: object, startRouter?: (onRoute: Function) => Promise<object>}} [options] replacements for the registry and router
  * @returns {Promise<boolean>} false when boot failed (the boot error banner shows)
  */
 export async function boot({ registry, startRouter = router.start } = {}) {
@@ -179,7 +179,7 @@ export function destroy() {
   st = null;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   destroy();
 }

@@ -79,8 +79,7 @@ throws at once when the server refuses the ticket with a 4xx status (a wrong, re
 within its reconnect attempts. Without `apiKey`, the helpers connect directly, and a page on the server's own
 origin is signed in by its session cookie.
 
-By default only the server's own pages can call it from a browser; earlier versions allowed any
-origin. A page served from another origin must be listed on the server in `OS_CORS_ORIGINS`
+By default only the server's own pages can call it from a browser. A page served from another origin must be listed on the server in `OS_CORS_ORIGINS`
 (HTTP calls, the ticket request included) and in `OS_WS_ALLOWED_ORIGINS` (WebSockets). Otherwise
 the server sends that page no CORS headers and refuses its writes with 403, so `transcribe()`,
 `speak()`, and the ticket request fail in the browser as network errors, and a WebSocket from that

@@ -40,7 +40,7 @@ CURVES = (ec.SECP256R1, ec.SECP384R1, ec.SECP521R1)
 NOT_YET_VALID_SLACK = timedelta(minutes=5)
 
 _lock = threading.Lock()
-# The TLS context the running server listens with (src.main.main sets it; None in tests and tools), what makes a
+# The TLS context the running server listens with (src.main.main sets it; None in tools), what makes a
 # context as the server's own was made, and the context of the pair in use now when that isn't the first one.
 _context: ssl.SSLContext | None = None
 _make: Callable[[str, str], ssl.SSLContext] | None = None

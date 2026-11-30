@@ -109,7 +109,7 @@ export function clonePresetPayload(presetName, recordingName, model) {
 }
 
 /**
- * What a card's Preview and Test clone buttons say, from what plays now (exported for tests).
+ * What a card's Preview and Test clone buttons say, from what plays now.
  * playback.preview / playback.test: {name, playing} of the recording whose preview or clone test is the
  * current audio session ('' when none). A session that is paused (autoplay refused, or paused from the lock
  * screen) offers Play; a playing one offers Stop. The accessible name always starts with the visible label.
@@ -136,7 +136,7 @@ export function playbackButtons(name, { testing = '', playback = {} } = {}) {
 }
 
 /**
- * The state of a card's buttons and its hint (exported for tests): label, accessible name, icon, busy,
+ * The state of a card's buttons and its hint: label, accessible name, icon, busy,
  * disabled and description of Preview and Test clone, whether Use in Speak can run, and the reason Test
  * clone can't (shown on the card when a clone model is chosen).
  * @param {{name: string, transcript?: string}} rec
@@ -224,7 +224,7 @@ function cardMarkup(rec, options) {
 }
 
 /**
- * The markup of the recordings list for a state (exported for tests).
+ * The markup of the recordings list for a state.
  * @param {{status: string, items: object[], error: *}} list
  * @param {{query?: string, cloneList?: object[], testing?: string, chosen?: string, pending?: string,
  *   recording?: boolean,
@@ -848,7 +848,7 @@ export function createRecordings(panel, sheet, ctx) {
       selectSig = '';
       render();
     },
-    /** Screenshot hook and tests: open the transcript sheet for a recording (the first by default). */
+    /** Screenshot hook: open the transcript sheet for a recording (the first by default). */
     openTranscript(name) {
       const rec = name ? find(name) : (list().items || [])[0];
       if (!rec) return false;

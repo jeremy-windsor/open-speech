@@ -230,8 +230,8 @@ export function current() {
   return cur;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   if (listening && typeof window !== 'undefined' && window.removeEventListener) {
     try { window.removeEventListener('hashchange', listening); } catch { /* old env */ }
   }

@@ -2,7 +2,7 @@
  * The Reader's pure logic: library search, filter and sort, the Continue-listening document,
  * row and hero meta, the progress payloads that keep the document's voice and speed (REV-03), paging of long
  * documents, code-point-correct sentence slices, the reading percent, the follow-scroll plan and the Add
- * checks. No DOM and no browser APIs: tests import it directly.
+ * checks. No DOM and no browser APIs.
  * @module views/reader/text-logic
  */
 import { percent, lengthLabel, plural, toMs, codePointLength, bytes } from '../../core/format.js';

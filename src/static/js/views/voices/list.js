@@ -79,7 +79,7 @@ export function arrange(namedList, presetsList, query = '') {
 }
 
 /**
- * The markup of the one list for a state (exported for tests).
+ * The markup of the one list for a state.
  * @param {{status: string, items: object[], error: *, at: number}} namedList
  * @param {{status: string, items: object[], defaultId: string|null, error: *, at: number}} presetsList
  * @param {{query?: string, models?: object, admin?: boolean}} [options] admin: the account is an admin, who may

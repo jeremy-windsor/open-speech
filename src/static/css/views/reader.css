@@ -330,7 +330,7 @@
      strip inside dark chrome. Under Paper, Sepia, Night and Dusk the Reader is themed the way Books themes its bars
      instead: the page (at every width) and the Reader's chrome (top bar, aside, text panel, Back to playing and the
      transport) take the paper's colours. Each app token those controls read is derived from the paper's five, so no
-     colour is new; the contrast of every pair is recomputed in tests/test_ui_reader.py. Match app keeps the app
+     colour is new. Match app keeps the app
      tokens, and the sheets, banners, toasts and the rail stay app chrome. */
   .rd-reading:not([data-rd-paper="auto"])::before {
     content: "";

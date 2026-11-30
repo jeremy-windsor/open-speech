@@ -101,7 +101,7 @@ def _clients(*, build: bool = True) -> _Clients:
 
 
 def __getattr__(name: str):
-    # The current account's clients by their old module names (tests read them).
+    # The current account's clients under these module names.
     if name == "_client":
         return _clients().client
     if name == "_client_id":
@@ -200,8 +200,7 @@ def on_close(callback: Callable[[], Awaitable[None]]) -> Callable[[], Awaitable[
 
 
 def build_client(conn: connection.Connection) -> AssistantClient:
-    """A new client for a connection with a URL. ``rebuild_client`` and the connection check build theirs here
-    (tests replace it to give them an ``httpx.MockTransport``)."""
+    """A new client for a connection with a URL. ``rebuild_client`` and the connection check build theirs here."""
     return AssistantClient.from_connection(conn)
 
 

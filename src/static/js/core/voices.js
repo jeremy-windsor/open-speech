@@ -448,8 +448,8 @@ export async function preview(model, voice, { text, signal } = {}) {
   }
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   speakerCache = new Map();
   previewCache = new Map();
   previewInflight = new Map();

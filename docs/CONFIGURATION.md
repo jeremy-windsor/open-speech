@@ -13,7 +13,7 @@ connection and presets, voices and reading presets, is kept in the data folder, 
 - [Compose and voice worker settings](#compose-and-voice-worker-settings)
 - [Settings](#settings): [server (`OS_*`)](#server-settings), [speech-to-text (`STT_*`)](#speech-to-text-settings),
   [text-to-speech (`TTS_*`)](#text-to-speech-settings), [Reader (`READER_*`)](#reader-settings),
-  [legacy names](#legacy-names)
+  [alternative names](#alternative-names)
 
 ## How settings are read
 
@@ -61,8 +61,8 @@ does not set them, so the source default applies. A setting that the Compose fil
 name, such as `OS_PIN_DEFAULT_MODELS`, `OS_WYOMING_MAX_CONNECTIONS`, `OS_BATCH_*`, `OS_HISTORY_*`, or
 `TTS_PRELOAD_DEFAULT`, reaches the container only from `.env`, not from the shell that runs `docker compose`.
 
-Legacy names in `.env`, such as `STT_API_KEY`, `STT_CORS_ORIGINS`, `STT_DEFAULT_MODEL`, or `TTS_DEFAULT_VOICE`,
-work under the Compose files and log a deprecation warning. The Compose files ignore `OS_HOST`, `OS_PORT`,
+Alternative names in `.env`, such as `STT_CORS_ORIGINS`, `STT_DEFAULT_MODEL`, or `TTS_DEFAULT_VOICE`,
+work under the Compose files and log a warning ([Alternative names](#alternative-names)). The Compose files ignore `OS_HOST`, `OS_PORT`,
 `OS_WYOMING_PORT`, `STT_HOST` and `STT_PORT` in `.env`: the container listens on `0.0.0.0:8100` and Wyoming on
 `10400`, matching `ports:`. To publish other host ports, change the host side of `ports:`, for example
 `"9000:8100"`. `OS_WYOMING_HOST` in `.env` is the host address Wyoming's port is published on (default
@@ -171,8 +171,8 @@ these unless you pass `-e` overrides (the Compose files set most of them again):
 
 The image also sets `TTS_MODEL=kokoro` and `TTS_VOICE=af_heart`, the source defaults. Because the image sets
 `STT_MODEL`, `TTS_MODEL`, `TTS_VOICE`, and `OS_MAX_LOADED_MODELS` itself, a plain `docker run --env-file .env`
-ignores their legacy names (`STT_DEFAULT_MODEL`, `TTS_DEFAULT_MODEL`, `TTS_DEFAULT_VOICE`, `STT_MAX_LOADED_MODELS`);
-use the new names there.
+ignores their alternative names (`STT_DEFAULT_MODEL`, `TTS_DEFAULT_MODEL`, `TTS_DEFAULT_VOICE`, `STT_MAX_LOADED_MODELS`);
+use the names in this guide there.
 
 The container entrypoint always sets `HF_HOME=/home/openspeech/.cache/huggingface`, so a value you pass for it is
 replaced; an unset or empty `STT_MODEL_DIR` becomes `/home/openspeech/.cache/huggingface/hub`. Wyoming
@@ -401,14 +401,13 @@ The server's own settings, with their source defaults.
 | `READER_PART_MAX_CHARS` | `450` | Characters grouped into one audio part |
 | `READER_MEDIA_URL_TTL_S` | `21600` | Lifetime of signed Reader audio links |
 
-### Legacy names
+### Alternative names
 
-Older names work and log a deprecation warning at startup; each applies when its new name is unset or empty:
+These names also work and log a warning at startup; each applies when the name in this guide is unset or empty:
 `STT_PORT`, `STT_HOST`, `STT_CORS_ORIGINS`, `STT_TRUST_PROXY`, `STT_MAX_UPLOAD_MB`, `STT_RATE_LIMIT`,
 `STT_RATE_LIMIT_BURST`, `STT_SSL_ENABLED`, `STT_SSL_CERTFILE`, `STT_SSL_KEYFILE`, `STT_MODEL_TTL`,
-`STT_MAX_LOADED_MODELS`, `STT_STREAM_CHUNK_MS`, `STT_STREAM_ENDPOINTING_MS`, and `STT_STREAM_MAX_CONNECTIONS` (now
-`OS_*`), plus `STT_DEFAULT_MODEL`, `TTS_DEFAULT_MODEL`, `TTS_DEFAULT_VOICE`, and `TTS_DEFAULT_SPEED` (now
-`STT_MODEL`, `TTS_MODEL`, `TTS_VOICE`, and `TTS_SPEED`). `OS_HISTORY_RETAIN_AUDIO` and `OS_HISTORY_MAX_MB` have no
-effect, because history stores no audio; setting either logs a startup warning. `OS_API_KEY`, `STT_API_KEY`,
-`OS_AUTH_MODE` and `OS_AUTH_REQUIRED` are no longer used, as signing in is always required: setting one logs a
-startup warning.
+`STT_MAX_LOADED_MODELS`, `STT_STREAM_CHUNK_MS`, `STT_STREAM_ENDPOINTING_MS`, and `STT_STREAM_MAX_CONNECTIONS` (for
+`OS_*`), plus `STT_DEFAULT_MODEL`, `TTS_DEFAULT_MODEL`, `TTS_DEFAULT_VOICE`, and `TTS_DEFAULT_SPEED` (for
+`STT_MODEL`, `TTS_MODEL`, `TTS_VOICE`, and `TTS_SPEED`). `OS_HISTORY_RETAIN_AUDIO`, `OS_HISTORY_MAX_MB`,
+`OS_API_KEY`, `STT_API_KEY`, `OS_AUTH_MODE` and `OS_AUTH_REQUIRED` have no effect (history stores no audio, and
+signing in is always required); setting one logs a startup warning.

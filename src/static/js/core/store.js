@@ -170,8 +170,8 @@ export function dropIntentsExcept(view) {
   for (const key of [...intents.keys()]) if (key !== view) intents.delete(key);
 }
 
-/** Test hook: back to the initial state, no listeners, no intents. */
-export function __resetForTests() {
+/** Internal: back to the initial state, no listeners, no intents. */
+export function __resetState() {
   app.__reset();
   listeners = new Map();
   intents = new Map();

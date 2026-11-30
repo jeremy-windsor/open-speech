@@ -1,11 +1,11 @@
-# Local Always-On Listener Smoke Test
+# Always-On Listener
 
-This is a focused local-machine path for validating streaming STT, Silero VAD,
-and a headless microphone client.
+A headless microphone client on your own machine that streams to Open Speech: streaming STT with
+Silero VAD, printing what it hears.
 
-- [Install](#install), [Start the harness](#start-the-harness), [Prewarm the STT model](#prewarm-the-stt-model),
+- [Install](#install), [Start the server](#start-the-server), [Prewarm the STT model](#prewarm-the-stt-model),
   [Run the headless listener](#run-the-headless-listener)
-- [Browser microphone caveat](#browser-microphone-caveat), [Expected behavior](#expected-behavior)
+- [Browser microphone caveat](#browser-microphone-caveat), [What you should see](#what-you-should-see)
 
 ## Install
 
@@ -16,14 +16,14 @@ Open Speech supports Python 3.12 only. With [uv](https://docs.astral.sh/uv/) ins
 Kokoro, Piper and Pocket-TTS):
 
 ```bash
-uv sync --frozen --extra cpu --extra all --extra dev --extra examples
+uv sync --frozen --extra cpu --extra all --extra examples
 ```
 
 If `sounddevice` cannot load, install PortAudio for your OS as well. Examples:
 `apt install libportaudio2`, `brew install portaudio`, or the equivalent package
 from your platform package manager.
 
-## Start the harness
+## Start the server
 
 The easiest local path is plain HTTP/WebSocket. The default data and cert paths
 (`/home/openspeech/...`, `/var/lib/open-speech/...`) are meant for Docker, so create
@@ -68,8 +68,8 @@ uv run --frozen python examples/listen.py --url "ws://localhost:8100/v1/audio/st
 ```
 
 With TLS on, keep the default `wss://` URL and either trust the generated self-signed
-cert in your OS/browser trust store or pass `--insecure` for explicit headless local
-testing. TLS verification is not disabled by default:
+cert in your OS/browser trust store or pass `--insecure` on your own machine.
+TLS verification is not disabled by default:
 
 ```bash
 uv run --frozen python examples/listen.py --insecure
@@ -97,19 +97,19 @@ To listen from another machine, address the server by IP address, by a dotless L
 
 Browser microphone APIs require a secure context. `localhost` is usually allowed
 over HTTP, but remote hosts need HTTPS. With Open Speech self-signed HTTPS, open
-`https://localhost:8100/web` first and accept the certificate before testing the
+`https://localhost:8100/web` first and accept the certificate before using the
 web UI microphone.
 
-## Expected behavior
+## What you should see
 
-Pass:
+Working:
 
 - The listener prints `[session] begin <session id>`.
 - Speaking into the mic emits `[vad] speech_start`, transcript lines
   (`[transcript:interim]` or `[transcript:final]`), then `[vad] speech_end`.
 - Silence should not continuously produce transcripts.
 
-Fail:
+Not working:
 
 - Speech only produces `[session] begin` and `[session] end`.
 - VAD never reports `speech_start` while speaking.
@@ -128,5 +128,5 @@ Fail:
   `OS_WS_ALLOWED_ORIGINS` (`listen.py` itself sends no Origin).
   `server rejected WebSocket connection: HTTP 429` means the address is locked out for a minute
   after too many wrong keys, or went over `OS_RATE_LIMIT`.
-- The harness logs model download/load errors, or the client cannot open a local
+- The server logs model download/load errors, or the client cannot open a local
   input device.

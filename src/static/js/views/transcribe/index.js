@@ -58,7 +58,7 @@ export function canTranslate(modelId) {
 /**
  * Build the controller for a mounted partial.
  * @param {HTMLElement} root the view's section, with partials/transcribe.html inside
- * @param {{recorder?: object, uploader?: object}} [deps] test seams; the real modules by default
+ * @param {{recorder?: object, uploader?: object}} [deps] replacements; the real modules by default
  * @returns {{show: Function, hide: Function, destroy: Function, state: () => object}}
  */
 export function createTranscribeView(root, deps = {}) {
@@ -1001,7 +1001,7 @@ export function createTranscribeView(root, deps = {}) {
       el.drop.removeEventListener('dragleave', onDragLeave);
       el.drop.removeEventListener('drop', onDrop);
     },
-    /** Test hook: the view's state. */
+    /** Internal: the view's state. */
     state: () => s,
   };
 }

@@ -2,8 +2,8 @@
  * Open Speech design tokens. The only file that holds colour values.
  *
  * Light is the default (:root). Dark is two identical blocks: the OS preference when no theme is forced,
- * and the forced theme (html[data-theme="dark"]). A test asserts the two blocks are equal and recomputes
- * every contrast pair from this file, including the translucent placement pairs.
+ * and the forced theme (html[data-theme="dark"]). Keep the two blocks equal, and keep every contrast
+ * pair readable, the translucent placement pairs included.
  *
  * Placement rules (MUST):
  * - meta text on any tinted background (accent-soft rows and chips, banners, highlights) uses --text-2;
@@ -211,7 +211,7 @@
     :root { --rail-w: 232px; }
   }
 
-  /* Dark, from the OS when no theme is forced. Keep identical to the forced block below (a test checks). */
+  /* Dark, from the OS when no theme is forced. Keep identical to the forced block below. */
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
       color-scheme: dark;

@@ -649,7 +649,7 @@ def status_view(store: AuthStore, user_id: int, rp: RelyingParty) -> dict[str, A
     }
 
 
-def reset_for_tests() -> None:
+def reset_state() -> None:
     pending.clear()
     challenges.clear()
     code_delay.clear()

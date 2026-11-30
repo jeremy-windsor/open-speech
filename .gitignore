@@ -3,21 +3,14 @@ __pycache__/
 .env
 *.pem
 *.key
-.coverage
-.coverage.*
-htmlcov/
 dist/
 build/
 *.egg-info/
-.pytest_cache/
 .venv/
 venv/
-.ruff_cache/
 *.wav
 *.ogg
 *.mp3
-PROJECT-PLAN.md
-STREAMING-PLAN.md
 
 data/*
 !data/voices/

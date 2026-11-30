@@ -71,8 +71,8 @@ export function getEngine() {
   return instance;
 }
 
-/** Test hook: stop everything, drop listeners and the elements' handlers, forget the singleton. */
-export function __resetForTests() {
+/** Internal: stop everything, drop listeners and the elements' handlers, forget the singleton. */
+export function __resetState() {
   if (instance) instance.__destroy();
   instance = null;
 }

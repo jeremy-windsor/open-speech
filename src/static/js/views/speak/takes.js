@@ -569,7 +569,7 @@ export function createTakes({ list, empty }, hooks = {}) {
       list.removeEventListener('click', onClick);
       for (const take of takes.slice()) removeTake(take.n);
     },
-    /** Test hook: the markup a take renders (for the accessible-name checks). */
+    /** Internal: the markup a take renders (for the accessible-name checks). */
     __markup: takeMarkup,
   };
 }

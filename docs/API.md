@@ -562,7 +562,7 @@ the address is `wss://HOST:8100/v1/audio/speech/stream`; WSS is WebSocket traffi
 The Open Speech machine performs synthesis only. The browser, laptop, or other requesting client plays
 or saves the returned audio.
 
-The web UI's Speak › **Live** mode (a developer test, shown by Settings › Developer) uses it: Start reads
+The web UI's Speak › **Live** mode (a developer tool, shown by Settings › Developer) uses it: Start reads
 from the cursor, Read all from start reads everything, and Pause, Resume and Stop control the session. Its
 modes are Book (whole sentences),
 Responsive (shorter phrases) and Each word. A browser requires one Start click before it may play

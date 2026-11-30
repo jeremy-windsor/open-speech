@@ -450,7 +450,7 @@ class RealtimeSession:
     ):
         self.ws = websocket
         self.tts_router = tts_router
-        # The model manager (None in tools and tests): the session holds the models it transcribes and speaks with
+        # The model manager (None in tools): the session holds the models it transcribes and speaks with
         # while it is open, so neither is unloaded between its turns, and loads a worker's voice model when needed.
         self.models = models
         self._model_holds: dict[str, tuple[str, Callable[[], None]]] = {}

@@ -141,7 +141,7 @@ as explained there): uv's sync is exact and removes what the extras it is given 
 uninstalls Kokoro, Piper and Pocket-TTS.
 
 ```bash
-uv sync --frozen --extra cpu --extra all --extra dev --extra examples
+uv sync --frozen --extra cpu --extra all --extra examples
 ```
 
 Then, **with headphones on**:

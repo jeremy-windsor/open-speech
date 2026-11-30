@@ -151,7 +151,7 @@ export function destroy() {
   state = null;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   destroy();
 }

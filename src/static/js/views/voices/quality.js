@@ -4,7 +4,7 @@
  * @module views/voices/quality
  */
 
-/** The quality-check thresholds (one place, so the copy and the tests agree). */
+/** The quality-check thresholds (one place, so the copy agrees). */
 export const LIMITS = Object.freeze({
   minSeconds: 3,
   maxSeconds: 30,

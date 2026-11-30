@@ -8,8 +8,8 @@
  * makes a new one. Edit description (startEdit) fills the wizard from a designed voice; its step 3 offers Replace
  * (PUT /api/voices/designed/{id}) or Save as new voice.
  *
- * The pure helpers (designModels, designGate, designBody, designForm, defaultSpeakWith) are exported for the
- * tests; createDesignWizard() wires the partial's #vo-design-wizard.
+ * The pure helpers (designModels, designGate, designBody, designForm, defaultSpeakWith) are exported;
+ * createDesignWizard() wires the partial's #vo-design-wizard.
  * @module views/voices/design
  */
 import { html, render } from '../../core/dom.js';
@@ -727,7 +727,7 @@ export function createDesignWizard(root, ctx) {
     heading() {
       return el.title;
     },
-    /** Test hook: the internal state. */
+    /** Internal: the internal state. */
     state: () => st,
     destroy() {
       for (const off of offs.splice(0)) off();

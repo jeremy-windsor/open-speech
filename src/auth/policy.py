@@ -1,5 +1,5 @@
-"""Who may call each route. Default-deny: every route the app registers is listed here
-(tests/test_auth.py walks them all), and a route missing from the list is admin-only.
+"""Who may call each route. Default-deny: every route the app registers is listed here,
+and a route missing from the list is admin-only.
 
 - public: no sign-in (the web UI's files, /health, signed Reader audio links, signing in and out and the second
   step, who is signed in)
@@ -8,9 +8,8 @@
 - admin: admins only (signed in, or with an admin's API token)
 
 Every account's data is its own, admins' too (src/auth/ownership.py): a route that takes an id answers 404 for
-another account's (tests/test_ownership.py walks them all). The AI assistants are the server's: admins define them,
-and every account picks the one it uses; no route a member may call takes an address for the server to contact
-(tests/test_ownership.py walks them too).
+another account's. The AI assistants are the server's: admins define them,
+and every account picks the one it uses; no route a member may call takes an address for the server to contact.
 """
 
 from __future__ import annotations

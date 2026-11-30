@@ -1,7 +1,6 @@
 # Development
 
-- [Install from source](#install-from-source), [Tests](#tests), [Smoke test](#smoke-test),
-  [Building images](#building-images)
+- [Install from source](#install-from-source), [Building images](#building-images)
 
 ## Install from source
 
@@ -15,7 +14,7 @@ Reader part and Composer mix is made of. Install [uv](https://docs.astral.sh/uv/
 git clone https://github.com/jeremy-windsor/open-speech.git
 cd open-speech
 uv sync --frozen --extra cpu --extra all  # Locked CPU runtime and core TTS providers
-# Add --extra dev for development, or select tts, piper, pocket, or supertonic individually.
+# Or select tts, piper, pocket, or supertonic individually.
 ```
 
 For CUDA 12.8, install with this command instead, and set the devices in `.env` (below):
@@ -83,53 +82,6 @@ At startup the server also loads `TTS_MODEL` (Kokoro by default) in the backgrou
 is installed. On the first start this downloads the model's weights. Set `TTS_PRELOAD_DEFAULT=false`
 to load it on first use instead.
 
-## Tests
-
-Run the tests from the repository root, on Python 3.12. Keep the extras that
-[Install from source](#install-from-source) used (for a CUDA install, `--extra cuda` in place of
-`--extra cpu`, with `--no-install-package onnxruntime` on the sync and `uv run --no-sync` in place of
-`uv run --frozen --extra ...`): uv's sync removes every package the extras it is given don't need, so leaving
-out `--extra all` uninstalls Kokoro, Supertonic, Piper and Pocket-TTS.
-
-```bash
-uv sync --frozen --extra cpu --extra all --extra dev
-uv run --frozen --extra cpu --extra all --extra dev python -m pytest -q -rs tests
-```
-
-The same commands work in PowerShell on Windows. Pass `tests` as the path, not `.`: the `./data` directory that Compose mounts can hold third-party
-packages with test files of their own, which break collection.
-
-The suite runs with a home folder and a Hugging Face cache of its own, under its temporary folder (`HOME`,
-`USERPROFILE`, `XDG_CACHE_HOME`, `HF_HOME` and `HF_HUB_CACHE` are set for it, and `STT_MODEL_DIR` and
-`HUGGINGFACE_HUB_CACHE` from your shell are dropped), so it never reads or deletes the models you downloaded.
-
-Put Node.js and ffmpeg on `PATH` to exercise browser behavior and real audio encoding.
-Node.js 22.18 or newer also runs the client-js checks in `tests/test_client_sdk.py`, which load
-`client-js/src/index.ts` without a build step; older versions skip them.
-Six Kokoro unit tests require the optional
-Torch runtime. Windows skips the three symlink tests only when the account lacks symbolic-link privilege; Linux
-still exercises them.
-The JavaScript SDK's own tests (`client-js/tests/index.test.ts`) use the Node.js test runner: the
-suite runs them through `tests/test_client_sdk.py`, and `node --test client-js/tests/index.test.ts`
-runs them alone.
-GitHub Actions (`.github/workflows/tests.yml`) runs the Python test suite on Python 3.12, with
-Node.js 24, for pushes to `main` and for pull requests.
-
-## Smoke test
-
-To check a running server end to end the way an OpenAI app would use it, run the smoke test. It needs
-only the Python standard library (Python 3.9 or newer), so it works without installing anything:
-
-```bash
-python scripts/smoke_openai_api.py --url https://localhost:8100 --insecure
-```
-
-It checks `/health` and `/v1/models`, synthesizes a Kokoro WAV through `/v1/audio/speech`, transcribes
-it back, checks the `text`, `srt`, `vtt`, and `verbose_json` formats, and tries the OpenAI model names
-`tts-1` and `whisper-1`. `--insecure` accepts the self-signed certificate. It sends the API token in
-`OPEN_SPEECH_TOKEN` ([API tokens](SECURITY.md#api-tokens)), so set that in your shell first. The first run can take minutes while model weights download; exit
-code `0` means every check passed.
-
 ## Building images
 
 CPU and CUDA use the same Dockerfile and frozen `uv.lock`. Builds install only the selected
@@ -138,18 +90,18 @@ can explicitly prefetch models. The UI ships in the image. `/health` reports its
 After changing dependencies, run `uv lock` and export the pip-compatible core requirements
 with `uv export --frozen --no-dev --no-emit-project --no-hashes --no-annotate --no-header -o requirements.lock`.
 
-Build and validate an immutable CUDA tag on the GPU host:
+Build an immutable CUDA tag on the GPU host and start it on a spare port:
 
 ```powershell
 $Tag = "jwindsor1/open-speech:cuda-$(git rev-parse --short HEAD)"
 docker build --build-arg DEVICE=cuda --build-arg REVISION=$(git rev-parse HEAD) -t $Tag .
-docker run -d --rm --name open-speech-canary --gpus all -p 8110:8100 `
+docker run -d --rm --name open-speech-next --gpus all -p 8110:8100 `
   -e OS_SSL_ENABLED=false -e OS_WYOMING_ENABLED=false `
   -e STT_DEVICE=cuda -e STT_COMPUTE_TYPE=float16 -e TTS_DEVICE=cuda $Tag
 ```
 
 For CPU, build with `DEVICE=cpu`; `docker-compose.cpu.yml` is the CPU profile with smaller defaults.
-Deploy a verified tag with `OPEN_SPEECH_IMAGE`; GPU Compose layers
+Deploy a tag with `OPEN_SPEECH_IMAGE`; GPU Compose layers
 `docker-compose.yml` and `docker-compose.gpu.yml`.
 
 Each GPU voice worker image builds with `providers/` as its context and `<name>/Dockerfile` as its Dockerfile, so
@@ -159,4 +111,4 @@ it can copy the shared `providers/_common` code. Compose builds them with `up -d
 built for Turing (RTX 20) GPUs; `--build-arg BREEZE_CUDA_ARCHITECTURES=86` (RTX 30, or `89`, `120`) builds it for
 your card.
 
-Backend-specific conformance commands are in [TTS-BACKENDS.md](TTS-BACKENDS.md#validation).
+Commands that check a voice backend against the API contract are in [TTS-BACKENDS.md](TTS-BACKENDS.md#validation).

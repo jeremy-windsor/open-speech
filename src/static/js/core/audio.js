@@ -633,8 +633,8 @@ export function miniPlayerState(state, { immersive = false } = {}) {
   return { visible, source: visible ? source : '', session: visible ? session : null };
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   active = null;
   resumable = null;
   beside = null;

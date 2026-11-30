@@ -240,7 +240,7 @@ function mixRowMarkup(mix, playingId, transportId) {
 }
 
 /**
- * The past mixes list for a state (exported for tests).
+ * The past mixes list for a state.
  * @param {{status: string, items: object[], error: *, at: number}} list
  * @param {string} [playingId] the session that plays now ('mix:<id>')
  * @param {string} [transportId] the mix whose row carries the transport (it was played from its row)

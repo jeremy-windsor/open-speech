@@ -217,8 +217,8 @@ export function modLabel() {
   return isApple() ? '⌘' : 'Ctrl';
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   if (bound && typeof document !== 'undefined') {
     try { document.removeEventListener('keydown', bound); } catch { /* old env */ }
   }

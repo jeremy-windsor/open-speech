@@ -71,7 +71,7 @@ def preprocess_stt_audio(wav_bytes: bytes, *, noise_reduce: bool, normalize: boo
     try:
         audio, sr = wav_bytes_to_float32_mono(wav_bytes)
     except Exception:
-        # Keep backward compatibility for tests/inputs that provide non-WAV bytes
+        # Bytes that aren't WAV go through unchanged.
         return wav_bytes
     if noise_reduce:
         audio = reduce_noise(audio, sr)

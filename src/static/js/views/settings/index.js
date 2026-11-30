@@ -312,7 +312,7 @@ function createView(root) {
       users.hide();
       certificate.hide();
     },
-    /** For tests. */
+    /** Internal state, for inspection. */
     get state() {
       return { visible: st.visible, tab: st.tab };
     },

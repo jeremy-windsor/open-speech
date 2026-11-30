@@ -474,7 +474,7 @@ def get_rate_limiter() -> RateLimiter | None:
     return _rate_limiter
 
 
-def reset_security_state_for_tests() -> None:
+def reset_security_state() -> None:
     """Forget rate-limit buckets, failed-auth counts, WebSocket tickets, pending sign-ins and passkey challenges,
     and the one-time Host warnings."""
     global _rate_limiter, _host_warning_logged, _malformed_host_warning_logged
@@ -487,7 +487,7 @@ def reset_security_state_for_tests() -> None:
     sign_in_limits.clear()
     from src.auth import twostep
 
-    twostep.reset_for_tests()
+    twostep.reset_state()
 
 
 # ---------------------------------------------------------------------------

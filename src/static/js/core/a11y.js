@@ -74,7 +74,7 @@ export function announce(text, { assertive = false } = {}) {
   }
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   state = { polite: fresh(), assertive: fresh() };
 }

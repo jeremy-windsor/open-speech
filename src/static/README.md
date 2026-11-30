@@ -28,7 +28,7 @@ js/views/<view>/     index.js (the view contract) plus that view's modules
 - `.js` files, relative imports with an explicit `.js`. **Importing a module has no side effects**: nothing
   touches `document`, `window`, `localStorage`, `fetch`, `navigator` or `AudioContext` at module top level
   (only `main.js` and `theme-boot.js` do). Nothing is assigned to `window`.
-- One owner per browser API, enforced by `tests/test_ui_core.py`:
+- One owner per browser API:
   `fetch`/`WebSocket` → `core/api.js` (plus the partial fetch in `shell/view-host.js`) ·
   `localStorage` → `core/storage.js` (every key is in `KEYS`) · `innerHTML` → `core/dom.js` `render()` ·
   `showModal` → `core/dialogs.js` · `navigator.mediaSession` and `navigator.audioSession` (the page's
@@ -119,22 +119,3 @@ Routing never waits for a view: the newest route wins at once, and `show()` is c
 `nav.scrolled = true` synchronously, before its first `await`, when it restores a scroll position. It may
 call `router.navigate()` (a redirect) freely. A title that needs loaded data calls `viewHost.refreshTitle()`
 once the data is in.
-
-## Tests
-
-- `tests/js/**` — Node behavior tests (`node --test`), run from pytest. `tests/js/harness/` is a small
-  fake browser: `installBrowserEnv()` (fake clock, DOM, fetch routes, sockets, media, Web Audio, devices),
-  `importFresh('views/speak/takes.js')` (imports the module, resets every shell, component and core module
-  and then the module's own `__resetForTests()`), `loadHtml(file)`, and `assertAccessibleNames(root)` for
-  markup a view builds at runtime. Like a browser, the fake fetch errors a body whose request was aborted
-  after the headers, `WebSocket.close()` accepts only 1000 or 3000–4999, and a media element's `src` reads
-  back as an absolute URL.
-- `tests/test_ui_core.py` — the core JS tests plus the global audits over every partial, CSS file and JS
-  module (names, ids, live regions, CSP, external URLs, the architecture lint, the view contract).
-- `tests/test_ui_shell.py` and one `tests/test_ui_<view>.py` per view run that area's Node tests and static
-  checks. `tests/test_ui_swap.py` checks that `/web` serves this shell, that everything it names resolves
-  with its content type, and that the previous UI is gone. `tests/test_ui_coverage.py` requires every
-  must-preserve id and defect in `tests/ui_must_preserve.json` to lead a test title in its assigned file.
-- `python -m tests.ui_coverage [--owner <area>]` lists the inventory ids and defects still without an
-  `[ID]`-titled test that runs (commented-out, skipped and todo tests, and titles inside strings, do not
-  count).

@@ -6,7 +6,7 @@ import { SafeHtml, escapeHtml } from './dom.js';
 
 export const SPRITE = '/static/icons/sprite.svg';
 
-/** Every symbol id in the sprite, without the 'i-' prefix (a test keeps them in step). */
+/** Every symbol id in the sprite, without the 'i-' prefix (keep in step with the sprite). */
 export const ICONS = Object.freeze([
   // brand and navigation
   'logo', 'home', 'book', 'speak', 'mic', 'voices', 'studio', 'history', 'models', 'settings', 'more',

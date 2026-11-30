@@ -1,8 +1,6 @@
 .git
 .gitignore
 .env
-.pytest_cache
-.ruff_cache
 .venv
 **/__pycache__
 **/*.pyc
@@ -12,10 +10,8 @@
 **/*.ogg
 **/*.pem
 **/*.wav
-PROJECT-PLAN.md
 data/
 src/data/
-tests/
 venv/
 .dockerignore
 docker-compose.yml

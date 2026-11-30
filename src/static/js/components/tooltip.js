@@ -221,8 +221,8 @@ export function initTooltips(root = document, { delay = HOVER_DELAY_MS } = {}) {
   return controller;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   if (active) active.destroy();
   active = null;
 }

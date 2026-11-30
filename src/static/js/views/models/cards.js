@@ -261,13 +261,13 @@ function freshUi() {
 
 const nid = (prefix) => `mo-${prefix}${(serial += 1)}`;
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   ui = freshUi();
   serial = 0;
 }
 
-/** The listener's choices (read-only view, for the view module and tests). */
+/** The listener's choices (read-only view, for the view module). */
 export function uiState() {
   return ui;
 }

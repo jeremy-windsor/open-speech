@@ -9,7 +9,7 @@
  * - Back to library saves progress and keeps playing; the mini-player then shows the Reader. It steps
  *   back in history only when the entry before is the library (RL-13).
  * - Playback goes through the engine API (views/reader/engine.js) and the player slot is player.js's
- *   `mountPlayer()`. Both are imported lazily and injectable (tests use tests/js/reader/fake-engine.js). The
+ *   `mountPlayer()`. Both are imported lazily and injectable. The
  *   engine builds a fresh state snapshot on every read, so each event handler reads it at most once.
  * - The `open-appearance` intent (from Settings) opens the appearance sheet over the last opened
  *   document, or shows the library hint when there is none.
@@ -778,7 +778,7 @@ export function createReaderController(root, deps = {}) {
     immersive(route) {
       return !!(route && route.id);
     },
-    // For tests and the screenshot hook.
+    // Internal state, for inspection and the screenshot hook.
     get state() {
       return { mode: st.mode, docId: st.doc ? st.doc.id : '', opening: st.opening, ticket: st.ticket, engine: st.engine };
     },
@@ -804,8 +804,8 @@ export function createReaderController(root, deps = {}) {
   };
 }
 
-/** Test hook: forget the last opened document. */
-export function __resetForTests() {
+/** Internal: forget the last opened document. */
+export function __resetState() {
   lastDocId = '';
 }
 

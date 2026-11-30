@@ -179,7 +179,7 @@ export function safeUrl(url, { media = false, image = false } = {}) {
   try {
     parsed = typeof location !== 'undefined' && location.href ? new URL(text, location.href) : new URL(text);
   } catch {
-    // No page to resolve against (tests in plain Node): a URL without a scheme is relative to this origin.
+    // No page to resolve against (plain Node): a URL without a scheme is relative to this origin.
     return typeof location === 'undefined' && !/^[a-z][a-z0-9+.-]*:/i.test(text) ? text : '';
   }
   return SAFE_SCHEMES.has(parsed.protocol) ? text : '';

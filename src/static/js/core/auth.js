@@ -162,7 +162,7 @@ export async function signOut() {
   emit('auth:signed-out', {});
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   account = { checked: false, user: null, mustChange: false };
 }

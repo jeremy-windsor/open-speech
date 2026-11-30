@@ -38,7 +38,7 @@ import {
 /** Model data stays fresh this long; voices:changed and auth:changed drop it earlier. */
 export const DATA_TTL_MS = 60000;
 
-/* ───────────────────────────── pure helpers (tested) ───────────────────────────── */
+/* ───────────────────────────── pure helpers ───────────────────────────── */
 
 /** A voice entry's id (/v1/audio/voices rows, or plain strings). */
 export function voiceIdOf(v) {

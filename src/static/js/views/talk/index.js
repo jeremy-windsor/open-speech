@@ -172,7 +172,7 @@ export function sampleState({ stopped = false, cutOff = false } = {}) {
 /**
  * Build the controller for a mounted partial.
  * @param {HTMLElement} root the view's section, with partials/talk.html inside
- * @param {{engine?: object, engineOptions?: object}} [deps] test seams
+ * @param {{engine?: object, engineOptions?: object}} [deps] replacements for the engine
  */
 export function createTalkView(root, deps = {}) {
   const $ = (id) => root.querySelector(`#${id}`);
@@ -947,7 +947,7 @@ export function createTalkView(root, deps = {}) {
       }
       engine.destroy();
     },
-    /** Test hook: the engine. */
+    /** Internal: the engine. */
     engine,
   };
 }

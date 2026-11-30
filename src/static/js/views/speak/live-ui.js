@@ -141,7 +141,7 @@ function isApple() {
  *   caps?: object}} options.getVoiceConfig Speak's current voice setup (snapshotted at Start)
  * @param {(state: object) => void} [options.onState] every Live state change ({active, phase, status, paused, …})
  * @param {(url: string) => Promise<string>} [options.loadPartial] default: viewHost.loadPartial
- * @param {object} [options.engine] extra createLiveEngine options (tests inject fakes)
+ * @param {object} [options.engine] extra createLiveEngine options
  * @returns {{start: (o?: {readAll?: boolean}) => boolean, stop: (reason?: string) => void, togglePause: () => void,
  *   isActive: () => boolean, getState: () => object, refresh: () => void, ready: Promise<boolean>, destroy: () => void}}
  */
@@ -568,5 +568,5 @@ export function mountLive(slot, {
   };
 }
 
-/** Test hook (the module keeps no state of its own; the mode lives in prefs). */
-export function __resetForTests() {}
+/** Nothing to reset: the module keeps no state of its own; the mode lives in prefs. */
+export function __resetState() {}

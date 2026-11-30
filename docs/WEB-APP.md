@@ -48,7 +48,7 @@ internet access.
   made from a description (a model that designs voices, with no voice chosen) has **Save as voice…** in its menu,
   which saves it as a designed named voice (at most 30 s); **Save named voice…** saves the newest such take.
   **Ask AI**, after Open .txt, sends the editor's text to the AI and speaks the answer. **Live**, a streaming
-  test for developers, reads text as it arrives, the way an AI app streams its reply (see
+  tool for developers, reads text as it arrives, the way an AI app streams its reply (see
   [Live Reader](API.md#live-reader-ws-v1audiospeechstream)); it is hidden until Settings › Developer › Show Speak ›
   Live turns it on.
 - **Transcribe**: upload a file (with progress and Cancel) or record from the microphone. Transcripts list
@@ -151,7 +151,7 @@ The UI uses one name per idea:
 | Recording, reference recording | A clip and its transcript for cloning models |
 | Preset, default preset | Saved delivery settings (`/api/profiles`) |
 | Take | One result of Generate |
-| Live | Speak's streaming test for developers (`/v1/audio/speech/stream`), shown by Settings › Developer |
+| Live | Speak's streaming tool for developers (`/v1/audio/speech/stream`), shown by Settings › Developer |
 | Talk | The view for talking to the AI assistant, by voice or typed (`/v1/realtime`) |
 | Ask AI | Sending a transcript, a document, a selection or text to the AI with a preset (`POST /api/assistant/ask`) |
 | Segment, interim text | A committed piece of a transcript, and the words still being recognized |

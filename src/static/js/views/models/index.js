@@ -27,7 +27,7 @@ import { announce } from '../../core/a11y.js';
 import { toast } from '../../core/toast.js';
 import { navigate } from '../../core/router.js';
 import { openConnectionSettings } from '../../shell/status-chip.js';
-import { createCards, summaryText, loadedName, __resetForTests as resetCards } from './cards.js';
+import { createCards, summaryText, loadedName, __resetState as resetCards } from './cards.js';
 
 /** The view's own refresh while it shows (ops started in another tab or by the server). */
 export const POLL_MS = 10000;
@@ -402,7 +402,7 @@ function createView(root) {
       st.explicitError = null;
       // An open overflow menu is closed by the shell (closeAllMenus() runs on every route change).
     },
-    /** For tests and the screenshot hook. */
+    /** Internal state, for inspection and the screenshot hook. */
     get state() {
       return { visible: st.visible, sub: st.sub, shown: st.shown, polling: st.pollTimer !== null, ticking: st.tickTimer !== null };
     },
@@ -417,8 +417,8 @@ function createView(root) {
   };
 }
 
-/** Test hook: the cards' module state (collapse, filters, row errors) back to its defaults. */
-export function __resetForTests() {
+/** Internal: the cards' module state (collapse, filters, row errors) back to its defaults. */
+export function __resetState() {
   resetCards();
 }
 

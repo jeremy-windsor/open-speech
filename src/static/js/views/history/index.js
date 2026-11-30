@@ -30,7 +30,7 @@ export default {
 };
 
 /**
- * Build the controller for the History section (exported for tests).
+ * Build the controller for the History section.
  * @param {HTMLElement} root the view section, with the partial rendered into it
  */
 export function createHistoryView(root) {
@@ -103,7 +103,7 @@ export function createHistoryView(root) {
     hide() {
       shown = false;
     },
-    /** Test hooks. */
+    /** Internal state, for inspection. */
     __internals: { list, get dirty() { return dirty; } },
   };
 }

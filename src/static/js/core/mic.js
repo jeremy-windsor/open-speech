@@ -349,8 +349,8 @@ export function currentSession() {
   return session;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   session = null;
   reservedBy = null;
   starting = null;

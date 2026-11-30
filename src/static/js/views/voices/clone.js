@@ -7,7 +7,7 @@
  * that clones the recording: a new named voice, or a version added to or updated on the one with that name.
  *
  * The pure helpers (sanitizeVoiceName, saveGate, cloneTestForm, saveForm, draftMeta, tooLongMessage,
- * pickSttModel, namedPlan) are exported for the tests; createWizard() wires the partial's #vo-wizard.
+ * pickSttModel, namedPlan) are exported; createWizard() wires the partial's #vo-wizard.
  * @module views/voices/clone
  */
 import { html, render } from '../../core/dom.js';
@@ -1395,7 +1395,7 @@ export function createWizard(root, ctx) {
       }
       return false;
     },
-    /** Test hook: the internal state. */
+    /** Internal: the internal state. */
     state: () => st,
     destroy() {
       if (st.phase !== 'idle') stopCapture({ keep: false });

@@ -25,7 +25,7 @@ import { describeVoice, isBlend, parseBlend, listVoices, withModel, RECOMMENDED_
 /** How long the boot publisher waits for a provider's voice list before giving up (it publishes nothing then). */
 export const VOICE_LIST_TIMEOUT_MS = 8000;
 
-/* ───────────────────────────── pure helpers (tested) ───────────────────────────── */
+/* ───────────────────────────── pure helpers ───────────────────────────── */
 
 /** Validate a stored setup (KEYS.speak) field by field; anything unusable is left out. */
 export function savedSetup(value) {
@@ -200,8 +200,8 @@ export function startBootVoice({ timeoutMs = VOICE_LIST_TIMEOUT_MS } = {}) {
   return stop;
 }
 
-/** Test hook. */
-export function __resetForTests() {
+/** Back to the module's initial state. */
+export function __resetState() {
   if (stopBoot) stopBoot();
   stopBoot = null;
   claimed = false;
